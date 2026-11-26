@@ -344,21 +344,59 @@ class SpectralWidget(QWidget):
             self.load_image(file_path)
     
     def load_image(self, path: str):
+        import os
         logger.info(f"Loading image from: {path}")
-        *iname, iext = path.split('.')
-        if iext == 'nd2':
-            image = nd2.imread(path)
-        elif iext == 'tif':
-            image = tifffile.imread(path)
-        else:
-            logger.error("Invalid type")
+        stem, ext = os.path.splitext(path)
+        layer_name = os.path.basename(stem)
+        ext_low = ext.lower()
+
+        if ext_low not in (".nd2", ".tif", ".tiff", ".zarr"):
+            logger.error(f"Invalid file type: {ext}")
             return
-        #check dimension -- insert dummy channel dimension if need by
-        if image.ndim==3:
-            image=np.expand_dims(image,axis=1)
-            logger.info("Inserting channel dimension...")
-        
-        self.viewer.add_image(image, name=iname[-1])
+
+        acq_meta = None
+        ds_by = None
+        z_policy = "max"
+        try:
+            from cellstream.metadata import inspect_file_metadata
+            from cellstream.io import load_image as cs_load_image, plan_memory_strategy
+
+            meta = inspect_file_metadata(path)
+            if meta.sizes.get("Z", 1) > 1:
+                logger.info(
+                    f"Volumetric Z-stack detected (Z={meta.sizes['Z']}); applying z_policy='{z_policy}'."
+                )
+
+            plan = plan_memory_strategy(meta, z_policy=z_policy, max_ram_fraction=0.30)
+            if plan.recommended_mode != "in_memory_chunked":
+                ds_by = 0.5
+                plan_ds = plan_memory_strategy(meta, downsample_by=ds_by, z_policy=z_policy, max_ram_fraction=0.45)
+                if plan_ds.recommended_mode != "in_memory_chunked":
+                    ds_by = 0.25
+                logger.warning(
+                    f"Large movie ({plan.output_float32_bytes / (1024**3):.2f} GB float32) — "
+                    f"auto-downsampling by {ds_by}x during chunked load to protect memory."
+                )
+
+            img_t, acq_meta = cs_load_image(
+                path,
+                downsample_by=ds_by,
+                z_policy=z_policy,
+                return_metadata=True,
+            )
+            image = img_t.detach().cpu().numpy()
+        except Exception as exc:
+            logger.warning(f"Metadata-aware cellstream loader fallback ({exc}); reading directly.")
+            if ext_low == ".nd2":
+                image = nd2.imread(path)
+            else:
+                image = tifffile.imread(path)
+            if image.ndim == 3:
+                image = np.expand_dims(image, axis=1)
+                logger.info("Inserting channel dimension...")
+
+        layer_meta = {"acquisition": acq_meta} if acq_meta is not None else {}
+        self.viewer.add_image(image, name=layer_name, metadata=layer_meta)
         return
     
     def save_timeseries(self):
@@ -1090,12 +1128,22 @@ class SpectralWidget(QWidget):
                 fft = (fft-fft_mean)/fft_std
             
             self.fmax=min(self.fft_gui.max_bin.value, fft.shape[0]) #adjust powerspectrum
-            
+
+            layer_meta = getattr(layer, "metadata", None) or {}
+            acq_meta = layer_meta.get("acquisition", {}) if isinstance(layer_meta, dict) else {}
+            fs_hz = acq_meta.get("fs_hz")
+
             if getattr(self, 'show_nyquist', False):
                 x_vals = np.linspace(0, 1.0, len(fft))[:self.fmax]
                 ax.set_xlabel("Frequency (Fraction of Nyquist)")
                 cursor_idx = min(self.current_time_index, self.fmax - 1)
                 cursor_x = x_vals[cursor_idx] if cursor_idx >= 0 else 0
+            elif fs_hz is not None and float(fs_hz) > 0:
+                freqs_mhz = np.fft.rfftfreq(T, d=1.0 / float(fs_hz)) * 1000.0
+                x_vals = freqs_mhz[:self.fmax]
+                ax.set_xlabel("Frequency (mHz)")
+                cursor_idx = min(max(0, self.current_time_index), max(0, len(x_vals) - 1))
+                cursor_x = float(x_vals[cursor_idx]) if len(x_vals) > 0 else 0.0
             else:
                 x_vals = np.arange(self.fmax)
                 ax.set_xlabel("FFT bin number")
@@ -1232,7 +1280,10 @@ class SpectralWidget(QWidget):
             
             # Form layer name by joining the path elements
             layer_name = "_".join(path)
-            self.viewer.add_image(val, name=layer_name)
+            layer_meta = {}
+            if isinstance(data, dict) and isinstance(data.get("_attrs"), dict) and "acquisition" in data["_attrs"]:
+                layer_meta["acquisition"] = data["_attrs"]["acquisition"]
+            self.viewer.add_image(val, name=layer_name, metadata=layer_meta)
             logger.info(f"Added {layer_name} to napari canvas.")
         else:
             from qtpy.QtWidgets import QMessageBox
@@ -1342,9 +1393,8 @@ class SpectralWidget(QWidget):
             return
 
         try:
-            # Open zarr store
-            store = zarr.DirectoryStore(dir_path)
-            root = zarr.open(store=store, mode="r")
+            # Open zarr store (compatible with both Zarr v2 and v3)
+            root = zarr.open(dir_path, mode="r")
             
             # Load zarr to dictionary recursively
             data = self.local_load_zarr_to_dict(root)
@@ -1492,7 +1542,7 @@ class SpectralWidget(QWidget):
             
         elif hasattr(zarr_item, "shape") and hasattr(zarr_item, "dtype"):
             # Ensure we wrap the read safely across versions
-            return np.asarray(zarr_item[:])
+            return np.asarray(zarr_item[...])
         else:
             return zarr_item
 
