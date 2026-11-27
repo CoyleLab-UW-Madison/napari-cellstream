@@ -1,6 +1,6 @@
 # napari_cellstream/__init__.py
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 def __getattr__(name):
     if name == "SpectralWidget":
@@ -11,4 +11,4 @@ def __getattr__(name):
         return make_spectral_widget
     raise AttributeError(f"module {__name__} has no attribute {name}")
 
-__all__ = ["SpectralWidget", "make_spectral_widget"]
+__all__ = ["__version__", "SpectralWidget", "make_spectral_widget"]
