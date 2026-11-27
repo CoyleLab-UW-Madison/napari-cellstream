@@ -31,6 +31,7 @@ Never print explanatory text while the cursor is moving, and never move the curs
 ## 3. Authentic Mouse & Widget Mechanics
 
 - **Real cursors & paths**: Use a 2× supersampled anti-aliased arrow cursor (and I-beam cursor when typing inside `QLineEdit` spinboxes), moving along gentle cubic Bézier arcs with minimum-jerk easing ($10u^3 - 15u^4 + 6u^5$). Never draw fake bullseye click ripples; show subtle cursor depression (`dx=+1, dy=+1`) and real button `.setDown(True)` presses.
+- **Scroll-clipped highlights**: Before starting `call_then_act(..., highlight=widget)`, ensure `widget` is scrolled into view inside any ancestor `QScrollArea`, and clip drawn highlight rectangles strictly to enclosing `QScrollArea.viewport()` bounds so scrolled-off controls never bleed over adjacent panels.
 - **No invisible property mutations**:
   - Toggle visibility and active selection by clicking exact `QtLayerList` eye icons and rows (`x + 43` and `x + 150` on `len(vm.layers) - 1 - index`).
   - Open and composite real top-level Qt popups (`QComboBox.showPopup()`, `QtPlayButton.popup`) over the captured main window using global coordinates.
