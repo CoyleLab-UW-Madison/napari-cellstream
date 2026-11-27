@@ -27,3 +27,4 @@
   ```
 - Under `QT_QPA_PLATFORM=offscreen` without an OpenGL context, avoid instantiating a full VisPy `napari.Viewer()` (`QOpenGLWidget`). Instead, initialize `napari._qt.qt_event_loop.get_qapp()`, construct `napari.components.ViewerModel()`, and mount `SpectralWidget(viewer_model, use_gpu=...)` (or napari Qt panels from `napari._qt`).
 - Keep `PyQt6` compatibility in mind when grabbing widgets/frames (`QImage.sizeInBytes()` rather than `byteCount()`).
+- When producing GUI screencast tutorials, follow [TUTORIAL_VIDEOS_GUIDELINES.md](TUTORIAL_VIDEOS_GUIDELINES.md) (Call-and-Response typewriter cadence, Arial/Helvetica typography, genuine widget interaction, and 5% lo-fi audio bed).
