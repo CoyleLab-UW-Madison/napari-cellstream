@@ -420,7 +420,7 @@ def volumetric_vocoder_3d_widget(
 def raycast_3d_widget(
     render_mode: str = "cutaway_turntable",
     cmap: str = "turbo",
-    elevation_deg: float = 24.0,
+    elevation_deg: float = 20.0,
     cutaway_deg: float = 90.0,
     z_min: float = 4.5,
     turntable_frames: int = 36,
@@ -535,7 +535,12 @@ def raycast_3d_widget(
 
                 n_fr = max(4, int(turntable_frames))
                 emitter.total_signal.emit(n_fr)
-                angles = (np.linspace(35.0, 395.0, n_fr, endpoint=False) + 180.0) % 360.0 - 180.0
+                if base_mode == "cutaway":
+                    cut_az = 35.0
+                    angles = cut_az + 40.0 * np.sin(np.linspace(0.0, 2.0 * np.pi, n_fr, endpoint=False))
+                else:
+                    cut_az = None
+                    angles = (np.linspace(35.0, 395.0, n_fr, endpoint=False) + 180.0) % 360.0 - 180.0
                 frames = []
                 for az in angles:
                     if getattr(raycast_3d_widget, "_abort_flag", False):
@@ -550,6 +555,7 @@ def raycast_3d_widget(
                         elevation_deg=elevation_deg,
                         mode=base_mode,
                         cutaway_deg=cutaway_deg,
+                        cutaway_azimuth_deg=cut_az,
                         cmap=eff_cmap,
                         vmin=vmin_in,
                         vmax=vmax_in,
