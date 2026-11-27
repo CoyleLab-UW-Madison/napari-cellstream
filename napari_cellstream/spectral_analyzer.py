@@ -9,6 +9,7 @@ import numpy as np
 import nd2
 import tifffile
 import time
+from typing import Optional
 import zarr
 
 from qtpy.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QLabel, 
@@ -343,20 +344,46 @@ class SpectralWidget(QWidget):
         if file_path:
             self.load_image(file_path)
     
-    def load_image(self, path: str):
+    def _resolve_napari_scale(self, arr: np.ndarray, acq_meta: Optional[dict] = None):
+        """Return physical (Z, Y, X) scale tuple when volumetric Z spacing is present in metadata."""
+        if not isinstance(acq_meta, dict):
+            return None
+        vox = acq_meta.get("voxel_um") or {}
+        sizes = acq_meta.get("sizes") or {}
+        vz, vy, vx = vox.get("z"), vox.get("y"), vox.get("x")
+        z_size = int(sizes.get("Z", 1) or 1)
+        if z_size <= 1 or not (vz and vy and vx):
+            return None
+        try:
+            fz, fy, fx = float(vz), float(vy), float(vx)
+        except (TypeError, ValueError):
+            return None
+        if fz <= 0 or fy <= 0 or fx <= 0:
+            return None
+
+        if arr.ndim == 3 and arr.shape[0] == z_size:
+            return (fz, fy, fx)
+        if arr.ndim == 4 and arr.shape[1] == z_size:
+            return (1.0, fz, fy, fx)
+        if arr.ndim == 5 and arr.shape[1] == z_size:
+            return (1.0, fz, 1.0, fy, fx)
+        return None
+
+    def load_image(self, path: str, z_policy: str = "max"):
         import os
         logger.info(f"Loading image from: {path}")
-        stem, ext = os.path.splitext(path)
-        layer_name = os.path.basename(stem)
+        is_dir = os.path.isdir(path)
+        norm_path = os.path.normpath(path)
+        stem, ext = os.path.splitext(norm_path)
+        layer_name = os.path.basename(norm_path) if is_dir and not ext else os.path.basename(stem)
         ext_low = ext.lower()
 
-        if ext_low not in (".nd2", ".tif", ".tiff", ".zarr"):
+        if not is_dir and ext_low not in (".nd2", ".tif", ".tiff", ".zarr"):
             logger.error(f"Invalid file type: {ext}")
             return
 
         acq_meta = None
         ds_by = None
-        z_policy = "max"
         try:
             from cellstream.metadata import inspect_file_metadata
             from cellstream.io import load_image as cs_load_image, plan_memory_strategy
@@ -387,6 +414,9 @@ class SpectralWidget(QWidget):
             image = img_t.detach().cpu().numpy()
         except Exception as exc:
             logger.warning(f"Metadata-aware cellstream loader fallback ({exc}); reading directly.")
+            if is_dir:
+                logger.error(f"Could not read directory dataset {path}: {exc}")
+                return
             if ext_low == ".nd2":
                 image = nd2.imread(path)
             else:
@@ -396,7 +426,11 @@ class SpectralWidget(QWidget):
                 logger.info("Inserting channel dimension...")
 
         layer_meta = {"acquisition": acq_meta} if acq_meta is not None else {}
-        self.viewer.add_image(image, name=layer_name, metadata=layer_meta)
+        add_kw = {"name": layer_name, "metadata": layer_meta}
+        scale = self._resolve_napari_scale(image, acq_meta)
+        if scale is not None:
+            add_kw["scale"] = scale
+        self.viewer.add_image(image, **add_kw)
         return
     
     def save_timeseries(self):
@@ -1283,7 +1317,11 @@ class SpectralWidget(QWidget):
             layer_meta = {}
             if isinstance(data, dict) and isinstance(data.get("_attrs"), dict) and "acquisition" in data["_attrs"]:
                 layer_meta["acquisition"] = data["_attrs"]["acquisition"]
-            self.viewer.add_image(val, name=layer_name, metadata=layer_meta)
+            add_kw = {"name": layer_name, "metadata": layer_meta}
+            scale = self._resolve_napari_scale(val, layer_meta.get("acquisition"))
+            if scale is not None:
+                add_kw["scale"] = scale
+            self.viewer.add_image(val, **add_kw)
             logger.info(f"Added {layer_name} to napari canvas.")
         else:
             from qtpy.QtWidgets import QMessageBox
