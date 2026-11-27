@@ -10,14 +10,14 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 - **Interactive Analysis:** `Shift + Click` on any image layer to inspect single-pixel dynamics in real time.
 - **Multi-Domain View:** Instantly inspect:
   - **Time Domain:** Raw intensity trace over frames or physical elapsed time.
-  - **Frequency Domain (FFT):** Power spectrum with automatic physical **`mHz`** frequency axes whenever frame-interval metadata (`dt_s`) is available.
+  - **Frequency Domain (FFT):** Power spectrum with automatic physical **`mHz`** frequency axes whenever frame timing metadata is present.
   - **Scale-Time Domain (CWT):** Wavelet scalogram showing how oscillatory frequency content evolves over time.
 - **Customizable Wavelets:** Supports multiple wavelet families (GMW, Morlet, Bump, and more) with adjustable parameters.
 
 ### 2. Metadata- & Memory-Aware Loading (2D, 3D & 5D)
 - **Broad Format Support:** Load Nikon `.nd2`, `.tif`/`.tiff`, Zarr v2 and Zarr v3 `.zarr` stores, and 3D SPIM lightsheet timepoint sequence directories.
 - **Z-Stack Policies & Memory Budgeting:** Configurable Z-stack handling (`max`, `mean`, `focus_weighted`, `keep`) and automatic memory planning with optional downsampling before loading oversized datasets.
-- **Physical Voxel Scaling:** Automatically propagates physical `(Z, Y, X)` micron calibration (`voxel_um`) onto 3D and 5D napari image layers for true-aspect-ratio slicing and 3D viewing.
+- **Physical Voxel Scaling:** Automatically propagates physical `(Z, Y, X)` micron calibration onto 3D and 5D napari layers for true-aspect-ratio slicing and 3D viewing.
 
 ### 3. Spectral Feature Generation
 - **FFT Features:** Generate full-image feature maps for amplitude, phase, dominant frequency, and Z-scores across specified frequency bins.
@@ -49,7 +49,7 @@ Install `napari-cellstream` via pip:
 pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git
 ```
 
-**Recommended Setup:** For one-step installation of PyTorch, napari, and `cellstream` (with pure-PyTorch reductions requiring no custom scatter extension builds), create an environment using `environment_cuda.yml` or `environment_cpu.yml` from the core [`cellstream`](https://github.com/CoyleLab-UW-Madison/cellstream) repository.
+**Recommended Setup:** For a single-step setup of PyTorch, napari, and `cellstream`, create an environment using `environment_cuda.yml` or `environment_cpu.yml` from the core [`cellstream`](https://github.com/CoyleLab-UW-Madison/cellstream) repository.
 
 ---
 
