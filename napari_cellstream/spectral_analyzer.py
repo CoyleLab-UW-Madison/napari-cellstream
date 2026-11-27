@@ -3,6 +3,7 @@
 @author: coylelab @ UW-Madison
 """
 
+import os
 import torch
 import matplotlib.pyplot as plt
 import numpy as np
@@ -16,7 +17,7 @@ from qtpy.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QLabel,
                            QComboBox, QSpinBox, QCheckBox, QHBoxLayout,
                            QGroupBox, QDoubleSpinBox, QFormLayout,QFileDialog,
                            QScrollArea, QSplitter, QTreeWidget, QTreeWidgetItem,
-                           QFrame)
+                           QFrame, QTabWidget, QInputDialog)
 
 from qtpy.QtCore import Qt, Signal
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -29,6 +30,7 @@ from ssqueezepy import cwt
 
 from ._fft_widget import fft_gui_widget
 from ._cwt_widget import generate_cwt_features_widget
+from ._3d_tools_widgets import ALL_3D_TOOLS
 from ._image_tools_widgets import (
     downsample_gui_widget,
     false_color_widget,
@@ -80,6 +82,7 @@ class SpectralWidget(QWidget):
         self.canvas = None
         self.last_x = None
         self.last_y = None
+        self.last_z = None
         self.last_layer = None
         
         #timelines
@@ -98,6 +101,8 @@ class SpectralWidget(QWidget):
         # Feature dictionary tree results store
         self.cwt_count = 0
         self.fft_count = 0
+        self.reg3d_count = 0
+        self.vocoder3d_count = 0
         self.results_dict = {}
         
         # Default settings
@@ -160,9 +165,17 @@ class SpectralWidget(QWidget):
         cwt_layout.addWidget(self.cwt_gui.native)
         cwt_group.setLayout(cwt_layout)
         
-        # Load image button
+        # Load image & 3D SPIM buttons
         self.load_button = QPushButton("Load Image")
         self.load_button.clicked.connect(self.open_file_dialog)
+        self.load_3d_button = QPushButton("Load 3D / SPIM")
+        self.load_3d_button.setToolTip("Load a 5D Z-stack or multi-TIFF SPIM folder with smart tissue crop & XY pooling")
+        self.load_3d_button.clicked.connect(self.open_3d_spim_dialog)
+        load_row = QHBoxLayout()
+        load_row.setContentsMargins(0, 0, 0, 0)
+        load_row.setSpacing(6)
+        load_row.addWidget(self.load_button)
+        load_row.addWidget(self.load_3d_button)
 
         # Save plots button
         self.save_plot_button = QPushButton("Save Timeseries")
@@ -175,8 +188,8 @@ class SpectralWidget(QWidget):
         left_layout.setAlignment(Qt.AlignTop)
         left_panel.setLayout(left_layout)
         
-        left_layout.addWidget(self.load_button)
-        left_layout.addSpacing(32)
+        left_layout.addLayout(load_row)
+        left_layout.addSpacing(20)
         left_layout.addWidget(self.controls_group)
         left_layout.addWidget(fft_group)
         left_layout.addWidget(cwt_group)
@@ -317,9 +330,40 @@ class SpectralWidget(QWidget):
         image_tools_layout.addWidget(scroll_area)
         image_tools_group.setLayout(image_tools_layout)
 
+        # 3D Tools tab
+        tools_3d_panel = QWidget()
+        tools_3d_layout = QVBoxLayout(tools_3d_panel)
+        self.tools_3d_combo = QComboBox()
+        self.tools_3d_stack = QStackedWidget()
+        for label, mg_widget, result_name in ALL_3D_TOOLS:
+            self.tools_3d_combo.addItem(label)
+            if hasattr(mg_widget, "use_gpu") and not self.use_gpu:
+                mg_widget.use_gpu.value = False
+                mg_widget.use_gpu.enabled = False
+            c3d = QWidget()
+            l3d = QVBoxLayout(c3d)
+            l3d.setAlignment(Qt.AlignTop)
+            l3d.addWidget(mg_widget.native)
+            self.tools_3d_stack.addWidget(c3d)
+            try:
+                mg_widget.called.disconnect()
+            except (ValueError, TypeError):
+                pass
+            mg_widget.called.connect(lambda r, n=result_name: _dispatch_tool_result(r, n))
+        self.tools_3d_combo.currentIndexChanged.connect(self.tools_3d_stack.setCurrentIndex)
+        scroll_3d = QScrollArea()
+        scroll_3d.setWidgetResizable(True)
+        scroll_3d.setWidget(self.tools_3d_stack)
+        tools_3d_layout.addWidget(self.tools_3d_combo)
+        tools_3d_layout.addWidget(scroll_3d)
+
+        self.toolbox_tabs = QTabWidget()
+        self.toolbox_tabs.addTab(image_tools_group, "Image Toolbox")
+        self.toolbox_tabs.addTab(tools_3d_panel, "3D Tools")
+
         #Add widgets to bottom panel
         bottom_layout.addWidget(self.results_panel, 2)
-        bottom_layout.addWidget(image_tools_group, 2)
+        bottom_layout.addWidget(self.toolbox_tabs, 2)
         bottom_panel.setLayout(bottom_layout)
         bottom_panel.setMinimumWidth(100)
 
@@ -343,6 +387,104 @@ class SpectralWidget(QWidget):
         file_path, _ = QFileDialog.getOpenFileName(self, "Select Image", "", "Image Files (*.tif *.tiff *.png *.jpg *.jpeg *.nd2)")
         if file_path:
             self.load_image(file_path)
+
+    def open_3d_spim_dialog(self):
+        dir_path = QFileDialog.getExistingDirectory(self, "Select 3D SPIM / Zarr Folder (or Cancel for File)", "")
+        if dir_path:
+            self.load_volumetric_stream(dir_path)
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select 3D/5D Volume File",
+            "",
+            "Volume Files (*.tif *.tiff *.nd2 *.zarr);;All Files (*)",
+        )
+        if file_path:
+            self.load_volumetric_stream(file_path)
+
+    def load_volumetric_stream(
+        self,
+        path: str,
+        auto_crop_tissue: bool = True,
+        pool_xy: Optional[int] = None,
+        dark_offset_percentile: float = 1.0,
+        t_stride: int = 1,
+        keep_uint16: bool = True,
+    ):
+        """Stream a 5D (T, Z, C, Y, X) or SPIM folder into memory with bounded chunking, tissue crop & XY pooling."""
+        from cellstream.io import open_stream
+        from cellstream.zstack import estimate_dark_offset, find_tissue_bbox_3d, pool_volume_xy
+
+        norm_path = os.path.normpath(path)
+        stem, ext = os.path.splitext(norm_path)
+        layer_name = os.path.basename(norm_path) if os.path.isdir(norm_path) and not ext else os.path.basename(stem)
+
+        with open_stream(path) as stream:
+            meta_raw = stream.metadata
+            T_raw = max(1, int(meta_raw.sizes.get("T", 1)))
+            Y_raw = max(1, int(meta_raw.sizes.get("Y", 1)))
+            X_raw = max(1, int(meta_raw.sizes.get("X", 1)))
+
+            sample_pos = np.unique(np.linspace(0, T_raw - 1, num=min(3, T_raw)).round().astype(int)).tolist()
+            sample_5d = stream.read_frames(sample_pos, z_policy="keep")
+
+            dark_off = estimate_dark_offset(sample_5d, percentile=float(dark_offset_percentile))
+            eff_pool = max(1, int(pool_xy)) if pool_xy is not None else (4 if min(Y_raw, X_raw) >= 512 else 1)
+            crop_box = (
+                find_tissue_bbox_3d(
+                    sample_5d,
+                    dark_offset=dark_off,
+                    margin_xy_px=16,
+                    multiple_of=max(1, eff_pool),
+                )
+                if (auto_crop_tissue and min(Y_raw, X_raw) >= 48)
+                else None
+            )
+
+            t_indices = list(range(0, T_raw, max(1, int(t_stride))))
+            mem_plan = stream.plan(downsample_by=1.0 / float(eff_pool), t_stride=t_stride, z_policy="keep")
+            step = max(1, min(len(t_indices), max(8, int(mem_plan.chunk_frames))))
+
+            pooled_chunks = []
+            for s in range(0, len(t_indices), step):
+                chunk_raw = stream.read_frames(t_indices[s : s + step], z_policy="keep")
+                pooled = pool_volume_xy(chunk_raw, pool_factor=eff_pool, dark_offset=dark_off, crop_box_yx=crop_box)
+                if keep_uint16 and str(meta_raw.dtype) in ("uint16", "uint8", "int16"):
+                    pooled_np = np.clip(np.rint(pooled.numpy()), 0, 65535).astype(np.uint16)
+                else:
+                    pooled_np = pooled.numpy().astype(np.float32)
+                pooled_chunks.append(pooled_np)
+                del chunk_raw, pooled
+            vol = np.concatenate(pooled_chunks, axis=0) if len(pooled_chunks) > 1 else pooled_chunks[0]
+
+        meta_out = meta_raw.transformed(
+            downsample_by=1.0 / float(eff_pool),
+            t_stride=t_stride,
+            z_reduced=False,
+            z_policy="keep",
+        )
+        if vol.ndim == 5:
+            meta_out.sizes.update(
+                {"T": int(vol.shape[0]), "Z": int(vol.shape[1]), "C": int(vol.shape[2]), "Y": int(vol.shape[3]), "X": int(vol.shape[4])}
+            )
+        acq_dict = meta_out.to_dict()
+        layer_meta = {"acquisition": acq_dict}
+        add_kw = {"name": layer_name, "metadata": layer_meta, "colormap": "gray"}
+        scale = self._resolve_napari_scale(vol, acq_dict)
+        if scale is not None:
+            add_kw["scale"] = scale
+        layer = self.viewer.add_image(vol, **add_kw)
+        # Ensure FFT inspector spans full Nyquist frequency range for long SPIM timelapses
+        if vol.ndim >= 4 and hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
+            nyq_bins = max(128, int(vol.shape[0] // 2 + 1))
+            if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
+                self.fft_gui.max_bin.max = nyq_bins
+            if int(self.fft_gui.max_bin.value) < nyq_bins:
+                self.fft_gui.max_bin.value = nyq_bins
+        logger.info(
+            f"Loaded volumetric layer '{layer_name}' shape={vol.shape} dtype={vol.dtype} pool_xy={eff_pool} crop={crop_box}"
+        )
+        return layer
     
     def _resolve_napari_scale(self, arr: np.ndarray, acq_meta: Optional[dict] = None):
         """Return physical (Z, Y, X) scale tuple when volumetric Z spacing is present in metadata."""
@@ -363,6 +505,8 @@ class SpectralWidget(QWidget):
 
         if arr.ndim == 3 and arr.shape[0] == z_size:
             return (fz, fy, fx)
+        if arr.ndim == 4 and arr.shape[0] == z_size and arr.shape[-1] in (3, 4):
+            return (fz, fy, fx)
         if arr.ndim == 4 and arr.shape[1] == z_size:
             return (1.0, fz, fy, fx)
         if arr.ndim == 5 and arr.shape[1] == z_size:
@@ -370,7 +514,8 @@ class SpectralWidget(QWidget):
         return None
 
     def load_image(self, path: str, z_policy: str = "max"):
-        import os
+        if str(z_policy).lower() == "keep":
+            return self.load_volumetric_stream(path)
         logger.info(f"Loading image from: {path}")
         is_dir = os.path.isdir(path)
         norm_path = os.path.normpath(path)
@@ -439,19 +584,19 @@ class SpectralWidget(QWidget):
             return
             
         data = self.last_layer.data
-        if data.ndim == 3:
-            data = data[:, np.newaxis, ...]  # Add channel dimension
-        T, C, X, Y = data.shape
-        
-        # Get time series data for all channels
-        ts_data = []
-        for c in range(C):
-            ts = data[:, c, self.last_x, self.last_y].astype(np.float64)
-            ts_data.append(ts)
-            
+        if data.ndim == 5:
+            T, Z, C, X, Y = data.shape
+            z_idx = int(np.clip(self.last_z if self.last_z is not None else self.viewer.dims.current_step[1], 0, Z - 1))
+            ts_data = [data[:, z_idx, c, self.last_x, self.last_y].astype(np.float64) for c in range(C)]
+            default_name = f"pixel_z{z_idx}_{self.last_x}_{self.last_y}.csv"
+        else:
+            if data.ndim == 3:
+                data = data[:, np.newaxis, ...]  # Add channel dimension
+            T, C, X, Y = data.shape
+            ts_data = [data[:, c, self.last_x, self.last_y].astype(np.float64) for c in range(C)]
+            default_name = f"pixel_{self.last_x}_{self.last_y}.csv"
+
         ts_array = np.column_stack(ts_data)
-        
-        default_name = f"pixel_{self.last_x}_{self.last_y}.csv"
         file_path, _ = QFileDialog.getSaveFileName(
                 self, 
                 "Save Timeseries", 
@@ -651,6 +796,104 @@ class SpectralWidget(QWidget):
             child_item = QTreeWidgetItem([name, f"Array {image_data.shape}"])
             item_parent.addChild(child_item)
             self.results_dict[id(child_item)] = image_data
+            return
+
+        if isinstance(result, dict) and result.get('action') == 'add_reg3d_result':
+            reg_vol = result['data']
+            name = result.get('name', 'Registered_3D')
+            acq_meta = result.get('acq_meta', {})
+            add_kw = {
+                'name': name,
+                'colormap': 'gray',
+                'metadata': {'acquisition': acq_meta, 'source': 'register_3d'},
+            }
+            if result.get('scale') is not None:
+                add_kw['scale'] = result['scale']
+            if result.get('contrast_limits') is not None:
+                add_kw['contrast_limits'] = result['contrast_limits']
+            self.viewer.add_image(reg_vol, **add_kw)
+
+            self.reg3d_count += 1
+            shifts_df = result.get('shifts_df')
+            root = self.results_tree.invisibleRootItem()
+            reg_item = QTreeWidgetItem([f"Reg3D_Shifts_{self.reg3d_count} ({name})", f"DataFrame {shifts_df.shape}"])
+            root.addChild(reg_item)
+            self.results_dict[id(reg_item)] = shifts_df
+            reg_item.setExpanded(True)
+            self.results_tree.setCurrentItem(reg_item)
+            return
+
+        if isinstance(result, dict) and result.get('action') == 'add_vocoder3d_result':
+            vdict = result['vocoder_dict']
+            self.vocoder3d_count += 1
+            root_name = f"Vocoder_3D_Result_{self.vocoder3d_count}"
+            root_item = QTreeWidgetItem(self.results_tree)
+            root_item.setText(0, root_name)
+            root_item.setText(1, f"Dict ({len(vdict)} keys)")
+            self.populate_tree(root_item, vdict)
+            self.results_dict[id(root_item)] = vdict
+            root_item.setExpanded(True)
+            self.results_tree.setCurrentItem(root_item)
+
+            vox = result.get('voxel_um', (2.5, 0.8, 0.8))
+            scale_3d = tuple(float(v) for v in vox)
+            fmin = float(result.get('min_freq_mhz', 15.0))
+            fmax = float(result.get('max_freq_mhz', 52.0))
+            z_thr = float(result.get('z_thresh', 4.5))
+            acq_meta = result.get('acq_meta', {})
+            base_meta = {
+                'acquisition': acq_meta,
+                'voxel_um': list(scale_3d),
+                'min_freq_mhz': fmin,
+                'max_freq_mhz': fmax,
+                'z_thresh': z_thr,
+            }
+
+            if result.get('structural_zyx') is not None:
+                self.viewer.add_image(
+                    result['structural_zyx'],
+                    name='3D_structural',
+                    colormap='gray',
+                    scale=scale_3d,
+                    visible=False,
+                    metadata=dict(base_meta),
+                )
+            if result.get('z_score_zyx') is not None:
+                self.viewer.add_image(
+                    result['z_score_zyx'],
+                    name='3D_z_score',
+                    colormap='magma',
+                    scale=scale_3d,
+                    visible=False,
+                    metadata=dict(base_meta),
+                )
+            if result.get('freq_zyx') is not None:
+                self.viewer.add_image(
+                    result['freq_zyx'],
+                    name='3D_freq_mhz',
+                    colormap='turbo',
+                    contrast_limits=(fmin, fmax),
+                    scale=scale_3d,
+                    visible=False,
+                    metadata=dict(base_meta),
+                )
+            if result.get('masks_3d') is not None:
+                self.viewer.add_labels(
+                    result['masks_3d'],
+                    name='3D_domains',
+                    scale=scale_3d,
+                    visible=False,
+                    metadata=dict(base_meta),
+                )
+            if result.get('fm_slices_rgb') is not None:
+                self.viewer.add_image(
+                    result['fm_slices_rgb'],
+                    name='3D_FM_slices',
+                    rgb=True,
+                    scale=scale_3d,
+                    visible=True,
+                    metadata=dict(base_meta),
+                )
             return
 
         if isinstance(result, dict) and result.get('action') == 'generate_landscape':
@@ -1018,7 +1261,7 @@ class SpectralWidget(QWidget):
     def refresh_plots(self):
         """Refresh plots with current settings"""
         if self.last_layer and self.last_x is not None and self.last_y is not None:
-            self.process_pixel(self.last_layer, self.last_x, self.last_y)
+            self.process_pixel(self.last_layer, self.last_x, self.last_y, z=self.last_z)
             self.propagate_wavelet_params_to_cwt_widget()
     
     def get_wavelet_tuple(self):
@@ -1076,25 +1319,44 @@ class SpectralWidget(QWidget):
             pos_data = layer.world_to_data(event.position)
             spatial_coords = pos_data[-2:]
             x, y = map(int, spatial_coords)
+            z_idx = None
+            if np.asarray(layer.data).ndim == 5:
+                Z = int(layer.data.shape[1])
+                if len(pos_data) >= 5 and np.isfinite(pos_data[1]):
+                    z_idx = int(np.clip(round(float(pos_data[1])), 0, Z - 1))
+                elif len(viewer.dims.current_step) > 1:
+                    z_idx = int(np.clip(int(viewer.dims.current_step[1]), 0, Z - 1))
+                else:
+                    z_idx = Z // 2
             
             # Store the clicked position for refreshing
             self.last_layer = layer
             self.last_x = x
             self.last_y = y
+            self.last_z = z_idx
             
             # Process the pixel data
-            self.process_pixel(layer, x, y)
+            self.process_pixel(layer, x, y, z=z_idx)
                 
         except Exception as e:
             logger.error(f"Error processing click: {e}")
 
-    def process_pixel(self, layer, x, y):
-        """Process and display data for a single pixel"""
-        # Get and reshape data
+    def process_pixel(self, layer, x, y, z: Optional[int] = None):
+        """Process and display data for a single pixel (or 5D voxel)."""
+        # Get and normalize data dimensions
         data = layer.data
-        if data.ndim == 3:
-            data = data[:, np.newaxis, ...]  # Add channel dimension
-        T, C, X, Y = data.shape
+        is_5d = (data.ndim == 5)
+        if is_5d:
+            T, Z, C, X, Y = data.shape
+            if z is None:
+                z = int(self.viewer.dims.current_step[1]) if len(self.viewer.dims.current_step) > 1 else Z // 2
+            z_idx = int(np.clip(int(z), 0, Z - 1))
+            self.last_z = z_idx
+        else:
+            if data.ndim == 3:
+                data = data[:, np.newaxis, ...]  # Add channel dimension
+            T, C, X, Y = data.shape
+            z_idx = None
         
         # Validate coordinates
         if not (0 <= x < X and 0 <= y < Y):
@@ -1136,7 +1398,10 @@ class SpectralWidget(QWidget):
         
         for c in range(C):
             # Extract and normalize time series
-            ts = data[:, c, x, y].astype(np.float64)
+            if is_5d:
+                ts = data[:, z_idx, c, x, y].astype(np.float64)
+            else:
+                ts = data[:, c, x, y].astype(np.float64)
             ts -= np.mean(ts)
             
             # Time domain plot
@@ -1144,7 +1409,11 @@ class SpectralWidget(QWidget):
             ax = axes[0, c] if C > 1 else axes[0, 0]
             ax.clear()
             ax.plot(ts)
-            ax.set_title(f"Channel {c} - Time Domain" if C > 1 else "Time Domain")
+            if is_5d:
+                title_t = f"Ch {c} (Z={z_idx},{x},{y})" if C > 1 else f"Time (Z={z_idx},{x},{y})"
+            else:
+                title_t = f"Channel {c} - Time Domain" if C > 1 else "Time Domain"
+            ax.set_title(title_t, fontsize=9.5 if C > 1 else None)
             ax.set_xlabel("Time")
             
             cursor = ax.axvline(self.current_time_index, color='red', linestyle='dotted')
@@ -1166,6 +1435,11 @@ class SpectralWidget(QWidget):
             layer_meta = getattr(layer, "metadata", None) or {}
             acq_meta = layer_meta.get("acquisition", {}) if isinstance(layer_meta, dict) else {}
             fs_hz = acq_meta.get("fs_hz")
+            if fs_hz is None and acq_meta.get("dt_s"):
+                try:
+                    fs_hz = 1.0 / float(acq_meta["dt_s"])
+                except (TypeError, ValueError, ZeroDivisionError):
+                    fs_hz = None
 
             if getattr(self, 'show_nyquist', False):
                 x_vals = np.linspace(0, 1.0, len(fft))[:self.fmax]
