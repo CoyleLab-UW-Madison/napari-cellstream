@@ -563,6 +563,8 @@ class SpectralWidget(QWidget):
         self.image_tools_combo.currentIndexChanged.connect(self.image_tools_stack.setCurrentIndex)
         
         def _dispatch_tool_result(result, tool_name):
+            if result is None:
+                return
             if hasattr(result, 'returned') and hasattr(result, 'start'):
                 # It's a thread worker, connect it and start it
                 restore_func = self._show_activity_dock()
@@ -1087,6 +1089,8 @@ class SpectralWidget(QWidget):
 
     ###FFT widget components
     def handle_fft_result(self, result):
+        if result is None:
+            return
         if hasattr(result, 'returned') and hasattr(result, 'start'):
             # It's a thread worker
             restore_func = self._show_activity_dock()
@@ -1128,6 +1132,8 @@ class SpectralWidget(QWidget):
         self.cwt_gui.wavelet_parameters.value=wavelet_params
 
     def handle_cwt_result(self, results):
+        if results is None:
+            return
         if hasattr(results, 'returned') and hasattr(results, 'start'):
             restore_func = self._show_activity_dock()
             results.returned.connect(self._process_cwt_result)
@@ -1187,6 +1193,8 @@ class SpectralWidget(QWidget):
             )
 
     def handle_stft_result(self, results):
+        if results is None:
+            return
         if hasattr(results, "returned") and hasattr(results, "start"):
             restore_func = self._show_activity_dock()
             results.returned.connect(self._process_stft_result)
@@ -1242,6 +1250,8 @@ class SpectralWidget(QWidget):
 
     ### Image Tools unified handler
     def handle_image_tool_result(self, result, tool_name, parent_item=None):
+        if result is None:
+            return
         import pandas as pd
         
         # If the result is a list or tuple, process each item recursively under a group

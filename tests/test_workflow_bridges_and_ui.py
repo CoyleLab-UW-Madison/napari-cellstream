@@ -260,24 +260,32 @@ def test_lazy_uint16_stream_gui_widgets_end_to_end(tmp_path):
         vm.layers.selection.active = lyr
         fft_mod.fft_gui_widget.use_gpu.value = False
         fft_mod.fft_gui_widget.normalize_histogram.value = True
-        fft_mod.fft_gui_widget.downsample_by.value = 0.5
+        fft_mod.fft_gui_widget.downsample_by.value = 1.0
         fft_mod.fft_gui_widget.max_freq_mhz.value = 0.0
         fft_mod.fft_gui_widget.max_bin.value = 12
         fft_mod.fft_gui_widget()
         _await_condition(app, lambda: "FFT_z_score" in [l.name for l in vm.layers])
-        assert vm.layers["FFT_z_score"].data.shape == (12, 2, 12, 12)
+        assert vm.layers["FFT_z_score"].data.shape == (12, 2, 24, 24)
+
+        # Clean None return / cancel must not fail handlers
+        assert sw.handle_fft_result(None) is None
+        assert sw.handle_cwt_result(None) is None
+        assert sw.handle_stft_result(None) is None
+        assert sw.handle_image_tool_result(None, "FFT") is None
+        ok_huge, _ = tools_mod.resolve_ram_budget_or_prompt("FFT", 1024.0 * (1024**3), None)
+        assert ok_huge is False
 
         vm.layers.selection.active = lyr
         cwt_mod.generate_cwt_features_widget.use_mhz_band.value = False
         cwt_mod.generate_cwt_features_widget.min_scale.value = 2
         cwt_mod.generate_cwt_features_widget.max_scale.value = 10
         cwt_mod.generate_cwt_features_widget.num_filter_banks.value = 1
-        cwt_mod.generate_cwt_features_widget.downsample_by.value = 0.5
+        cwt_mod.generate_cwt_features_widget.downsample_by.value = 1.0
         cwt_mod.generate_cwt_features_widget.blocks.value = "4"
         cwt_mod.generate_cwt_features_widget.use_gpu.value = False
         cwt_mod.generate_cwt_features_widget()
         _await_condition(app, lambda: "amp" in [l.name for l in vm.layers])
-        assert vm.layers["amp"].data.shape == (48, 2, 12, 12)
+        assert vm.layers["amp"].data.shape == (48, 2, 24, 24)
 
         vm.layers.selection.active = lyr
         stft_mod.stft_gui_widget.n_fft.value = 16

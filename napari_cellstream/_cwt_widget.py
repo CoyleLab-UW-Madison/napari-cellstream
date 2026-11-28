@@ -65,12 +65,25 @@ def generate_cwt_features_widget(
         return
     T, C, X, Y = img.shape
 
-    if getattr(img, "is_lazy", False):
-        ds_check = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else 1.0
-        if float(T * C * X * Y) * (ds_check * ds_check) > 650_000_000:
-            raise RuntimeError(
-                "Lazy movie is too large for full CWT without tiling; use Long Movie -> Extract Stream ROI first."
-            )
+    from ._image_tools_widgets import materialize_layer_source, resolve_ram_budget_or_prompt
+
+    ds_scale = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else None
+    scale_sq = (ds_scale * ds_scale) if ds_scale is not None else 1.0
+    try:
+        src_itemsize = int(np.dtype(getattr(img, "dtype", np.float32)).itemsize)
+    except Exception:
+        src_itemsize = 4
+    t_st = max(1, int(temporal_stride))
+    in_bytes = float(T * C * X * Y) * (scale_sq * 4.0 if ds_scale is not None else float(src_itemsize))
+    n_out_maps = sum(1 for k in (return_amplitude, return_scales, return_phase, return_z_score) if k)
+    out_bytes = float(max(1, (T + t_st - 1) // t_st) * C * max(1, int(num_filter_banks)) * X * Y) * scale_sq * 4.0 * max(1, n_out_maps)
+    proceed, ds_eff = resolve_ram_budget_or_prompt("CWT", in_bytes + out_bytes + 512 * 1024**2, ds_scale)
+    if not proceed:
+        return None
+    if ds_eff != ds_scale and ds_eff is not None:
+        generate_cwt_features_widget.downsample_by.value = float(ds_eff)
+        downsample_by = float(ds_eff)
+    ds_scale = ds_eff
 
     #prepare wavelet parameters BEFORE scale conversion
     if wavelet_parameters==None:
@@ -135,6 +148,7 @@ def generate_cwt_features_widget(
     class ProgressEmitter(QObject):
         total_signal = Signal(int)
         update_signal = Signal(int)
+        desc_signal = Signal(str)
         
     emitter = ProgressEmitter()
 
@@ -151,6 +165,7 @@ def generate_cwt_features_widget(
                 self.iterable = None
             
             self.n = 0
+            emitter.desc_signal.emit("Processing blocks")
             emitter.total_signal.emit(self.total)
             
         def update(self, n=1):
@@ -176,15 +191,31 @@ def generate_cwt_features_widget(
     @thread_worker
     def _cwt_worker():
         import cellstream.cwt.utils as cwt_utils
-        from ._image_tools_widgets import layer_data_to_float_tensor
 
         original_tqdm = getattr(cwt_utils, 'tqdm', None)
         cwt_utils.tqdm = MockTqdm
         print(f"Running CWT blockwise feature generation with {wavelet} and {nv}...")
         try:
-            lazy_ds = float(downsample_by) if (getattr(img, "is_lazy", False) and 0.0 < float(downsample_by) < 0.999) else None
-            img_tensor = layer_data_to_float_tensor(img, downsample_by=lazy_ds)
-            cwt_ds_arg = None if lazy_ds is not None else downsample_by
+            read_state = {"init": False, "last": 0}
+
+            def _read_prog(done, total):
+                if getattr(generate_cwt_features_widget, '_abort_flag', False):
+                    raise RuntimeError("Job cancelled by user.")
+                if not read_state["init"]:
+                    emitter.desc_signal.emit("Reading movie frames...")
+                    emitter.total_signal.emit(max(1, int(total)))
+                    read_state["init"] = True
+                delta = max(0, int(done) - read_state["last"])
+                read_state["last"] = int(done)
+                if delta > 0:
+                    emitter.update_signal.emit(delta)
+
+            img_tensor = materialize_layer_source(
+                img,
+                downsample_by=ds_scale,
+                keep_compact=(ds_scale is None),
+                progress_cb=_read_prog,
+            )
             results = generate_cwt_image_cellstreams(
                 img=img_tensor,
                 min_scale=min_scale_eff,
@@ -194,7 +225,7 @@ def generate_cwt_features_widget(
                 blocks=blocks_val,
                 use_gpu=use_gpu,
                 bank_method=bank_method,
-                downsample_by=cwt_ds_arg,
+                downsample_by=None,
                 temporal_stride=temporal_stride,
                 detrend_window=detrend_window if int(detrend_window) >= 3 else None,
                 freq_unit="mhz" if convert_mhz_eff else "hz",
@@ -280,6 +311,7 @@ def generate_cwt_features_widget(
     pbar.set_description("Pre-allocating arrays...")
     emitter.total_signal.connect(set_total)
     emitter.update_signal.connect(pbar.update)
+    emitter.desc_signal.connect(pbar.set_description)
     worker.finished.connect(cleanup)
     return worker
 

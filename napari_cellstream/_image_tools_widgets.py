@@ -1,8 +1,10 @@
+import logging
+import os
 from magicgui import magicgui
 from magicgui.widgets import PushButton
 from napari.layers import Image, Labels
 from napari import current_viewer
-from qtpy.QtWidgets import QWidget
+from qtpy.QtWidgets import QMessageBox, QWidget
 import torch
 import numpy as np
 from napari.qt.threading import thread_worker
@@ -12,11 +14,61 @@ from cellstream.hilbert import hilbert_transform
 from cellstream.filters import create_ir_filter, apply_fir_filter, create_bandpass_filter
 from cellstream.viz import color_by_axis
 
+_logger = logging.getLogger(__name__)
+
+
+def resolve_ram_budget_or_prompt(
+    op_name: str,
+    est_bytes: float,
+    ds_scale: float | None = None,
+) -> tuple[bool, float | None]:
+    """Check estimated working-set RAM against available system memory and prompt if tight."""
+    try:
+        import psutil
+        avail_bytes = int(psutil.virtual_memory().available)
+    except Exception:
+        avail_bytes = 8 * (1024**3)
+
+    if est_bytes <= 0.85 * avail_bytes:
+        return True, ds_scale
+
+    est_gb = est_bytes / (1024**3)
+    avail_gb = avail_bytes / (1024**3)
+    is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+    if is_offscreen:
+        _logger.warning(
+            f"{op_name} estimated working set ({est_gb:.2f} GiB) exceeds 85% of available RAM ({avail_gb:.2f} GiB)."
+        )
+        if est_bytes > 2.0 * avail_bytes:
+            return False, ds_scale
+        return True, ds_scale
+
+    msg = QMessageBox()
+    msg.setWindowTitle(f"Large {op_name} Working Set")
+    msg.setIcon(QMessageBox.Warning)
+    msg.setText(
+        f"{op_name} needs roughly {est_gb:.1f} GiB of RAM, and {avail_gb:.1f} GiB is currently free.\n\n"
+        "You can downsample 0.5x on the fly (4x less RAM), proceed at full resolution anyway, "
+        "or cancel and use Long Movie -> Extract Stream ROI."
+    )
+    btn_ds = msg.addButton("Downsample 0.5x", QMessageBox.AcceptRole)
+    btn_full = msg.addButton("Run Full-Res Anyway", QMessageBox.DestructiveRole)
+    btn_cancel = msg.addButton("Cancel", QMessageBox.RejectRole)
+    msg.setDefaultButton(btn_ds)
+    msg.exec_()
+    clicked = msg.clickedButton()
+    if clicked is btn_cancel or clicked is None:
+        return False, ds_scale
+    if clicked is btn_ds:
+        next_ds = 0.5 if ds_scale is None else float(ds_scale) * 0.5
+        return True, next_ds
+    return True, ds_scale
+
 
 def layer_data_to_float_tensor(
     data,
     downsample_by: float | None = None,
-    max_lazy_elems: int = 1_200_000_000,
+    max_lazy_elems: int = 0,
     progress_cb=None,
 ) -> torch.Tensor:
     """Materialize a napari layer's array/LazyMovieStream/Tensor into a contiguous float32 Tensor."""
@@ -26,8 +78,7 @@ def layer_data_to_float_tensor(
         est_elems = float(np.prod(data.shape)) * scale_sq
         if max_lazy_elems and est_elems > float(max_lazy_elems):
             raise RuntimeError(
-                "Lazy movie is too large to process in full; "
-                "use downsample_by < 1.0 or Long Movie -> Extract Stream ROI first."
+                "Lazy movie exceeds configured limit; use downsample_by < 1.0 or Long Movie -> Extract Stream ROI."
             )
         return data.extract_roi(downsample_by=ds, progress_cb=progress_cb)
 
@@ -40,6 +91,21 @@ def layer_data_to_float_tensor(
     if ds is not None:
         ten = downsample(tensor=ten, scale=ds)
     return ten
+
+
+def materialize_layer_source(
+    data,
+    downsample_by: float | None = None,
+    keep_compact: bool = False,
+    progress_cb=None,
+):
+    """Materialize layer data, keeping compact native dtype (e.g. uint16) when downstream supports it."""
+    ds = float(downsample_by) if (downsample_by is not None and 0.0 < float(downsample_by) < 0.999) else None
+    if keep_compact and ds is None:
+        if getattr(data, "is_lazy", False) and hasattr(data, "extract_roi"):
+            return data.extract_roi(keep_dtype=True, progress_cb=progress_cb)
+        return data
+    return layer_data_to_float_tensor(data, downsample_by=ds, max_lazy_elems=0, progress_cb=progress_cb)
 
 from napari.utils import progress
 from qtpy.QtCore import QObject, Signal

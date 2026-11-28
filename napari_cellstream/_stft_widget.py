@@ -53,17 +53,26 @@ def stft_gui_widget(
     if raw_data.ndim not in (3, 4):
         raise RuntimeError(f"Expected 3D or 4D layer, got shape {raw_data.shape}")
 
-    if getattr(raw_data, "is_lazy", False):
-        T_lazy = int(raw_data.shape[0])
-        spatial_elems = int(np.prod(raw_data.shape[1:]))
-        ds_check = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else 1.0
-        if float(T_lazy * spatial_elems) * (ds_check * ds_check) > 650_000_000:
-            raise RuntimeError(
-                "Lazy movie is too large to transform in full without tiling; "
-                "use Long Movie -> Extract Stream ROI first."
-            )
+    from ._image_tools_widgets import materialize_layer_source, resolve_ram_budget_or_prompt
+
+    ds_check = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else None
+    scale_sq = (ds_check * ds_check) if ds_check is not None else 1.0
+    try:
+        src_itemsize = int(np.dtype(getattr(raw_data, "dtype", np.float32)).itemsize)
+    except Exception:
+        src_itemsize = 4
+    in_bytes = float(np.prod(raw_data.shape)) * (scale_sq * 4.0 if ds_check is not None else float(src_itemsize))
     T = int(raw_data.shape[0])
     C = 1 if int(raw_data.ndim) == 3 else int(raw_data.shape[1])
+    T_est = max(1, (T // max(1, int(hop_length))) + 1)
+    n_out_maps = sum(1 for k in (return_amplitude, return_freq_mhz, return_phase, return_z_score) if k)
+    out_bytes = float(T_est * C * int(raw_data.shape[-2]) * int(raw_data.shape[-1])) * scale_sq * 4.0 * max(1, n_out_maps)
+    proceed, ds_eff = resolve_ram_budget_or_prompt("STFT", in_bytes + out_bytes + 512 * 1024**2, ds_check)
+    if not proceed:
+        return None
+    if ds_eff != ds_check and ds_eff is not None:
+        stft_gui_widget.downsample_by.value = float(ds_eff)
+        downsample_by = float(ds_eff)
 
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
@@ -109,6 +118,7 @@ def stft_gui_widget(
     class ProgressEmitter(QObject):
         total_signal = Signal(int)
         update_signal = Signal(int)
+        desc_signal = Signal(str)
 
     emitter = ProgressEmitter()
 
@@ -124,6 +134,7 @@ def stft_gui_widget(
                 self.total = total or 0
                 self.iterable = None
             self.n = 0
+            emitter.desc_signal.emit("Computing GPU STFT blocks")
             emitter.total_signal.emit(self.total)
 
         def update(self, n=1):
@@ -149,16 +160,34 @@ def stft_gui_widget(
     @thread_worker
     def _stft_worker():
         import cellstream.stft.utils as stft_utils
-        from ._image_tools_widgets import layer_data_to_float_tensor
 
         original_tqdm = getattr(stft_utils, "tqdm", None)
         stft_utils.tqdm = MockTqdm
         try:
-            lazy_ds = ds_arg if getattr(raw_data, "is_lazy", False) else None
-            img_tensor = layer_data_to_float_tensor(raw_data, downsample_by=lazy_ds)
-            if img_tensor.ndim == 3:
+            read_state = {"init": False, "last": 0}
+
+            def _read_prog(done, total):
+                if getattr(stft_gui_widget, "_abort_flag", False):
+                    raise RuntimeError("Job cancelled by user.")
+                if not read_state["init"]:
+                    emitter.desc_signal.emit("Reading movie frames...")
+                    emitter.total_signal.emit(max(1, int(total)))
+                    read_state["init"] = True
+                delta = max(0, int(done) - read_state["last"])
+                read_state["last"] = int(done)
+                if delta > 0:
+                    emitter.update_signal.emit(delta)
+
+            img_tensor = materialize_layer_source(
+                raw_data,
+                downsample_by=ds_eff,
+                keep_compact=(ds_eff is None),
+                progress_cb=_read_prog,
+            )
+            if isinstance(img_tensor, np.ndarray) and img_tensor.ndim == 3:
+                img_tensor = np.expand_dims(img_tensor, axis=1)
+            elif isinstance(img_tensor, torch.Tensor) and img_tensor.ndim == 3:
                 img_tensor = img_tensor.unsqueeze(1)
-            stft_ds_arg = None if lazy_ds is not None else ds_arg
             res = generate_stft_image_cellstreams(
                 img=img_tensor,
                 n_fft=int(n_fft),
@@ -169,7 +198,7 @@ def stft_gui_widget(
                 max_bin=max_bin,
                 blocks=blocks_val,
                 use_gpu=bool(use_gpu),
-                downsample_by=stft_ds_arg,
+                downsample_by=None,
                 normalize_histogram=bool(normalize_histogram),
                 mean_center=bool(mean_center),
                 carrier_channel=car_ch,
@@ -236,6 +265,7 @@ def stft_gui_widget(
     pbar.set_description("Preparing STFT transform...")
     emitter.total_signal.connect(set_total)
     emitter.update_signal.connect(pbar.update)
+    emitter.desc_signal.connect(pbar.set_description)
     worker.finished.connect(cleanup)
     return worker
 

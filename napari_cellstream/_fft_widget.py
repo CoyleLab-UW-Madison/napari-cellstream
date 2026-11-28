@@ -86,21 +86,38 @@ def fft_gui_widget(
     else:
         max_bin_eff = max(2, min(nyq_bins, int(max_bin)))
 
+    from ._image_tools_widgets import materialize_layer_source, resolve_ram_budget_or_prompt
+
     ds_scale = float(downsample_by) if float(downsample_by) < 0.999 else None
-    if getattr(raw_data, "is_lazy", False):
-        scale_sq = (ds_scale * ds_scale) if ds_scale is not None else 1.0
-        est_elems = float(np.prod(raw_data.shape)) * scale_sq
-        if est_elems > 1_200_000_000:
-            raise RuntimeError(
-                "Lazy movie is too large for full FFT without downsampling or ROI extraction; "
-                "set downsample_by < 1.0 or use Long Movie -> Extract Stream ROI first."
-            )
+    scale_sq = (ds_scale * ds_scale) if ds_scale is not None else 1.0
+    try:
+        src_itemsize = int(np.dtype(getattr(raw_data, "dtype", np.float32)).itemsize)
+    except Exception:
+        src_itemsize = 4
+    n_elems = float(np.prod(raw_data.shape))
+    input_bytes = n_elems * (scale_sq * 4.0 if ds_scale is not None else float(src_itemsize))
+    c_len = 1 if int(raw_data.ndim) == 3 else int(raw_data.shape[1])
+    h_raw, w_raw = int(raw_data.shape[-2]), int(raw_data.shape[-1])
+    output_bytes = (
+        float(max_bin_eff)
+        * float(c_len)
+        * float(h_raw * w_raw)
+        * scale_sq
+        * 4.0
+        * float(max(1, len(fft_features_to_process)))
+    )
+    proceed, ds_eff = resolve_ram_budget_or_prompt("FFT", input_bytes + output_bytes + 512 * 1024**2, ds_scale)
+    if not proceed:
+        return None
+    if ds_eff != ds_scale and ds_eff is not None:
+        fft_gui_widget.downsample_by.value = float(ds_eff)
+    ds_scale = ds_eff
 
     blocks_val = 'auto' if str(blocks).strip(" '\"").lower() == 'auto' else int(str(blocks).strip(" '\""))
 
     if blocks_val != 'auto':
-        h_eff = max(1, int(round(int(raw_data.shape[-2]) * (ds_scale or 1.0))))
-        w_eff = max(1, int(round(int(raw_data.shape[-1]) * (ds_scale or 1.0))))
+        h_eff = max(1, int(round(h_raw * (ds_scale or 1.0))))
+        w_eff = max(1, int(round(w_raw * (ds_scale or 1.0))))
         num_pixels = h_eff * w_eff
         batch_size = max(1, int(num_pixels / blocks_val))
     else:
@@ -113,6 +130,7 @@ def fft_gui_widget(
     class ProgressEmitter(QObject):
         total_signal = Signal(int)
         update_signal = Signal(int)
+        desc_signal = Signal(str)
         
     emitter = ProgressEmitter()
 
@@ -129,6 +147,7 @@ def fft_gui_widget(
                 self.iterable = None
             
             self.n = 0
+            emitter.desc_signal.emit("Processing batches")
             emitter.total_signal.emit(self.total)
             
         def update(self, n=1):
@@ -154,14 +173,32 @@ def fft_gui_widget(
     @thread_worker
     def _fft_worker():
         import cellstream.fft.utils as fft_utils
-        from ._image_tools_widgets import layer_data_to_float_tensor
 
         original_tqdm = getattr(fft_utils, 'tqdm', None)
         fft_utils.tqdm = MockTqdm
         try:
+            read_state = {"init": False, "last": 0}
+
+            def _read_prog(done, total):
+                if getattr(fft_gui_widget, '_abort_flag', False):
+                    raise RuntimeError("Job cancelled by user.")
+                if not read_state["init"]:
+                    emitter.desc_signal.emit("Reading movie frames...")
+                    emitter.total_signal.emit(max(1, int(total)))
+                    read_state["init"] = True
+                delta = max(0, int(done) - read_state["last"])
+                read_state["last"] = int(done)
+                if delta > 0:
+                    emitter.update_signal.emit(delta)
+
             if ds_scale is not None:
                 print(f"Downsampling image by {ds_scale}...")
-            image_data = layer_data_to_float_tensor(raw_data, downsample_by=ds_scale)
+            image_data = materialize_layer_source(
+                raw_data,
+                downsample_by=ds_scale,
+                keep_compact=(ds_scale is None),
+                progress_cb=_read_prog,
+            )
             feature_dict = generate_fft_features(
                 image_data,
                 normalize_histogram=normalize_histogram,
@@ -178,7 +215,7 @@ def fft_gui_widget(
                         "max_bin": int(max_bin_eff),
                         "max_freq_mhz": float(max_freq_mhz),
                         "normalize_histogram": bool(normalize_histogram),
-                        "downsample_by": float(downsample_by),
+                        "downsample_by": float(ds_scale if ds_scale is not None else downsample_by),
                         "fft_features_to_process": list(fft_features_to_process),
                         "use_gpu": bool(use_gpu),
                         "acquisition": dict(acq) if acq else {},
@@ -226,6 +263,7 @@ def fft_gui_widget(
     pbar.set_description("Pre-allocating arrays...")
     emitter.total_signal.connect(set_total)
     emitter.update_signal.connect(pbar.update)
+    emitter.desc_signal.connect(pbar.set_description)
     worker.finished.connect(cleanup)
     return worker
 
