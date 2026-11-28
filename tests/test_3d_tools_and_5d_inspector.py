@@ -152,5 +152,35 @@ def test_5d_spim_load_inspector_and_3d_tools(tmp_path):
         _await_condition(app, lambda: "3D_Raycast_cutaway_turntable" in [l.name for l in vm.layers])
         ray_lyr = vm.layers["3D_Raycast_cutaway_turntable"]
         assert ray_lyr.rgb is True and ray_lyr.data.shape[0] == 12 and ray_lyr.data.ndim == 4
+
+        # 6. 3D Cutaway Wave Playback widget — even after removing 5D layers (verifying cache fallback!)
+        for lyr_5d in [l for l in list(vm.layers) if np.asarray(l.data).ndim == 5]:
+            vm.layers.remove(lyr_5d)
+
+        tools3d_mod.wave_cutaway_3d_widget.wave_mode.value = "fm_wave_cutaway"
+        tools3d_mod.wave_cutaway_3d_widget.wave_channel.value = 0
+        tools3d_mod.wave_cutaway_3d_widget.start_frame.value = 0
+        tools3d_mod.wave_cutaway_3d_widget.num_frames.value = 4
+        tools3d_mod.wave_cutaway_3d_widget.frame_stride.value = 1
+        tools3d_mod.wave_cutaway_3d_widget.subframe_interp.value = 2
+        tools3d_mod.wave_cutaway_3d_widget.z_min.value = 2.0
+        tools3d_mod.wave_cutaway_3d_widget.max_grid_size.value = 48
+        tools3d_mod.wave_cutaway_3d_widget.use_gpu.value = False
+        tools3d_mod.wave_cutaway_3d_widget()
+        _await_condition(app, lambda: "3D_Cutaway_FM_MinD_Waves" in [l.name for l in vm.layers])
+        fm_wave_lyr = vm.layers["3D_Cutaway_FM_MinD_Waves"]
+        assert fm_wave_lyr.rgb is True and fm_wave_lyr.data.shape[0] == 7 and fm_wave_lyr.data.dtype == np.uint8
+
+        tools3d_mod.wave_cutaway_3d_widget.wave_mode.value = "responder_wave_cutaway"
+        tools3d_mod.wave_cutaway_3d_widget.wave_channel.value = 1
+        tools3d_mod.wave_cutaway_3d_widget.wave_cmap.value = "coolwarm_heated"
+        tools3d_mod.wave_cutaway_3d_widget.start_frame.value = -1
+        tools3d_mod.wave_cutaway_3d_widget.num_frames.value = 4
+        tools3d_mod.wave_cutaway_3d_widget.frame_stride.value = 2
+        tools3d_mod.wave_cutaway_3d_widget.subframe_interp.value = 1
+        tools3d_mod.wave_cutaway_3d_widget()
+        _await_condition(app, lambda: "3D_Cutaway_ERK_Waves" in [l.name for l in vm.layers])
+        resp_wave_lyr = vm.layers["3D_Cutaway_ERK_Waves"]
+        assert resp_wave_lyr.rgb is True and resp_wave_lyr.data.shape[0] == 4 and resp_wave_lyr.data.dtype == np.uint8
     finally:
         sw.close()

@@ -17,6 +17,32 @@ import torch
 from ._image_tools_widgets import _add_cancel_button, _setup_progress
 
 
+_VIEWER_5D_CACHE: dict[int, dict] = {}
+_VIEWER_VOCODER3D_CACHE: dict[int, dict] = {}
+
+
+def set_viewer_5d_cache(viewer, vol_5d, acq_meta: dict, scale=None) -> None:
+    if viewer is None:
+        return
+    _VIEWER_5D_CACHE[id(viewer)] = {
+        "data": vol_5d,
+        "acq_meta": dict(acq_meta or {}),
+        "scale": scale,
+    }
+
+
+def set_viewer_vocoder3d_cache(viewer, freq_zyx, z_score_zyx, structural_zyx, masks_3d, meta: dict) -> None:
+    if viewer is None:
+        return
+    _VIEWER_VOCODER3D_CACHE[id(viewer)] = {
+        "freq_zyx": freq_zyx,
+        "z_score_zyx": z_score_zyx,
+        "structural_zyx": structural_zyx,
+        "masks_3d": masks_3d,
+        "meta": dict(meta or {}),
+    }
+
+
 def _extract_acq_params(layer) -> tuple[dict, float, tuple[float, float, float], list | None]:
     layer_meta = getattr(layer, "metadata", None) or {}
     acq = dict(layer_meta.get("acquisition", {}) or {}) if isinstance(layer_meta, dict) else {}
@@ -580,8 +606,172 @@ def raycast_3d_widget(
     return worker
 
 
+@magicgui(
+    call_button="Render 3D Wave Movie",
+    wave_mode={"choices": ["fm_wave_cutaway", "responder_wave_cutaway"]},
+    wave_channel={"min": 0, "max": 16},
+    wave_cmap={"choices": ["coolwarm_heated", "coolwarm", "afmhot", "inferno"]},
+    start_frame={"min": -1, "max": 100000},
+    num_frames={"min": 4, "max": 160},
+    frame_stride={"min": 1, "max": 32},
+    subframe_interp={"min": 1, "max": 4},
+    cutaway_deg={"step": 5.0, "min": 15.0, "max": 180.0},
+    elevation_deg={"step": 1.0, "min": -89.0, "max": 89.0},
+    rock_angle_deg={"step": 2.0, "min": 0.0, "max": 60.0},
+    z_min={"step": 0.25, "min": 0.5, "max": 50.0},
+    max_grid_size={"min": 48, "max": 256},
+)
+def wave_cutaway_3d_widget(
+    wave_mode: str = "fm_wave_cutaway",
+    wave_channel: int = 1,
+    wave_cmap: str = "coolwarm_heated",
+    start_frame: int = -1,
+    num_frames: int = 24,
+    frame_stride: int = 1,
+    subframe_interp: int = 2,
+    cutaway_deg: float = 90.0,
+    elevation_deg: float = 20.0,
+    rock_angle_deg: float = 20.0,
+    z_min: float = 4.5,
+    max_grid_size: int = 144,
+    use_gpu: bool = True,
+):
+    viewer = current_viewer()
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
+
+    vmeta = getattr(viewer, "metadata", None)
+    cache_5d = vmeta.get("_cellstream_5d_cache") if isinstance(vmeta, dict) else None
+    if cache_5d is None:
+        cache_5d = _VIEWER_5D_CACHE.get(id(viewer))
+    cache_voc = vmeta.get("_cellstream_vocoder3d_cache") if isinstance(vmeta, dict) else None
+    if cache_voc is None:
+        cache_voc = _VIEWER_VOCODER3D_CACHE.get(id(viewer))
+
+    # Resolve 5D volumetric timeseries (active 5D -> registered -> any 5D -> cache)
+    vol_5d = None
+    acq_meta: dict = {}
+    dt_s = 8.98
+    voxel_um = (2.5, 0.8, 0.8)
+
+    act_lyr = viewer.layers.selection.active
+    cand_5d = []
+    if act_lyr is not None and isinstance(act_lyr, Image) and np.asarray(act_lyr.data).ndim == 5:
+        cand_5d.append(act_lyr)
+    cand_5d.extend([l for l in viewer.layers if isinstance(l, Image) and np.asarray(l.data).ndim == 5 and l.name.endswith("_reg3d")])
+    cand_5d.extend([l for l in viewer.layers if isinstance(l, Image) and np.asarray(l.data).ndim == 5])
+
+    if cand_5d:
+        l5 = cand_5d[0]
+        vol_5d = np.asarray(l5.data)
+        acq_meta, dt_s, voxel_um, _ = _extract_acq_params(l5)
+    elif isinstance(cache_5d, dict) and cache_5d.get("data") is not None:
+        vol_5d = np.asarray(cache_5d["data"])
+        acq_meta = dict(cache_5d.get("acq_meta") or {})
+        dt_s = float(acq_meta.get("dt_s") or (1.0 / float(acq_meta["fs_hz"]) if acq_meta.get("fs_hz") else 8.98))
+        vox = acq_meta.get("voxel_um") or {}
+        voxel_um = (float(vox.get("z") or 2.5), float(vox.get("y") or 0.8), float(vox.get("x") or 0.8))
+    else:
+        raise RuntimeError("Load or register a 5D (T, Z, C, Y, X) volume first before rendering 3D wave movies.")
+
+    def _find_layer(exact_name: str, fallback_substr: str):
+        for lyr in viewer.layers:
+            if lyr.name == exact_name:
+                return lyr
+        for lyr in viewer.layers:
+            if fallback_substr in lyr.name.lower() and np.asarray(lyr.data).ndim == 3:
+                return lyr
+        return None
+
+    freq_lyr = _find_layer("3D_freq_mhz", "freq")
+    zsc_lyr = _find_layer("3D_z_score", "z_score")
+    str_lyr = _find_layer("3D_structural", "structural")
+    dom_lyr = _find_layer("3D_domains", "domain")
+
+    voc_meta = dict(cache_voc.get("meta") or {}) if isinstance(cache_voc, dict) else {}
+    freq_zyx = np.asarray(freq_lyr.data, dtype=np.float32) if freq_lyr is not None else (
+        np.asarray(cache_voc["freq_zyx"], dtype=np.float32) if isinstance(cache_voc, dict) and cache_voc.get("freq_zyx") is not None else None
+    )
+    z_score_zyx = np.asarray(zsc_lyr.data, dtype=np.float32) if zsc_lyr is not None else (
+        np.asarray(cache_voc["z_score_zyx"], dtype=np.float32) if isinstance(cache_voc, dict) and cache_voc.get("z_score_zyx") is not None else None
+    )
+    structural_zyx = np.asarray(str_lyr.data, dtype=np.float32) if str_lyr is not None else (
+        np.asarray(cache_voc["structural_zyx"], dtype=np.float32) if isinstance(cache_voc, dict) and cache_voc.get("structural_zyx") is not None else None
+    )
+    domains_zyx = np.asarray(dom_lyr.data, dtype=np.int32) if dom_lyr is not None else (
+        np.asarray(cache_voc["masks_3d"], dtype=np.int32) if isinstance(cache_voc, dict) and cache_voc.get("masks_3d") is not None else None
+    )
+
+    lmeta = (getattr(freq_lyr, "metadata", None) or {}) if freq_lyr is not None else voc_meta
+    if lmeta.get("voxel_um") is not None:
+        voxel_um = tuple(float(v) for v in lmeta["voxel_um"])
+    fmin = float(lmeta.get("min_freq_mhz", 33.0))
+    fmax = float(lmeta.get("max_freq_mhz", 46.5))
+
+    wave_cutaway_3d_widget._abort_flag = False
+    pbar, emitter, _ = _setup_progress(wave_cutaway_3d_widget, "Rendering 3D Cutaway Wave Movie...")
+
+    @thread_worker
+    def _wave_cutaway_worker():
+        from cellstream.viz3d import render_volumetric_wave_movie
+
+        dev_str = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
+        state = {"init_total": False}
+
+        def _on_progress(step_i: int, total_n: int):
+            if getattr(wave_cutaway_3d_widget, "_abort_flag", False):
+                raise RuntimeError("Job cancelled by user.")
+            if not state["init_total"]:
+                emitter.total_signal.emit(max(1, int(total_n)))
+                state["init_total"] = True
+            emitter.update_signal.emit(1)
+
+        try:
+            with torch.no_grad():
+                movie_rgb = render_volumetric_wave_movie(
+                    vol=vol_5d,
+                    freq_zyx=freq_zyx,
+                    z_score_zyx=z_score_zyx,
+                    structural_zyx=structural_zyx,
+                    domain_labels_zyx=domains_zyx,
+                    mode=wave_mode,
+                    wave_channel=wave_channel,
+                    dt_s=dt_s,
+                    min_freq_mhz=fmin,
+                    max_freq_mhz=fmax,
+                    voxel_um=voxel_um,
+                    start_frame=start_frame,
+                    num_frames=num_frames,
+                    frame_stride=frame_stride,
+                    subframe_interp=subframe_interp,
+                    wave_cmap=wave_cmap,
+                    azimuth_deg=35.0,
+                    elevation_deg=elevation_deg,
+                    rock_angle_deg=rock_angle_deg,
+                    cutaway_deg=cutaway_deg,
+                    cutaway_azimuth_deg=35.0,
+                    vmin_freq=fmin,
+                    vmax_freq=fmax,
+                    z_min=z_min,
+                    max_grid_size=max_grid_size,
+                    device=dev_str,
+                    progress_cb=_on_progress,
+                )
+            lyr_name = "3D_Cutaway_FM_MinD_Waves" if str(wave_mode).lower() == "fm_wave_cutaway" else "3D_Cutaway_ERK_Waves"
+            return {"action": "add_image", "name": lyr_name, "data": movie_rgb, "rgb": True}
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
+
+    worker = _wave_cutaway_worker()
+    _add_cancel_button(wave_cutaway_3d_widget, worker, pbar)
+    return worker
+
+
 ALL_3D_TOOLS = [
     ("3D Z-Stack Registration", register_3d_widget, "3D Registered Volume"),
     ("3D Volumetric FM Barcode", volumetric_vocoder_3d_widget, "3D FM Barcode"),
     ("3D Raycast & Turntable", raycast_3d_widget, "3D Raycast"),
+    ("3D Cutaway Wave Playback", wave_cutaway_3d_widget, "3D Cutaway Waves"),
 ]

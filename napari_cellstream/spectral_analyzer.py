@@ -30,7 +30,7 @@ from ssqueezepy import cwt
 
 from ._fft_widget import fft_gui_widget
 from ._cwt_widget import generate_cwt_features_widget
-from ._3d_tools_widgets import ALL_3D_TOOLS
+from ._3d_tools_widgets import ALL_3D_TOOLS, set_viewer_5d_cache, set_viewer_vocoder3d_cache
 from ._image_tools_widgets import (
     downsample_gui_widget,
     false_color_widget,
@@ -474,6 +474,7 @@ class SpectralWidget(QWidget):
         if scale is not None:
             add_kw["scale"] = scale
         layer = self.viewer.add_image(vol, **add_kw)
+        set_viewer_5d_cache(self.viewer, vol, acq_dict, scale=scale)
         # Ensure FFT inspector spans full Nyquist frequency range for long SPIM timelapses
         if vol.ndim >= 4 and hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
             nyq_bins = max(128, int(vol.shape[0] // 2 + 1))
@@ -812,6 +813,7 @@ class SpectralWidget(QWidget):
             if result.get('contrast_limits') is not None:
                 add_kw['contrast_limits'] = result['contrast_limits']
             self.viewer.add_image(reg_vol, **add_kw)
+            set_viewer_5d_cache(self.viewer, reg_vol, acq_meta, scale=result.get("scale"))
 
             self.reg3d_count += 1
             shifts_df = result.get('shifts_df')
@@ -847,7 +849,16 @@ class SpectralWidget(QWidget):
                 'min_freq_mhz': fmin,
                 'max_freq_mhz': fmax,
                 'z_thresh': z_thr,
+                'carrier_channel': int(vdict.get('_attrs', {}).get('carrier_channel', 1)),
             }
+            set_viewer_vocoder3d_cache(
+                self.viewer,
+                result.get("freq_zyx"),
+                result.get("z_score_zyx"),
+                result.get("structural_zyx"),
+                result.get("masks_3d"),
+                base_meta,
+            )
 
             if result.get('structural_zyx') is not None:
                 self.viewer.add_image(
