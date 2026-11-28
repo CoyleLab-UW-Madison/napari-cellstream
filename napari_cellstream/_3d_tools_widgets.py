@@ -461,7 +461,7 @@ def raycast_3d_widget(
             if lyr.name == exact_name:
                 return lyr
         for lyr in viewer.layers:
-            if fallback_substr in lyr.name.lower() and np.asarray(lyr.data).ndim == 3:
+            if fallback_substr in lyr.name.lower() and not getattr(lyr.data, "is_lazy", False) and lyr.data.ndim == 3:
                 return lyr
         return None
 
@@ -656,10 +656,10 @@ def wave_cutaway_3d_widget(
 
     act_lyr = viewer.layers.selection.active
     cand_5d = []
-    if act_lyr is not None and isinstance(act_lyr, Image) and np.asarray(act_lyr.data).ndim == 5:
+    if act_lyr is not None and isinstance(act_lyr, Image) and act_lyr.data.ndim == 5:
         cand_5d.append(act_lyr)
-    cand_5d.extend([l for l in viewer.layers if isinstance(l, Image) and np.asarray(l.data).ndim == 5 and l.name.endswith("_reg3d")])
-    cand_5d.extend([l for l in viewer.layers if isinstance(l, Image) and np.asarray(l.data).ndim == 5])
+    cand_5d.extend([l for l in viewer.layers if isinstance(l, Image) and l.data.ndim == 5 and l.name.endswith("_reg3d")])
+    cand_5d.extend([l for l in viewer.layers if isinstance(l, Image) and l.data.ndim == 5])
 
     if cand_5d:
         l5 = cand_5d[0]
@@ -679,7 +679,7 @@ def wave_cutaway_3d_widget(
             if lyr.name == exact_name:
                 return lyr
         for lyr in viewer.layers:
-            if fallback_substr in lyr.name.lower() and np.asarray(lyr.data).ndim == 3:
+            if fallback_substr in lyr.name.lower() and not getattr(lyr.data, "is_lazy", False) and lyr.data.ndim == 3:
                 return lyr
         return None
 

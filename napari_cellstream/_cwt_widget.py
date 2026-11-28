@@ -13,6 +13,7 @@ from napari.qt.threading import thread_worker
 @magicgui(
     call_button="Generate CWT Features",
     blocks={"tooltip": "Enter 'auto' or a number of blocks"},
+    temporal_stride={"min": 1, "max": 64, "tooltip": "Temporal decimation stride before CWT (1 = full rate)"},
     wavelet_choice={"visible": False},
     wavelet_parameters={"visible": False},
     nv={"visible": False},
@@ -28,6 +29,9 @@ def generate_cwt_features_widget(
     use_gpu: bool = False,
     bank_method: str = 'max_pool',
     downsample_by: float = 1.0,
+    temporal_stride: int = 1,
+    detrend_window: int = 0,
+    convert_to_mhz: bool = False,
     normalize_histogram: bool = True,
     mean_center: bool = False,
     return_amplitude: bool = True,
@@ -52,10 +56,25 @@ def generate_cwt_features_widget(
     if img.ndim != 4:
         print("Expected image shape (T, C, X, Y)")
         return
-    T, C, X, Y=img.shape
+    T, C, X, Y = img.shape
 
-    # Convert numpy to torch tensor
-    img_tensor = torch.from_numpy(img.astype('float32'))
+    if getattr(img, "is_lazy", False):
+        if T * C * X * Y > 650_000_000:
+            raise RuntimeError(
+                "Lazy movie is too large for full CWT without tiling; use Long Movie -> Extract Stream ROI first."
+            )
+        img_tensor = img.extract_roi(t_stride=1)
+    elif isinstance(img, torch.Tensor):
+        img_tensor = img.detach().float()
+    else:
+        img_tensor = torch.from_numpy(np.asarray(img, dtype="float32"))
+
+    lmeta = getattr(layer, "metadata", None) or {}
+    acq = dict(lmeta.get("acquisition") or {})
+    fs_hz = acq.get("fs_hz")
+    if fs_hz is None and acq.get("dt_s"):
+        fs_hz = 1.0 / max(float(acq["dt_s"]), 1e-12)
+    sampling = {"fs": float(fs_hz), "N": int(T)} if (convert_to_mhz and fs_hz) else None
 
     generate_cwt_features_widget._abort_flag = False
 
@@ -143,13 +162,24 @@ def generate_cwt_features_widget(
                 use_gpu=use_gpu,
                 bank_method=bank_method,
                 downsample_by=downsample_by,
+                temporal_stride=temporal_stride,
+                detrend_window=detrend_window if int(detrend_window) >= 3 else None,
+                freq_unit="mhz" if convert_to_mhz else "hz",
                 normalize_histogram=normalize_histogram,
                 mean_center=mean_center,
                 carrier_channel=carrier_channel,
                 channel_outputs=channel_outputs,
+                sampling=sampling,
                 wavelet=wavelet,
                 nv=nv
             )
+            if isinstance(results, dict) and isinstance(results.get("_attrs"), dict) and acq:
+                cwt_acq = dict(acq)
+                t_st = max(1, int(temporal_stride))
+                if t_st > 1 and cwt_acq.get("dt_s"):
+                    cwt_acq["dt_s"] = float(cwt_acq["dt_s"]) * t_st
+                    cwt_acq["fs_hz"] = 1.0 / float(cwt_acq["dt_s"])
+                results["_attrs"]["acquisition"] = cwt_acq
             return results
         finally:
             if original_tqdm is not None:

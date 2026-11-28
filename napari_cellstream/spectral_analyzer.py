@@ -30,6 +30,8 @@ from ssqueezepy import cwt
 
 from ._fft_widget import fft_gui_widget
 from ._cwt_widget import generate_cwt_features_widget
+from ._stft_widget import stft_gui_widget
+from ._long_movie_widgets import ALL_LONG_MOVIE_TOOLS
 from ._3d_tools_widgets import ALL_3D_TOOLS, set_viewer_5d_cache, set_viewer_vocoder3d_cache
 from ._image_tools_widgets import (
     downsample_gui_widget,
@@ -88,6 +90,7 @@ class SpectralWidget(QWidget):
         #timelines
         self.current_time_index = 0
         self.time_cursor_lines = []
+        self._time_cursor_specs = []
         self.spectrogram_images = []
         self.cwt_magnitudes = []
         self.toolbar = None
@@ -97,9 +100,11 @@ class SpectralWidget(QWidget):
         self.viewer.dims.events.current_step.connect(self.update_time_cursor) #time line
         self.last_update_time = 0  # store time of last update
         self.update_interval = .25  # seconds (5 Hz)
+        self._lazy_streams = []
         
         # Feature dictionary tree results store
         self.cwt_count = 0
+        self.stft_count = 0
         self.fft_count = 0
         self.reg3d_count = 0
         self.vocoder3d_count = 0
@@ -111,6 +116,11 @@ class SpectralWidget(QWidget):
         self.do_plot_zscore = True
         self.wavelet_params = {}
         self.show_nyquist = False
+        self.detrend_pixel = False
+        self.detrend_window_frames = 15
+        self.spectrogram_mode = "CWT"
+        self.stft_inspector_n_fft = 128
+        self.stft_inspector_hop = 4
         
         # Create controls
         self.create_controls()
@@ -164,18 +174,39 @@ class SpectralWidget(QWidget):
         cwt_layout = QVBoxLayout()
         cwt_layout.addWidget(self.cwt_gui.native)
         cwt_group.setLayout(cwt_layout)
+
+        #stft widget
+        self.stft_gui = stft_gui_widget
+        self.stft_gui.use_gpu.value = self.use_gpu
+        if not self.use_gpu:
+            self.stft_gui.use_gpu.enabled = False
+        self.stft_gui.called.connect(self.handle_stft_result)
+
+        stft_group = QGroupBox("     Generate STFT features")
+        stft_group.setCheckable(True)
+        stft_group.setChecked(False)
+        self.stft_gui.native.setVisible(False)
+        stft_group.toggled.connect(self.stft_gui.native.setVisible)
+
+        stft_layout = QVBoxLayout()
+        stft_layout.addWidget(self.stft_gui.native)
+        stft_group.setLayout(stft_layout)
         
-        # Load image & 3D SPIM buttons
+        # Load image, 3D SPIM & Long Stream buttons
         self.load_button = QPushButton("Load Image")
         self.load_button.clicked.connect(self.open_file_dialog)
         self.load_3d_button = QPushButton("Load 3D / SPIM")
         self.load_3d_button.setToolTip("Load a 5D Z-stack or multi-TIFF SPIM folder with smart tissue crop & XY pooling")
         self.load_3d_button.clicked.connect(self.open_3d_spim_dialog)
+        self.stream_long_button = QPushButton("Stream Long Movie")
+        self.stream_long_button.setToolTip("Open multi-hour TIFF, ND2, or Zarr lazily with bounded RAM")
+        self.stream_long_button.clicked.connect(self.open_long_movie_dialog)
         load_row = QHBoxLayout()
         load_row.setContentsMargins(0, 0, 0, 0)
         load_row.setSpacing(6)
         load_row.addWidget(self.load_button)
         load_row.addWidget(self.load_3d_button)
+        load_row.addWidget(self.stream_long_button)
 
         # Save plots button
         self.save_plot_button = QPushButton("Save Timeseries")
@@ -193,6 +224,7 @@ class SpectralWidget(QWidget):
         left_layout.addWidget(self.controls_group)
         left_layout.addWidget(fft_group)
         left_layout.addWidget(cwt_group)
+        left_layout.addWidget(stft_group)
         
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
@@ -357,9 +389,37 @@ class SpectralWidget(QWidget):
         tools_3d_layout.addWidget(self.tools_3d_combo)
         tools_3d_layout.addWidget(scroll_3d)
 
+        # Long Movie Tools tab
+        long_tools_panel = QWidget()
+        long_tools_layout = QVBoxLayout(long_tools_panel)
+        self.long_tools_combo = QComboBox()
+        self.long_tools_stack = QStackedWidget()
+        for label, mg_widget, result_name in ALL_LONG_MOVIE_TOOLS:
+            self.long_tools_combo.addItem(label)
+            if hasattr(mg_widget, "use_gpu") and not self.use_gpu:
+                mg_widget.use_gpu.value = False
+                mg_widget.use_gpu.enabled = False
+            clm = QWidget()
+            llm = QVBoxLayout(clm)
+            llm.setAlignment(Qt.AlignTop)
+            llm.addWidget(mg_widget.native)
+            self.long_tools_stack.addWidget(clm)
+            try:
+                mg_widget.called.disconnect()
+            except (ValueError, TypeError):
+                pass
+            mg_widget.called.connect(lambda r, n=result_name: _dispatch_tool_result(r, n))
+        self.long_tools_combo.currentIndexChanged.connect(self.long_tools_stack.setCurrentIndex)
+        scroll_long = QScrollArea()
+        scroll_long.setWidgetResizable(True)
+        scroll_long.setWidget(self.long_tools_stack)
+        long_tools_layout.addWidget(self.long_tools_combo)
+        long_tools_layout.addWidget(scroll_long)
+
         self.toolbox_tabs = QTabWidget()
         self.toolbox_tabs.addTab(image_tools_group, "Image Toolbox")
         self.toolbox_tabs.addTab(tools_3d_panel, "3D Tools")
+        self.toolbox_tabs.addTab(long_tools_panel, "Long Movie")
 
         #Add widgets to bottom panel
         bottom_layout.addWidget(self.results_panel, 2)
@@ -401,6 +461,51 @@ class SpectralWidget(QWidget):
         )
         if file_path:
             self.load_volumetric_stream(file_path)
+
+    def open_long_movie_dialog(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Stream Long Movie File",
+            "",
+            "Movie Files (*.ome.tif *.ome.tiff *.tif *.tiff *.nd2 *.zarr);;All Files (*)",
+        )
+        if file_path:
+            self.load_lazy_stream(file_path)
+
+    def load_lazy_stream(self, path: str, z_policy: str = "max"):
+        """Attach a multi-hour timelapse lazily as a bounded-memory napari layer."""
+        from cellstream.io import LazyMovieStream
+
+        lazy = LazyMovieStream(path, z_policy=z_policy)
+        self._lazy_streams.append(lazy)
+        acq_dict = lazy.metadata.to_dict()
+        lo, hi = lazy.sample_contrast_limits(1.0, 99.6, n_samples=5)
+
+        norm_path = os.path.normpath(path)
+        stem, _ = os.path.splitext(norm_path)
+        if stem.lower().endswith(".ome"):
+            stem = stem[:-4]
+        layer_name = os.path.basename(stem) or "LongStream"
+
+        layer = self.viewer.add_image(
+            lazy,
+            name=layer_name,
+            colormap="gray",
+            contrast_limits=(lo, hi),
+            metadata={"acquisition": acq_dict, "is_lazy_stream": True},
+        )
+        if hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
+            nyq_bins = max(128, int(lazy.shape[0] // 2 + 1))
+            if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
+                self.fft_gui.max_bin.max = nyq_bins
+            if int(self.fft_gui.max_bin.value) < nyq_bins:
+                self.fft_gui.max_bin.value = nyq_bins
+
+        logger.info(
+            f"Streaming long movie '{layer_name}' shape={lazy.shape} dtype={lazy.dtype} "
+            f"dt_s={acq_dict.get('dt_s')} contrast=({lo:.1f}, {hi:.1f})"
+        )
+        return layer
 
     def load_volumetric_stream(
         self,
@@ -577,6 +682,12 @@ class SpectralWidget(QWidget):
         if scale is not None:
             add_kw["scale"] = scale
         self.viewer.add_image(image, **add_kw)
+        if image.ndim >= 4 and hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
+            nyq_bins = max(128, int(image.shape[0] // 2 + 1))
+            if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
+                self.fft_gui.max_bin.max = nyq_bins
+            if int(self.fft_gui.max_bin.value) < nyq_bins:
+                self.fft_gui.max_bin.value = nyq_bins
         return
     
     def save_timeseries(self):
@@ -585,7 +696,12 @@ class SpectralWidget(QWidget):
             return
             
         data = self.last_layer.data
-        if data.ndim == 5:
+        if getattr(data, "is_lazy", False):
+            pt = data.read_pixel_trace(self.last_x, self.last_y, z=self.last_z)
+            C = int(pt.shape[1])
+            ts_data = [pt[:, c] for c in range(C)]
+            default_name = f"pixel_{self.last_x}_{self.last_y}.csv"
+        elif data.ndim == 5:
             T, Z, C, X, Y = data.shape
             z_idx = int(np.clip(self.last_z if self.last_z is not None else self.viewer.dims.current_step[1], 0, Z - 1))
             ts_data = [data[:, z_idx, c, self.last_x, self.last_y].astype(np.float64) for c in range(C)]
@@ -730,6 +846,53 @@ class SpectralWidget(QWidget):
                 metadata={"source": "cwt", "feature": feature}
             )
 
+    def handle_stft_result(self, results):
+        if hasattr(results, "returned") and hasattr(results, "start"):
+            restore_func = self._show_activity_dock()
+            results.returned.connect(self._process_stft_result)
+            results.finished.connect(restore_func)
+            results.start()
+        else:
+            self._process_stft_result(results)
+
+    def _process_stft_result(self, results):
+        self.stft_count += 1
+        attrs = results.get("_attrs", {}) if isinstance(results, dict) else {}
+        n_fft_val = attrs.get("n_fft", self.stft_gui.n_fft.value)
+        hop_val = int(attrs.get("hop_length", self.stft_gui.hop_length.value))
+        root_name = f"STFT_Result_{self.stft_count} (n_fft={n_fft_val}, hop={hop_val})"
+        root_item = QTreeWidgetItem(self.results_tree)
+        root_item.setText(0, root_name)
+        n_ch = sum(1 for k in results.keys() if k != "_attrs")
+        root_item.setText(1, f"Dict ({n_ch} channels)")
+        self.populate_tree(root_item, results)
+        self.results_dict[id(root_item)] = results
+
+        consolidated = {}
+        for channel_key, ch_data in results.items():
+            if channel_key == "_attrs" or not isinstance(ch_data, dict):
+                continue
+            for key, arr in ch_data.items():
+                if key not in consolidated:
+                    consolidated[key] = []
+                if isinstance(arr, torch.Tensor):
+                    arr = arr.detach().cpu().numpy()
+                elif hasattr(arr, "numpy"):
+                    arr = arr.numpy()
+                consolidated[key].append(arr)
+
+        stft_acq = attrs.get("acquisition")
+        for feature, chunks in consolidated.items():
+            stacked = np.stack(chunks, axis=0).swapaxes(0, 1)  # (T_out, banks, C, Y, X)
+            add_kw = {
+                "name": f"stft_{feature}",
+                "scale": [float(hop_val), 1.0, 1.0, 1.0, 1.0] if stacked.ndim == 5 else [float(hop_val), 1.0, 1.0],
+                "metadata": {"source": "stft", "feature": feature, "acquisition": stft_acq},
+            }
+            if feature == "freq":
+                add_kw["colormap"] = "turbo"
+            self.viewer.add_image(stacked, **add_kw)
+
     ### Image Tools unified handler
     def handle_image_tool_result(self, result, tool_name, parent_item=None):
         import pandas as pd
@@ -790,6 +953,10 @@ class SpectralWidget(QWidget):
                 kwargs['translate'] = result['translate']
             if 'rgb' in result:
                 kwargs['rgb'] = result['rgb']
+            if 'contrast_limits' in result:
+                kwargs['contrast_limits'] = result['contrast_limits']
+            if 'metadata' in result:
+                kwargs['metadata'] = result['metadata']
                 
             self.viewer.add_image(image_data, **kwargs)
             
@@ -797,6 +964,12 @@ class SpectralWidget(QWidget):
             child_item = QTreeWidgetItem([name, f"Array {image_data.shape}"])
             item_parent.addChild(child_item)
             self.results_dict[id(child_item)] = image_data
+            if hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin") and getattr(image_data, "ndim", 0) >= 3:
+                nyq_bins = max(128, int(image_data.shape[0] // 2 + 1))
+                if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
+                    self.fft_gui.max_bin.max = nyq_bins
+                if int(self.fft_gui.max_bin.value) < nyq_bins:
+                    self.fft_gui.max_bin.value = nyq_bins
             return
 
         if isinstance(result, dict) and result.get('action') == 'add_reg3d_result':
@@ -971,28 +1144,47 @@ class SpectralWidget(QWidget):
             self.results_dict[id(tool_item)] = result
             
         elif isinstance(result, dict):
-            desc = f"Dict ({len(result)} channels)"
+            attrs = result.get("_attrs") if isinstance(result.get("_attrs"), dict) else {}
+            viewer_layers = attrs.get("_viewer_layers") if isinstance(attrs, dict) else None
+            n_entries = sum(1 for k in result.keys() if k != "_attrs")
+            desc = f"Dict ({n_entries} items)"
             root = self.results_tree.invisibleRootItem()
             tool_item = QTreeWidgetItem([tool_name, desc])
             root.addChild(tool_item)
             self.results_dict[id(tool_item)] = result
-            
-            for key, array in result.items():
-                if isinstance(array, torch.Tensor):
-                    array = array.cpu().numpy()
-                elif hasattr(array, 'numpy'):
-                    array = array.numpy()
-                
-                # add to viewer
-                self.viewer.add_image(
-                    array,
-                    name=f"{tool_name} [{key}]",
-                    metadata={"source": tool_name, "channel": key}
-                )
-                
-                child_item = QTreeWidgetItem([str(key), f"Array {array.shape}"])
-                tool_item.addChild(child_item)
-                self.results_dict[id(child_item)] = array
+
+            if viewer_layers:
+                self.populate_tree(tool_item, result)
+                for lspec in viewer_layers:
+                    l_arr = lspec["data"]
+                    l_kw = {"name": lspec["name"]}
+                    for opt in ("scale", "translate", "colormap", "contrast_limits", "opacity", "rgb", "metadata"):
+                        if opt in lspec and lspec[opt] is not None:
+                            l_kw[opt] = lspec[opt]
+                    self.viewer.add_image(l_arr, **l_kw)
+            else:
+                for key, array in result.items():
+                    if key == "_attrs":
+                        continue
+                    if isinstance(array, pd.DataFrame):
+                        child_item = QTreeWidgetItem([str(key), f"DataFrame {array.shape}"])
+                        tool_item.addChild(child_item)
+                        self.results_dict[id(child_item)] = array
+                        continue
+                    if isinstance(array, torch.Tensor):
+                        array = array.cpu().numpy()
+                    elif hasattr(array, 'numpy'):
+                        array = array.numpy()
+
+                    self.viewer.add_image(
+                        array,
+                        name=f"{tool_name} [{key}]",
+                        metadata={"source": tool_name, "channel": key}
+                    )
+
+                    child_item = QTreeWidgetItem([str(key), f"Array {array.shape}"])
+                    tool_item.addChild(child_item)
+                    self.results_dict[id(child_item)] = array
                 
         else:
             desc = f"Array {result.shape}"
@@ -1050,6 +1242,32 @@ class SpectralWidget(QWidget):
         nv_layout.addWidget(self.nv_spin)
         controls_layout.addLayout(nv_layout)
         
+        # Spectrogram display selector (CWT vs STFT mHz)
+        spec_mode_layout = QHBoxLayout()
+        spec_mode_layout.addWidget(QLabel("Spectrogram:"))
+        self.spectrogram_combo = QComboBox()
+        self.spectrogram_combo.addItems(["CWT", "STFT (mHz)"])
+        self.spectrogram_combo.setCurrentText(self.spectrogram_mode)
+        self.spectrogram_combo.currentTextChanged.connect(self.spectrogram_mode_changed)
+        spec_mode_layout.addWidget(self.spectrogram_combo)
+        controls_layout.addLayout(spec_mode_layout)
+
+        # High-pass rolling detrend for long timelapses
+        detrend_row = QHBoxLayout()
+        self.detrend_check = QCheckBox("High-Pass Detrend")
+        self.detrend_check.setChecked(self.detrend_pixel)
+        self.detrend_check.setToolTip("Subtract local rolling baseline to suppress multi-hour drift (< 4 mHz)")
+        self.detrend_check.stateChanged.connect(self.detrend_changed)
+        detrend_row.addWidget(self.detrend_check)
+        detrend_row.addWidget(QLabel("Win:"))
+        self.detrend_win_spin = QSpinBox()
+        self.detrend_win_spin.setRange(3, 255)
+        self.detrend_win_spin.setSingleStep(2)
+        self.detrend_win_spin.setValue(self.detrend_window_frames)
+        self.detrend_win_spin.valueChanged.connect(self.detrend_window_changed)
+        detrend_row.addWidget(self.detrend_win_spin)
+        controls_layout.addLayout(detrend_row)
+
         # Zscore scale checkbox
         self.zscore_check = QCheckBox("Normalize Spectra")
         self.zscore_check.setChecked(self.do_plot_zscore)
@@ -1171,6 +1389,19 @@ class SpectralWidget(QWidget):
     def nyquist_changed(self, state):
         self.show_nyquist = (state == 2)
         self.refresh_plots()
+
+    def spectrogram_mode_changed(self, mode):
+        self.spectrogram_mode = str(mode)
+        self.refresh_plots()
+
+    def detrend_changed(self, state):
+        self.detrend_pixel = (state == 2)
+        self.refresh_plots()
+
+    def detrend_window_changed(self, val):
+        self.detrend_window_frames = int(val)
+        if self.detrend_pixel:
+            self.refresh_plots()
     
     def contrast_mode_changed(self, mode):
         """Handle contrast mode combo box changes."""
@@ -1310,8 +1541,13 @@ class SpectralWidget(QWidget):
         current_t = self.viewer.dims.current_step[0]  # assumes time axis is 0
         self.current_time_index = current_t
     
-        for line in self.time_cursor_lines:
-            line.set_xdata([current_t])
+        if getattr(self, "_time_cursor_specs", None):
+            for line, scale_x in self._time_cursor_specs:
+                if scale_x is not None:
+                    line.set_xdata([float(current_t) * float(scale_x)])
+        else:
+            for line in self.time_cursor_lines:
+                line.set_xdata([current_t])
     
         self.canvas.draw_idle()
         self.last_update_time = now
@@ -1331,7 +1567,7 @@ class SpectralWidget(QWidget):
             spatial_coords = pos_data[-2:]
             x, y = map(int, spatial_coords)
             z_idx = None
-            if np.asarray(layer.data).ndim == 5:
+            if layer.data.ndim == 5:
                 Z = int(layer.data.shape[1])
                 if len(pos_data) >= 5 and np.isfinite(pos_data[1]):
                     z_idx = int(np.clip(round(float(pos_data[1])), 0, Z - 1))
@@ -1356,16 +1592,25 @@ class SpectralWidget(QWidget):
         """Process and display data for a single pixel (or 5D voxel)."""
         # Get and normalize data dimensions
         data = layer.data
+        is_lazy = bool(getattr(data, "is_lazy", False))
         is_5d = (data.ndim == 5)
+        implicit_ch = False
         if is_5d:
             T, Z, C, X, Y = data.shape
             if z is None:
                 z = int(self.viewer.dims.current_step[1]) if len(self.viewer.dims.current_step) > 1 else Z // 2
             z_idx = int(np.clip(int(z), 0, Z - 1))
             self.last_z = z_idx
-        else:
-            if data.ndim == 3:
+        elif data.ndim == 3:
+            if not is_lazy:
                 data = data[:, np.newaxis, ...]  # Add channel dimension
+                T, C, X, Y = data.shape
+            else:
+                T, X, Y = data.shape
+                C = 1
+                implicit_ch = True
+            z_idx = None
+        else:
             T, C, X, Y = data.shape
             z_idx = None
         
@@ -1376,9 +1621,36 @@ class SpectralWidget(QWidget):
             
         # Clear tracking lists (fixes memory leak of orphaned Line2D references)
         self.time_cursor_lines = []
+        self._time_cursor_specs = []
         self.spectrogram_images = []
         self.cwt_magnitudes = []
         self._axes = None
+
+        traces_lazy = data.read_pixel_trace(x, y, z=z_idx) if is_lazy else None
+        layer_meta = getattr(layer, "metadata", None) or {}
+        acq_meta = layer_meta.get("acquisition", {}) if isinstance(layer_meta, dict) else {}
+        fs_hz = acq_meta.get("fs_hz")
+        dt_s = acq_meta.get("dt_s")
+        if fs_hz is None and dt_s:
+            try:
+                fs_hz = 1.0 / float(dt_s)
+            except (TypeError, ValueError, ZeroDivisionError):
+                fs_hz = None
+        if dt_s is None and fs_hz:
+            try:
+                dt_s = 1.0 / float(fs_hz)
+            except (TypeError, ValueError, ZeroDivisionError):
+                dt_s = None
+
+        use_hours = bool(dt_s is not None and float(dt_s) > 0 and T * float(dt_s) >= 3600.0)
+        if use_hours:
+            x_scale = float(dt_s) / 3600.0
+            t_axis = np.arange(T, dtype=np.float64) * x_scale
+            t_label = "Time (h)"
+        else:
+            x_scale = 1.0
+            t_axis = np.arange(T, dtype=np.float64)
+            t_label = "Time"
         
         # Clear previous plot and toolbar
         if self.canvas:
@@ -1401,7 +1673,7 @@ class SpectralWidget(QWidget):
         self.toolbar = NavigationToolbar(self.canvas, self.plot_container)
         self.plot_container.layout().addWidget(self.toolbar)
         
-        # Create subplots: 3 rows (time, FFT, CWT) x C columns
+        # Create subplots: 3 rows (time, FFT, CWT/STFT) x C columns
         if C > 1:
             axes = fig.subplots(3, C, squeeze=False)
         else:
@@ -1409,26 +1681,34 @@ class SpectralWidget(QWidget):
         
         for c in range(C):
             # Extract and normalize time series
-            if is_5d:
+            if is_lazy:
+                ts = traces_lazy[:, 0 if implicit_ch else c].astype(np.float64, copy=True)
+            elif is_5d:
                 ts = data[:, z_idx, c, x, y].astype(np.float64)
             else:
                 ts = data[:, c, x, y].astype(np.float64)
             ts -= np.mean(ts)
+            if getattr(self, "detrend_pixel", False) and T >= 5:
+                from scipy.ndimage import uniform_filter1d
+                win_w = max(3, min(int(getattr(self, "detrend_window_frames", 15)), T))
+                ts = ts - uniform_filter1d(ts, size=win_w, mode="reflect")
             
             # Time domain plot
             logger.debug("Plotting time domain")
             ax = axes[0, c] if C > 1 else axes[0, 0]
             ax.clear()
-            ax.plot(ts)
+            ax.plot(t_axis, ts)
+            det_tag = " [Detrend]" if getattr(self, "detrend_pixel", False) else ""
             if is_5d:
-                title_t = f"Ch {c} (Z={z_idx},{x},{y})" if C > 1 else f"Time (Z={z_idx},{x},{y})"
+                title_t = f"Ch {c} (Z={z_idx},{x},{y}){det_tag}" if C > 1 else f"Time (Z={z_idx},{x},{y}){det_tag}"
             else:
-                title_t = f"Channel {c} - Time Domain" if C > 1 else "Time Domain"
+                title_t = f"Channel {c} - Time Domain{det_tag}" if C > 1 else f"Time Domain{det_tag}"
             ax.set_title(title_t, fontsize=9.5 if C > 1 else None)
-            ax.set_xlabel("Time")
+            ax.set_xlabel(t_label)
             
-            cursor = ax.axvline(self.current_time_index, color='red', linestyle='dotted')
+            cursor = ax.axvline(self.current_time_index * x_scale, color='red', linestyle='dotted')
             self.time_cursor_lines.append(cursor)
+            self._time_cursor_specs.append((cursor, x_scale))
 
             logger.debug("Plotting freq domain")
             # Frequency domain plot
@@ -1437,20 +1717,11 @@ class SpectralWidget(QWidget):
             fft = np.abs(np.fft.rfft(ts))
             
             if self.do_plot_zscore:
-                fft_mean=np.mean(fft)
-                fft_std=np.std(fft)
-                fft = (fft-fft_mean)/fft_std
+                fft_mean = np.mean(fft)
+                fft_std = max(float(np.std(fft)), 1e-9)
+                fft = (fft - fft_mean) / fft_std
             
-            self.fmax=min(self.fft_gui.max_bin.value, fft.shape[0]) #adjust powerspectrum
-
-            layer_meta = getattr(layer, "metadata", None) or {}
-            acq_meta = layer_meta.get("acquisition", {}) if isinstance(layer_meta, dict) else {}
-            fs_hz = acq_meta.get("fs_hz")
-            if fs_hz is None and acq_meta.get("dt_s"):
-                try:
-                    fs_hz = 1.0 / float(acq_meta["dt_s"])
-                except (TypeError, ValueError, ZeroDivisionError):
-                    fs_hz = None
+            self.fmax = min(self.fft_gui.max_bin.value, fft.shape[0])
 
             if getattr(self, 'show_nyquist', False):
                 x_vals = np.linspace(0, 1.0, len(fft))[:self.fmax]
@@ -1468,44 +1739,86 @@ class SpectralWidget(QWidget):
                 ax.set_xlabel("FFT bin number")
                 cursor_x = min(self.current_time_index, self.fmax)
             
-            ax.plot(x_vals, fft[:self.fmax],color='#FF91A4')
+            ax.plot(x_vals, fft[:self.fmax], color='#FF91A4')
             ax.set_title("Frequency Domain")
             
             cursor = ax.axvline(cursor_x, color='red', linestyle='dotted')
             self.time_cursor_lines.append(cursor)
-            
+            self._time_cursor_specs.append((cursor, None))
 
-            # CWT plot
+            # Spectrogram plot (CWT or STFT mHz)
             ax = axes[2, c] if C > 1 else axes[2, 0]
             ax.clear()
-            
-            # Get wavelet tuple with current parameters
-            wavelet_tuple = self.get_wavelet_tuple()
-            
-            logger.debug("Plotting cwt domain")
-            # Compute CWT with the selected wavelet and parameters
-            Wx, _ = cwt(ts, wavelet=wavelet_tuple, nv=self.nv)
+            spec_mode = getattr(self, "spectrogram_mode", "CWT")
+            if spec_mode.startswith("STFT") and T >= 16:
+                n_fft_eff = max(16, min(int(getattr(self, "stft_inspector_n_fft", 128)), T))
+                hop_eff = max(1, int(getattr(self, "stft_inspector_hop", 4))) if T > 512 else 1
+                win = torch.hann_window(n_fft_eff, dtype=torch.float32)
+                stft_c = torch.stft(
+                    torch.from_numpy(ts.astype(np.float32)),
+                    n_fft=n_fft_eff,
+                    hop_length=hop_eff,
+                    window=win,
+                    center=True,
+                    pad_mode="reflect",
+                    return_complex=True,
+                ).abs().numpy()
+                if dt_s is not None and float(dt_s) > 0:
+                    stft_freqs = np.fft.rfftfreq(n_fft_eff, d=float(dt_s)) * 1000.0
+                    keep = (stft_freqs >= 0.0) & (stft_freqs <= min(65.0, float(stft_freqs[-1])))
+                    if np.any(keep):
+                        stft_c = stft_c[keep]
+                        y_lo, y_hi = float(stft_freqs[keep][0]), float(stft_freqs[keep][-1])
+                    else:
+                        y_lo, y_hi = float(stft_freqs[0]), float(stft_freqs[-1])
+                    y_lbl = "mHz"
+                else:
+                    y_lo, y_hi = 0.0, float(max(1, stft_c.shape[0] - 1))
+                    y_lbl = "Bin"
+                cwt_mag = stft_c
+                if self.do_plot_zscore:
+                    m_s = np.mean(cwt_mag, axis=0, keepdims=True)
+                    s_s = np.maximum(np.std(cwt_mag, axis=0, keepdims=True), 1e-6)
+                    cwt_mag = (cwt_mag - m_s) / s_s
+                im = ax.imshow(
+                    cwt_mag,
+                    aspect='auto',
+                    origin='lower',
+                    cmap='turbo',
+                    extent=[float(t_axis[0]), float(t_axis[-1]), y_lo, y_hi],
+                )
+                ax.set_title(f"STFT Spectrogram{det_tag}")
+                ax.set_xlabel(t_label)
+                ax.set_ylabel(y_lbl)
+            else:
+                wavelet_tuple = self.get_wavelet_tuple()
+                logger.debug("Plotting cwt domain")
+                Wx, _ = cwt(ts, wavelet=wavelet_tuple, nv=self.nv)
+                if isinstance(Wx, torch.Tensor):
+                    cwt_mag = Wx.abs().cpu().numpy()
+                else:
+                    cwt_mag = np.abs(Wx)
+                if self.do_plot_zscore:
+                    cwt_mag_mean = np.mean(cwt_mag, axis=0)
+                    cwt_mag_std = np.maximum(np.std(cwt_mag, axis=0), 1e-6)
+                    cwt_mag = (cwt_mag - cwt_mag_mean) / cwt_mag_std
+                im = ax.imshow(
+                    cwt_mag,
+                    aspect='auto',
+                    origin='lower',
+                    cmap='viridis',
+                    extent=[float(t_axis[0]), float(t_axis[-1]), 0.0, float(cwt_mag.shape[0])],
+                )
+                ax.set_title(f"CWT: {wavelet_tuple[0]}{det_tag}")
+                ax.set_xlabel(t_label)
+                ax.set_ylabel("Scale")
 
-            if isinstance(Wx, torch.Tensor):
-                cwt_mag = Wx.abs().cpu().numpy()
-            elif isinstance(Wx, np.ndarray):
-                cwt_mag = np.abs(Wx)
-
-            if self.do_plot_zscore:
-                cwt_mag_mean=np.mean(cwt_mag,axis=0)
-                cwt_mag_std=np.std(cwt_mag,axis=0)
-                cwt_mag=(cwt_mag-cwt_mag_mean)/cwt_mag_std
-           
-            logger.debug("Finalizing plots...")
-            im = ax.imshow(cwt_mag, aspect='auto', origin='lower', cmap='viridis')
             self.spectrogram_images.append(im)
             self.cwt_magnitudes.append(cwt_mag)
-            ax.set_title(f"CWT: {wavelet_tuple[0]}")
-            ax.set_xlabel("Time")
-            ax.set_ylabel("Scale")
             
-            cursor = ax.axvline(self.current_time_index, color='red', linestyle='dotted')
+            cursor = ax.axvline(self.current_time_index * x_scale, color='red', linestyle='dotted')
             self.time_cursor_lines.append(cursor)
+            self._time_cursor_specs.append((cursor, x_scale))
             
             #fig.colorbar(im, ax=ax)
         
@@ -1534,6 +1847,13 @@ class SpectralWidget(QWidget):
             self.viewer.dims.events.current_step.disconnect(self.update_time_cursor)
         except (ValueError, RuntimeError):
             pass
+
+        for ls in getattr(self, "_lazy_streams", []):
+            try:
+                ls.close()
+            except Exception:
+                pass
+        self._lazy_streams = []
 
         super().closeEvent(event)
 
