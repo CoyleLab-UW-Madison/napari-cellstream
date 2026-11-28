@@ -6,38 +6,27 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 
 ## Features
 
-### 1. Pixel Inspector
-- **Interactive Analysis:** `Shift + Click` on any image layer to inspect single-pixel dynamics in real time.
-- **Multi-Domain View:** Instantly inspect:
-  - **Time Domain:** Raw intensity trace over frames or physical elapsed time.
-  - **Frequency Domain (FFT):** Power spectrum with automatic physical **`mHz`** frequency axes whenever frame timing metadata is present.
-  - **Scale-Time Domain (CWT):** Wavelet scalogram showing how oscillatory frequency content evolves over time.
-- **Customizable Wavelets:** Supports multiple wavelet families (GMW, Morlet, Bump, and more) with adjustable parameters.
+### 1. Unified Loading, Calibration & Pixel Inspector
+- **Unified `Open Movie` Bar (`Auto | In-Memory | Lazy Stream | 3D / SPIM`) + `dt (s)` chip:** Load Nikon `.nd2`, `.tif`/`.tiff`, Zarr v2/v3 `.zarr` stores, multi-hour OME-TIFF streams, and 3D Flamingo SPIM timepoint folders from one loader bar, and adjust frame interval `dt (s)` live when acquisition metadata is missing or overridden.
+- **Z-Stack Policies & Memory Budgeting:** Configurable Z-stack handling (`max`, `mean`, `focus_weighted`, `keep`), memory strategy planning (`cellstream.metadata.plan_memory_strategy`), and automatic spatial/temporal downsampling prompts before loading oversized stacks.
+- **Physical Voxel Scaling & `mHz` Axes:** Automatically propagates `AcquisitionMetadata` (`dt_s`, `fs_hz`, `voxel_um`) onto 3D, 4D, and 5D napari layers so **Pixel Inspector** (`Shift + Click`) reports Time Domain, FFT (`mHz`), and Wavelet Scalograms in physical units.
+- **`Sync Band -> Transforms`:** Pushes an inspected pixel's frequency band directly into FFT (`max_freq_mhz`), CWT (`use_mhz_band`, `min_freq_mhz`–`max_freq_mhz`), and STFT parameters without manual bin/scale arithmetic.
+- **Customizable Wavelets:** Supports GMW (`gamma`, `beta`), Morlet (`mu`), Bump, and additional wavelet families with interactive parameter controls.
 
-### 2. Metadata- & Memory-Aware Loading (2D, 3D & 5D)
-- **Broad Format Support:** Load Nikon `.nd2`, `.tif`/`.tiff`, Zarr v2 and Zarr v3 `.zarr` stores, and 3D SPIM lightsheet timepoint sequence directories.
-- **Z-Stack Policies & Memory Budgeting:** Configurable Z-stack handling (`max`, `mean`, `focus_weighted`, `keep`) and automatic memory planning with optional downsampling before loading oversized datasets.
-- **Physical Voxel Scaling:** Automatically propagates physical `(Z, Y, X)` micron calibration onto 3D and 5D napari layers for true-aspect-ratio slicing and 3D viewing.
+### 2. Spectral Feature Generation (FFT, CWT & STFT)
+- **FFT Features:** Non-blocking GPU/CPU full-image amplitude, normalized amplitude, phase, dominant frequency, and Z-score maps constrained by frequency bin or physical `max_freq_mhz`.
+- **CWT Features:** Block-wise continuous wavelet decomposition across scales or physical `mHz` bands; automatically emits clean 4D `(T, C, Y, X)` napari layers when `num_filter_banks == 1` while preserving canonical shapes in Results History.
+- **STFT Features:** Rolling short-time spectral & FM-frequency maps (`Generate STFT features`) tuned for long, non-stationary recordings.
 
-### 3. Spectral Feature Generation
-- **FFT Features:** Generate full-image feature maps for amplitude, phase, dominant frequency, and Z-scores across specified frequency bins.
-- **CWT Features:** Perform block-wise continuous wavelet decomposition across scales and bands.
-- **GPU Acceleration:** Run spectral transforms on CUDA, Apple Silicon (MPS), or CPU seamlessly.
+### 3. Image Toolbox, 3D Tools & Long Movie Tabs
+- **Image Toolbox:** GPU-accelerated **Phase Features** (analytical phase, topological defects), **Phase Velocity & Flow Topology** (**Transport Highways**, **Static Streamlines**, vector overlays, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR / Bandpass Filter**, **Image Registration**, **Hann Window**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
+- **3D Tools:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode** (`seg3d`), **3D Raycast & Turntable** (`cutaway_turntable`, `smoked_glass`), and **3D Cutaway Wave Playback** inside a live volume cutout.
+- **Long Movie:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **STFT / FM Ridge Tracker**.
 
-### 4. Phase Dynamics, Velocity, FTLE & Image Processing Tools
-A suite of GPU-accelerated processing tools accessible directly from the sidebar:
-- **Phase Features:** Unified extraction of analytical phase and topological winding numbers (phase defects).
-- **Phase Velocity & Flow Topology:** GPU-accelerated streamline tracer producing **Transport Highways**, **Static Streamlines**, dense angle/magnitude fields, vector overlays, and **Forward & Backward FTLE** (Finite-Time Lyapunov Exponent) maps.
-- **Downsample Image:** Spatial or temporal downsampling for rapid interactive exploration.
-- **False-Color Spectra:** Color-coded projections across time, frequency, or scale axes.
-- **Hilbert Transform:** Instantaneous amplitude and phase extraction.
-- **FIR / Bandpass Filter:** Single-pass or bandpass temporal filtering to isolate target frequency bands.
-- **Image Registration:** Drift correction across time-series stacks.
-- **Hann Window & Temporal Convolution:** Leakage-reducing temporal windowing and custom kernel convolution.
-
-### 5. Zarr v2/v3 Results Tree & Saving
-- **Unified Results Tree:** Browse raw stacks, spectral maps, and phase-velocity layers cleanly from the results panel.
-- **Direct Zarr Export:** Toggle `save_to_zarr` to persist generated layers cleanly back into source or output Zarr v2/v3 stores.
+### 4. Zarr v2/v3 Results History & CLI `.toml` Export
+- **Unified Results Tree:** Browse raw stacks, spectral maps, Zarr crops, DataFrames, and 3D feature volumes from the **Results History** panel.
+- **Zarr & Table Export:** Click **Write to Zarr** or **Load Zarr** (compatible with Zarr v2/v3), or save summary DataFrames as Parquet (with transparent CSV fallback).
+- **Reproducible CLI Workflows (`Export .toml`):** Export any **Results History** entry straight into a `cellstream run` `.toml` pipeline for headless/cluster execution.
 
 ---
 
@@ -61,14 +50,16 @@ pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git
    ```
 2. **Open the plugin:**
    Go to `Plugins` -> `napari-cellstream: cellstream spectral analyzer` (`Spectral Viewer`).
-3. **Pixel Inspector:**
-   - Click **Activate Pixel Inspector**.
-   - Select any time-series or 5D volumetric layer (`(T, C, Y, X)`, `(T, Z, C, Y, X)`, or `(T, Y, X)`).
-   - `Shift + Click` on a pixel to view its time-domain, FFT (`mHz`), and CWT views in the sidebar.
-4. **Generate Features & Phase Dynamics:**
-   - Use **Generate FFT features**, **Generate CWT features**, **Phase Features**, or the **Phase Velocity** / **Image Tools** panels to compute layers and inspect transport highways or FTLE fields.
-5. **Zarr Results Management:**
-   - Double-click items in the Results Tree to add properly scaled layers to napari, or enable `save_to_zarr` to archive computed outputs.
+3. **Open Movie & Calibrate:**
+   Use **Open Movie** (`Auto | In-Memory | Lazy Stream | 3D / SPIM`) to load `.nd2`, `.tif`/`.tiff`, `.zarr`, or SPIM folders cleanly, and verify/override frame spacing with the **`dt (s)`** chip.
+4. **Pixel Inspector & `Sync Band -> Transforms`:**
+   - Enable **Activate Pixel Inspector**, select a time-series or 5D layer, and `Shift + Click` a pixel to inspect time-domain traces, `mHz` FFT spectra, and CWT scalograms.
+   - Click **`Sync Band -> Transforms`** to propagate the inspected frequency window directly to FFT, CWT, and STFT widgets.
+5. **Generate Features & Explore Tools:**
+   - Run **Generate FFT features**, **Generate CWT features**, **Generate STFT features**, or switch across **Image Toolbox**, **3D Tools**, and **Long Movie** tabs.
+6. **Results History, Zarr & CLI Export:**
+   - Double-click **Results History** entries to add scaled layers to napari, click **Write to Zarr** / **Load Zarr** for Zarr v2/v3 archiving, or click **Export .toml** to export reproducible `cellstream run` CLI pipelines.
+   - See `TUTORIALS/` in the [cellstream](https://github.com/CoyleLab-UW-Madison/cellstream) repository for four end-to-end GUI video tutorials and matching `.toml` workflows.
 
 ---
 

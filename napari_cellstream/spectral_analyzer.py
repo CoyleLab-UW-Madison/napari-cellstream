@@ -2433,24 +2433,25 @@ class SpectralWidget(QWidget):
 
         import pandas as pd
         if isinstance(data, pd.DataFrame):
-            # Save DataFrames as Parquet instead of Zarr
+            # Save DataFrames as Parquet (or CSV fallback if pyarrow is absent)
             suggested_name = root_item.text(0).replace(" ", "_").replace("=", "-").replace(",", "") + ".parquet"
             file_path, _ = QFileDialog.getSaveFileName(
                 self,
                 "Save DataFrame",
                 suggested_name,
-                "Parquet Files (*.parquet);;All Files (*)"
+                "Parquet / CSV Files (*.parquet *.csv);;Parquet Files (*.parquet);;CSV Files (*.csv);;All Files (*)"
             )
             if not file_path:
                 return
             try:
-                data.to_parquet(file_path, index=False)
+                from cellstream.io import save_dataframe_safely
+                saved_path = save_dataframe_safely(data, file_path)
                 from qtpy.QtWidgets import QMessageBox
-                QMessageBox.information(self, "Save Successful", f"Successfully saved DataFrame as Parquet to:\n{file_path}")
+                QMessageBox.information(self, "Save Successful", f"Successfully saved DataFrame to:\n{saved_path}")
             except Exception as e:
-                logger.error(f"Error writing DataFrame to Parquet: {e}")
+                logger.error(f"Error writing DataFrame: {e}")
                 from qtpy.QtWidgets import QMessageBox
-                QMessageBox.critical(self, "Save Failed", f"Failed to save Parquet:\n{str(e)}")
+                QMessageBox.critical(self, "Save Failed", f"Failed to save DataFrame:\n{str(e)}")
             return
             
         if isinstance(data, dict) and 'edges' in data and 'mean' in data:
