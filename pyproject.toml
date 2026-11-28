@@ -31,7 +31,7 @@ dependencies = [
     "tifffile",
     "qtpy",
     "npe2",
-    "cellstream",
+    "cellstream>=0.2.0",
     "pandas",
     "zarr",
     "superqt",

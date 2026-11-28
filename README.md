@@ -32,13 +32,14 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 
 ## Installation
 
-Install `napari-cellstream` via pip:
+Install both packages from the paired `cellstream2` branches via `pip`:
 
 ```bash
-pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git
+pip install git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2
+pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2
 ```
 
-**Recommended Setup:** For a single-step setup of PyTorch, napari, and `cellstream`, create an environment using `environment_cuda.yml` or `environment_cpu.yml` from the core [`cellstream`](https://github.com/CoyleLab-UW-Madison/cellstream) repository.
+**Recommended Setup:** For a single-step setup of PyTorch, napari, and `cellstream`, create an environment using `environment_cuda.yml` or `environment_cpu.yml` from the core [`cellstream` (`cellstream2`)](https://github.com/CoyleLab-UW-Madison/cellstream/tree/cellstream2) repository.
 
 ---
 
@@ -59,10 +60,10 @@ pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git
    - Run **Generate FFT features**, **Generate CWT features**, **Generate STFT features**, or switch across **Image Toolbox**, **3D Tools**, and **Long Movie** tabs.
 6. **Results History, Zarr & CLI Export:**
    - Double-click **Results History** entries to add scaled layers to napari, click **Write to Zarr** / **Load Zarr** for Zarr v2/v3 archiving, or click **Export .toml** to export reproducible `cellstream run` CLI pipelines.
-   - See `TUTORIALS/` in the [cellstream](https://github.com/CoyleLab-UW-Madison/cellstream) repository for four end-to-end GUI video tutorials and matching `.toml` workflows.
+   - See [`TUTORIALS/`](https://github.com/CoyleLab-UW-Madison/cellstream/tree/cellstream2/TUTORIALS) in the `cellstream` repository for four end-to-end GUI video tutorials and matching `.toml` workflows.
 
 ---
 
 ## Dependencies
 
-Depends on the [cellstream](https://github.com/CoyleLab-UW-Madison/cellstream) package (`>=0.2.0` recommended for 3D/5D scale propagation, Zarr v3, and `mHz` spectral axes).
+Depends on the [`cellstream`](https://github.com/CoyleLab-UW-Madison/cellstream/tree/cellstream2) package (`>=0.2.0` required for 3D/5D scale propagation, lazy streaming, Zarr v3, and `mHz` spectral axes).
