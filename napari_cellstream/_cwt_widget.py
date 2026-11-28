@@ -66,15 +66,11 @@ def generate_cwt_features_widget(
     T, C, X, Y = img.shape
 
     if getattr(img, "is_lazy", False):
-        if T * C * X * Y > 650_000_000:
+        ds_check = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else 1.0
+        if float(T * C * X * Y) * (ds_check * ds_check) > 650_000_000:
             raise RuntimeError(
                 "Lazy movie is too large for full CWT without tiling; use Long Movie -> Extract Stream ROI first."
             )
-        img_tensor = img.extract_roi(t_stride=1)
-    elif isinstance(img, torch.Tensor):
-        img_tensor = img.detach().float()
-    else:
-        img_tensor = torch.from_numpy(np.asarray(img, dtype="float32"))
 
     #prepare wavelet parameters BEFORE scale conversion
     if wavelet_parameters==None:
@@ -180,10 +176,15 @@ def generate_cwt_features_widget(
     @thread_worker
     def _cwt_worker():
         import cellstream.cwt.utils as cwt_utils
+        from ._image_tools_widgets import layer_data_to_float_tensor
+
         original_tqdm = getattr(cwt_utils, 'tqdm', None)
         cwt_utils.tqdm = MockTqdm
         print(f"Running CWT blockwise feature generation with {wavelet} and {nv}...")
         try:
+            lazy_ds = float(downsample_by) if (getattr(img, "is_lazy", False) and 0.0 < float(downsample_by) < 0.999) else None
+            img_tensor = layer_data_to_float_tensor(img, downsample_by=lazy_ds)
+            cwt_ds_arg = None if lazy_ds is not None else downsample_by
             results = generate_cwt_image_cellstreams(
                 img=img_tensor,
                 min_scale=min_scale_eff,
@@ -193,7 +194,7 @@ def generate_cwt_features_widget(
                 blocks=blocks_val,
                 use_gpu=use_gpu,
                 bank_method=bank_method,
-                downsample_by=downsample_by,
+                downsample_by=cwt_ds_arg,
                 temporal_stride=temporal_stride,
                 detrend_window=detrend_window if int(detrend_window) >= 3 else None,
                 freq_unit="mhz" if convert_mhz_eff else "hz",

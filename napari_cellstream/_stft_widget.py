@@ -56,20 +56,14 @@ def stft_gui_widget(
     if getattr(raw_data, "is_lazy", False):
         T_lazy = int(raw_data.shape[0])
         spatial_elems = int(np.prod(raw_data.shape[1:]))
-        if T_lazy * spatial_elems > 650_000_000:
+        ds_check = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else 1.0
+        if float(T_lazy * spatial_elems) * (ds_check * ds_check) > 650_000_000:
             raise RuntimeError(
                 "Lazy movie is too large to transform in full without tiling; "
                 "use Long Movie -> Extract Stream ROI first."
             )
-        img_tensor = raw_data.extract_roi()
-    elif isinstance(raw_data, torch.Tensor):
-        img_tensor = raw_data.detach().float()
-    else:
-        img_tensor = torch.from_numpy(np.asarray(raw_data, dtype=np.float32))
-
-    if img_tensor.ndim == 3:
-        img_tensor = img_tensor.unsqueeze(1)
-    T, C, Y, X = img_tensor.shape
+    T = int(raw_data.shape[0])
+    C = 1 if int(raw_data.ndim) == 3 else int(raw_data.shape[1])
 
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
@@ -155,10 +149,16 @@ def stft_gui_widget(
     @thread_worker
     def _stft_worker():
         import cellstream.stft.utils as stft_utils
+        from ._image_tools_widgets import layer_data_to_float_tensor
 
         original_tqdm = getattr(stft_utils, "tqdm", None)
         stft_utils.tqdm = MockTqdm
         try:
+            lazy_ds = ds_arg if getattr(raw_data, "is_lazy", False) else None
+            img_tensor = layer_data_to_float_tensor(raw_data, downsample_by=lazy_ds)
+            if img_tensor.ndim == 3:
+                img_tensor = img_tensor.unsqueeze(1)
+            stft_ds_arg = None if lazy_ds is not None else ds_arg
             res = generate_stft_image_cellstreams(
                 img=img_tensor,
                 n_fft=int(n_fft),
@@ -169,7 +169,7 @@ def stft_gui_widget(
                 max_bin=max_bin,
                 blocks=blocks_val,
                 use_gpu=bool(use_gpu),
-                downsample_by=ds_arg,
+                downsample_by=stft_ds_arg,
                 normalize_histogram=bool(normalize_histogram),
                 mean_center=bool(mean_center),
                 carrier_channel=car_ch,

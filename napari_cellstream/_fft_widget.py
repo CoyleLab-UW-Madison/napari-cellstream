@@ -65,10 +65,7 @@ def fft_gui_widget(
 
     print(f"Performing blocked FFT processing using device: {device}")
         
-    image_data = layer.data
-    
-    if isinstance(image_data, np.ndarray):
-        image_data = torch.from_numpy(image_data.astype('float32'))
+    raw_data = layer.data
 
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
@@ -76,7 +73,7 @@ def fft_gui_widget(
     if fs_hz is None and acq.get("dt_s"):
         fs_hz = 1.0 / max(float(acq["dt_s"]), 1e-12)
 
-    T_len = int(image_data.shape[0])
+    T_len = int(raw_data.shape[0])
     nyq_bins = max(2, T_len // 2 + 1)
     if float(max_freq_mhz) > 0.0 and fs_hz:
         _, hi_b = freq_mhz_to_fft_bins(
@@ -88,16 +85,24 @@ def fft_gui_widget(
         max_bin_eff = nyq_bins if hi_b is None else max(2, min(nyq_bins, int(hi_b)))
     else:
         max_bin_eff = max(2, min(nyq_bins, int(max_bin)))
-    
-    if downsample_by < 1:
-        print(f"Downsampling image by {downsample_by}...")
-        image_data=downsample(image_data,downsample_by)
-        
+
+    ds_scale = float(downsample_by) if float(downsample_by) < 0.999 else None
+    if getattr(raw_data, "is_lazy", False):
+        scale_sq = (ds_scale * ds_scale) if ds_scale is not None else 1.0
+        est_elems = float(np.prod(raw_data.shape)) * scale_sq
+        if est_elems > 1_200_000_000:
+            raise RuntimeError(
+                "Lazy movie is too large for full FFT without downsampling or ROI extraction; "
+                "set downsample_by < 1.0 or use Long Movie -> Extract Stream ROI first."
+            )
+
     blocks_val = 'auto' if str(blocks).strip(" '\"").lower() == 'auto' else int(str(blocks).strip(" '\""))
 
     if blocks_val != 'auto':
-        num_pixels=image_data.shape[-2] * image_data.shape[-1]
-        batch_size=int(num_pixels/blocks_val)
+        h_eff = max(1, int(round(int(raw_data.shape[-2]) * (ds_scale or 1.0))))
+        w_eff = max(1, int(round(int(raw_data.shape[-1]) * (ds_scale or 1.0))))
+        num_pixels = h_eff * w_eff
+        batch_size = max(1, int(num_pixels / blocks_val))
     else:
         batch_size = 'auto'
 
@@ -149,9 +154,14 @@ def fft_gui_widget(
     @thread_worker
     def _fft_worker():
         import cellstream.fft.utils as fft_utils
+        from ._image_tools_widgets import layer_data_to_float_tensor
+
         original_tqdm = getattr(fft_utils, 'tqdm', None)
         fft_utils.tqdm = MockTqdm
         try:
+            if ds_scale is not None:
+                print(f"Downsampling image by {ds_scale}...")
+            image_data = layer_data_to_float_tensor(raw_data, downsample_by=ds_scale)
             feature_dict = generate_fft_features(
                 image_data,
                 normalize_histogram=normalize_histogram,

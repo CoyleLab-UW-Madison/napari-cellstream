@@ -12,6 +12,35 @@ from cellstream.hilbert import hilbert_transform
 from cellstream.filters import create_ir_filter, apply_fir_filter, create_bandpass_filter
 from cellstream.viz import color_by_axis
 
+
+def layer_data_to_float_tensor(
+    data,
+    downsample_by: float | None = None,
+    max_lazy_elems: int = 1_200_000_000,
+    progress_cb=None,
+) -> torch.Tensor:
+    """Materialize a napari layer's array/LazyMovieStream/Tensor into a contiguous float32 Tensor."""
+    ds = float(downsample_by) if (downsample_by is not None and 0.0 < float(downsample_by) < 0.999) else None
+    if getattr(data, "is_lazy", False) and hasattr(data, "extract_roi"):
+        scale_sq = (ds * ds) if ds is not None else 1.0
+        est_elems = float(np.prod(data.shape)) * scale_sq
+        if max_lazy_elems and est_elems > float(max_lazy_elems):
+            raise RuntimeError(
+                "Lazy movie is too large to process in full; "
+                "use downsample_by < 1.0 or Long Movie -> Extract Stream ROI first."
+            )
+        return data.extract_roi(downsample_by=ds, progress_cb=progress_cb)
+
+    if isinstance(data, torch.Tensor):
+        ten = data.detach().float()
+    else:
+        arr = np.asarray(data, dtype=np.float32)
+        ten = torch.from_numpy(np.ascontiguousarray(arr))
+
+    if ds is not None:
+        ten = downsample(tensor=ten, scale=ds)
+    return ten
+
 from napari.utils import progress
 from qtpy.QtCore import QObject, Signal
 
@@ -103,7 +132,7 @@ def downsample_gui_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
+    raw_data = layer.data
     downsample_gui_widget._abort_flag = False
 
     pbar, emitter, _ = _setup_progress(downsample_gui_widget, "Downsampling...")
@@ -112,7 +141,16 @@ def downsample_gui_widget(
     def _downsample_worker():
         try:
             emitter.total_signal.emit(1)
-            ds = downsample(tensor=img, scale=downsample_by, is_mask=is_mask)
+            if (
+                getattr(raw_data, "is_lazy", False)
+                and hasattr(raw_data, "extract_roi")
+                and not is_mask
+                and 0.0 < float(downsample_by) < 0.999
+            ):
+                ds = layer_data_to_float_tensor(raw_data, downsample_by=downsample_by)
+            else:
+                img = layer_data_to_float_tensor(raw_data)
+                ds = downsample(tensor=img, scale=downsample_by, is_mask=is_mask)
             if getattr(downsample_gui_widget, '_abort_flag', False):
                 raise RuntimeError("Cancelled")
             emitter.update_signal.emit(1)
@@ -139,8 +177,8 @@ def false_color_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
-    img_ndim = img.dim()
+    raw_data = layer.data
+    img_ndim = int(raw_data.ndim)
     
     # Handle negative axis indexing properly for generic slicing
     _axis = axis if axis >= 0 else img_ndim + axis
@@ -150,7 +188,6 @@ def false_color_widget(
     # Generically slice along the chosen axis
     slices = [slice(None)] * img_ndim
     slices[_axis] = slice(min_slice, max_slice)
-    img = img[tuple(slices)]
 
     false_color_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(false_color_widget, "Generating colors...")
@@ -161,6 +198,8 @@ def false_color_widget(
         original_tqdm = getattr(viz, 'tqdm', None)
         viz.tqdm = MockTqdm
         try:
+            slc = raw_data[tuple(slices)]
+            img = layer_data_to_float_tensor(slc)
             cc = color_by_axis(img=img, axis=axis, cmap=colormap)
             return cc.detach().cpu().numpy()
         finally:
@@ -189,7 +228,7 @@ def hilbert_transform_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
+    raw_data = layer.data
     hilbert_transform_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(hilbert_transform_widget, "Hilbert Transform...")
 
@@ -199,6 +238,7 @@ def hilbert_transform_widget(
         original_tqdm = getattr(ht_module, 'tqdm', None)
         ht_module.tqdm = MockTqdm
         try:
+            img = layer_data_to_float_tensor(raw_data)
             bz = 'auto' if str(batch_size).lower() == 'auto' else int(batch_size)
             ht = hilbert_transform(
                 image=img,
@@ -236,7 +276,7 @@ def fir_filter_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
+    raw_data = layer.data
     fir_filter_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(fir_filter_widget, "Applying Filter...")
 
@@ -246,6 +286,7 @@ def fir_filter_widget(
         original_tqdm = getattr(flt_module, 'tqdm', None)
         flt_module.tqdm = MockTqdm
         try:
+            img = layer_data_to_float_tensor(raw_data)
             if filter_type == 'bandpass':
                 ir = create_bandpass_filter(low_cutoff=cutoff_freq_low, high_cutoff=cutoff_freq_high, window_size=window_size)
             elif filter_type == 'high_pass':
@@ -285,7 +326,7 @@ def image_registration_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
+    raw_data = layer.data
     image_registration_widget._abort_flag = False
     pbar, emitter, _ = _setup_progress(image_registration_widget, "Registering...")
 
@@ -294,6 +335,7 @@ def image_registration_widget(
         from cellstream.registration import register_and_transform_image_timeseries
         try:
             emitter.total_signal.emit(1)
+            img = layer_data_to_float_tensor(raw_data)
             registered = register_and_transform_image_timeseries(
                 img=img,
                 reg_channel=reg_channel,
@@ -329,7 +371,7 @@ def pixel_profile_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
+    raw_data = layer.data
     pixel_profile_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(pixel_profile_widget, "Profiling Pixels...")
 
@@ -340,6 +382,7 @@ def pixel_profile_widget(
         original_tqdm = getattr(fft_utils, 'tqdm', None)
         fft_utils.tqdm = MockTqdm
         try:
+            img = layer_data_to_float_tensor(raw_data)
             device = 'cuda' if torch.cuda.is_available() else 'cpu'
             bz = 'auto' if str(fft_batch_size).lower() == 'auto' else int(fft_batch_size)
             df = profile_image_pixels(
@@ -407,7 +450,7 @@ def hann_filter_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
+    raw_data = layer.data
     hann_filter_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(hann_filter_widget, "Applying Hann Filter...")
 
@@ -419,6 +462,7 @@ def hann_filter_widget(
         original_tqdm = getattr(cs_utils, 'tqdm', None)
         cs_utils.tqdm = MockTqdm
         try:
+            img = layer_data_to_float_tensor(raw_data)
             res = hann_image_series(img=img, norm_histogram=norm_histogram)
             return res.detach().cpu().numpy()
         finally:
@@ -443,7 +487,7 @@ def temporal_convolution_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    img = torch.from_numpy(layer.data.astype('float32'))
+    raw_data = layer.data
     temporal_convolution_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(temporal_convolution_widget, "Convolving Timeseries...")
 
@@ -455,6 +499,7 @@ def temporal_convolution_widget(
         original_tqdm = getattr(cs_utils, 'tqdm', None)
         cs_utils.tqdm = MockTqdm
         try:
+            img = layer_data_to_float_tensor(raw_data)
             # Parse kernel
             try:
                 weights = [float(x.strip()) for x in kernel_weights.split(',')]
@@ -516,27 +561,17 @@ def phase_features_widget(
     layer = viewer.layers.selection.active
     if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
 
-    raw_shape = layer.data.shape
-    img = torch.from_numpy(layer.data.astype('float32'))
-    
+    raw_data = layer.data
+    raw_shape = tuple(raw_data.shape)
     is_4d = len(raw_shape) == 4
     is_z_first = False
-    
     if is_4d:
-        if raw_shape[0] <= raw_shape[1]:
-            img = img[0]
-            is_z_first = True
-        else:
-            img = img[:, 0]
-            is_z_first = False
-            
-    img = img.squeeze()
-    
-    if img.ndim != 3:
-        raise ValueError(f"Expected a 3D phase image (T, Y, X). Got shape {raw_shape}.")
+        is_z_first = raw_shape[0] <= raw_shape[1]
+    elif len(raw_shape) != 3:
+        raise ValueError(f"Expected a 3D or 4D phase image. Got shape {raw_shape}.")
 
     # Resolve mask on main thread (Qt-safe) before entering worker
-    mask_np = None
+    mask_data = None
     if use_mask:
         mask_layer = stream_mask
         if mask_layer is None or mask_layer not in viewer.layers:
@@ -546,7 +581,7 @@ def phase_features_widget(
                     mask_layer = l
                     break
         if mask_layer is not None:
-            mask_np = mask_layer.data.astype('float32')
+            mask_data = mask_layer.data
 
     phase_features_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(phase_features_widget, "Extracting Phase Features...")
@@ -557,13 +592,19 @@ def phase_features_widget(
         import cellstream.phase.utils as phase_utils
         original_tqdm = getattr(phase_utils, 'tqdm', None)
         phase_utils.tqdm = MockTqdm
+
+        img = layer_data_to_float_tensor(raw_data)
+        if is_4d:
+            img = img[0] if is_z_first else img[:, 0]
+        img = img.squeeze()
+        if img.ndim != 3:
+            raise ValueError(f"Expected a 3D phase image (T, Y, X). Got shape {raw_shape}.")
         
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
         
-        # Convert mask from numpy to tensor (mask_np was resolved on main thread)
         mask_tensor = None
-        if mask_np is not None:
-            mask_tensor = torch.from_numpy(mask_np).squeeze()
+        if mask_data is not None:
+            mask_tensor = layer_data_to_float_tensor(mask_data).squeeze()
             if is_4d:
                 if mask_tensor.ndim == 4:
                     mask_tensor = mask_tensor[0] if is_z_first else mask_tensor[:, 0]

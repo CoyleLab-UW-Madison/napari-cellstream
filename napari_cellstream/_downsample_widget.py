@@ -25,14 +25,15 @@ def downsample_gui_widget(
         raise RuntimeError("No active image layer selected")
 
     img = layer.data
-    img = torch.from_numpy(img.astype('float32'))
- 
-    print("Genearting color-coded spectra...")
-    ds = downsample(
-        tensor=img,
-        scale=downsample_by,
-        is_mask=is_mask
-    )
+    if getattr(img, "is_lazy", False) and hasattr(img, "extract_roi"):
+        ds = img.extract_roi(downsample_by=downsample_by)
+    else:
+        img_t = torch.from_numpy(np.ascontiguousarray(np.asarray(img, dtype=np.float32)))
+        ds = downsample(
+            tensor=img_t,
+            scale=downsample_by,
+            is_mask=is_mask
+        )
 
-    ds=ds.detach().numpy()
+    ds = ds.detach().cpu().numpy()
     return ds

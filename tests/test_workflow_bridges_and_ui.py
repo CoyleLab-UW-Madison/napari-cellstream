@@ -234,3 +234,67 @@ def test_smart_open_dt_sync_band_squeeze_shapes_and_toml(tmp_path):
                 prev_out = run_job(jt, jm, rp, dry_run=True)
     finally:
         sw.close()
+
+
+def test_lazy_uint16_stream_gui_widgets_end_to_end(tmp_path):
+    """Ensure uint16 LazyMovieStream works directly in FFT, CWT, STFT, Hilbert, and FIR GUI widgets."""
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    tif_lazy = _write_4d_synthetic_ome_tif(tmp_path / "lazy_uint16.ome.tif", T=48, C=2, H=24, W=24, dt_s=2.0)
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+    fft_mod.current_viewer = lambda: vm
+    cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
+    tools_mod.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        lyr = sw.load_lazy_stream(str(tif_lazy))
+        assert getattr(lyr.data, "is_lazy", False) is True
+        assert lyr.data.dtype == np.uint16
+
+        vm.layers.selection.active = lyr
+        fft_mod.fft_gui_widget.use_gpu.value = False
+        fft_mod.fft_gui_widget.normalize_histogram.value = True
+        fft_mod.fft_gui_widget.downsample_by.value = 0.5
+        fft_mod.fft_gui_widget.max_freq_mhz.value = 0.0
+        fft_mod.fft_gui_widget.max_bin.value = 12
+        fft_mod.fft_gui_widget()
+        _await_condition(app, lambda: "FFT_z_score" in [l.name for l in vm.layers])
+        assert vm.layers["FFT_z_score"].data.shape == (12, 2, 12, 12)
+
+        vm.layers.selection.active = lyr
+        cwt_mod.generate_cwt_features_widget.use_mhz_band.value = False
+        cwt_mod.generate_cwt_features_widget.min_scale.value = 2
+        cwt_mod.generate_cwt_features_widget.max_scale.value = 10
+        cwt_mod.generate_cwt_features_widget.num_filter_banks.value = 1
+        cwt_mod.generate_cwt_features_widget.downsample_by.value = 0.5
+        cwt_mod.generate_cwt_features_widget.blocks.value = "4"
+        cwt_mod.generate_cwt_features_widget.use_gpu.value = False
+        cwt_mod.generate_cwt_features_widget()
+        _await_condition(app, lambda: "amp" in [l.name for l in vm.layers])
+        assert vm.layers["amp"].data.shape == (48, 2, 12, 12)
+
+        vm.layers.selection.active = lyr
+        stft_mod.stft_gui_widget.n_fft.value = 16
+        stft_mod.stft_gui_widget.hop_length.value = 4
+        stft_mod.stft_gui_widget.downsample_by.value = 1.0
+        stft_mod.stft_gui_widget.use_gpu.value = False
+        stft_mod.stft_gui_widget()
+        _await_condition(app, lambda: "stft_amp" in [l.name for l in vm.layers])
+
+        vm.layers.selection.active = lyr
+        tools_mod.hilbert_transform_widget.normalize_histogram.value = True
+        tools_mod.hilbert_transform_widget()
+        _await_condition(app, lambda: any("Hilbert" in l.name for l in vm.layers))
+
+        vm.layers.selection.active = lyr
+        tools_mod.fir_filter_widget.window_size.value = 11
+        tools_mod.fir_filter_widget()
+        _await_condition(app, lambda: any("FIR" in l.name for l in vm.layers))
+    finally:
+        sw.close()

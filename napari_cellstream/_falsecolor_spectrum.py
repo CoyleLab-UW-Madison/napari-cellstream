@@ -27,21 +27,22 @@ def false_color_widget(
     if layer is None or not isinstance(layer, Image):
         raise RuntimeError("No active image layer selected")
 
-    img = layer.data
-    img = torch.from_numpy(img.astype('float32'))
+    raw_data = layer.data
+    img_ndim = int(raw_data.ndim)
+    if img_ndim == 4:
+        slc = raw_data[min_slice:max_slice]
+    elif img_ndim == 5:  # coming from generate_cwt_features
+        slc = raw_data[:, :, min_slice:max_slice, :, :]
+    else:
+        slc = raw_data
 
-    #trim array and handle 5D cwt inputs
-    img_ndim=img.dim()
-    if img_ndim==4:
-        img=img[min_slice:max_slice]
-    elif img_ndim==5: #coming from generate_cwt_features
-        img=img[:,:,min_slice:max_slice,:,:]
- 
-    print("Genearting color-coded spectra...")
+    img = torch.from_numpy(np.ascontiguousarray(np.asarray(slc, dtype=np.float32)))
+
+    print("Generating color-coded spectra...")
     cc = color_by_axis(
         img=img,
         cmap=colormap,
     )
 
-    cc=cc.detach().numpy()
+    cc = cc.detach().cpu().numpy()
     return cc
