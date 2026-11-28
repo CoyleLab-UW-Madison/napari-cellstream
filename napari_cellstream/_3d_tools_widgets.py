@@ -401,10 +401,14 @@ def volumetric_vocoder_3d_widget(
 
                 merged["structural"] = structural
                 attrs = dict(merged.get("_attrs", {}))
+                attrs["job_type"] = "volumetric_3d"
                 attrs["acquisition"] = acq_meta
                 attrs["voxel_um"] = list(voxel_um)
                 attrs["carrier_channel"] = int(car_ch)
+                attrs["min_freq_mhz"] = float(min_freq_mhz)
+                attrs["max_freq_mhz"] = float(max_freq_mhz)
                 attrs["z_thresh"] = float(z_thresh)
+                attrs["use_gpu"] = bool(use_gpu)
                 merged["_attrs"] = attrs
 
                 emitter.update_signal.emit(1)

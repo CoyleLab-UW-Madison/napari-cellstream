@@ -5,6 +5,7 @@ from napari import current_viewer
 
 from cellstream.fft import generate_fft_features
 from cellstream.image import downsample
+from cellstream.metadata import freq_mhz_to_fft_bins
 import torch
 
 
@@ -12,12 +13,14 @@ from napari.qt.threading import thread_worker
 
 @magicgui(
     call_button="Generate FFT features",
+    max_freq_mhz={"step": 1.0, "min": 0.0, "max": 500.0, "tooltip": "Optional upper cutoff in mHz (0 uses max_bin)"},
     blocks={"tooltip": "Enter 'auto' or a number of blocks"},
     downsample_by={"step": 0.000001}
    )
 def fft_gui_widget(
     normalize_histogram=True,
     max_bin=128,
+    max_freq_mhz: float = 0.0,
     use_gpu: bool = False,
     blocks: str = 'auto',
     downsample_by: float=1,
@@ -66,6 +69,25 @@ def fft_gui_widget(
     
     if isinstance(image_data, np.ndarray):
         image_data = torch.from_numpy(image_data.astype('float32'))
+
+    lmeta = getattr(layer, "metadata", None) or {}
+    acq = dict(lmeta.get("acquisition") or {})
+    fs_hz = acq.get("fs_hz")
+    if fs_hz is None and acq.get("dt_s"):
+        fs_hz = 1.0 / max(float(acq["dt_s"]), 1e-12)
+
+    T_len = int(image_data.shape[0])
+    nyq_bins = max(2, T_len // 2 + 1)
+    if float(max_freq_mhz) > 0.0 and fs_hz:
+        _, hi_b = freq_mhz_to_fft_bins(
+            min_freq_mhz=None,
+            max_freq_mhz=float(max_freq_mhz),
+            fs_hz=float(fs_hz),
+            n_frames=T_len,
+        )
+        max_bin_eff = nyq_bins if hi_b is None else max(2, min(nyq_bins, int(hi_b)))
+    else:
+        max_bin_eff = max(2, min(nyq_bins, int(max_bin)))
     
     if downsample_by < 1:
         print(f"Downsampling image by {downsample_by}...")
@@ -133,11 +155,26 @@ def fft_gui_widget(
             feature_dict = generate_fft_features(
                 image_data,
                 normalize_histogram=normalize_histogram,
-                max_bin=max_bin,
+                max_bin=max_bin_eff,
                 batch_size=batch_size,
                 fft_features_to_process=fft_features_to_process,
                 device=device
             )
+            if isinstance(feature_dict, dict):
+                attrs = dict(feature_dict.get("_attrs") or {})
+                attrs.update(
+                    {
+                        "job_type": "fft",
+                        "max_bin": int(max_bin_eff),
+                        "max_freq_mhz": float(max_freq_mhz),
+                        "normalize_histogram": bool(normalize_histogram),
+                        "downsample_by": float(downsample_by),
+                        "fft_features_to_process": list(fft_features_to_process),
+                        "use_gpu": bool(use_gpu),
+                        "acquisition": dict(acq) if acq else {},
+                    }
+                )
+                feature_dict["_attrs"] = attrs
             return feature_dict
         finally:
             if original_tqdm is not None:

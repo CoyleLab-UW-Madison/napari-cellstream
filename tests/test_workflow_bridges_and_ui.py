@@ -1,0 +1,236 @@
+"""Tests for the five zero-bloat workflow bridges in napari-cellstream."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import napari
+import napari.viewer
+import numpy as np
+import tifffile
+
+import napari_cellstream._3d_tools_widgets as tools3d_mod
+import napari_cellstream._cwt_widget as cwt_mod
+import napari_cellstream._fft_widget as fft_mod
+import napari_cellstream._image_tools_widgets as tools_mod
+import napari_cellstream._long_movie_widgets as long_mod
+import napari_cellstream._stft_widget as stft_mod
+from napari.components import ViewerModel
+from napari_cellstream.spectral_analyzer import SpectralWidget, build_pipeline_toml_for_result
+
+
+def _await_condition(app, pred, timeout_s: float = 25.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        app.processEvents()
+        if pred():
+            for _ in range(5):
+                app.processEvents()
+            return
+        time.sleep(0.01)
+    raise AssertionError("Timed out awaiting background worker completion")
+
+
+def _write_4d_synthetic_ome_tif(
+    path: Path,
+    T: int = 120,
+    C: int = 2,
+    H: int = 32,
+    W: int = 32,
+    dt_s: float = 2.0,
+    freq_hz: float = 0.040,
+) -> Path:
+    t = np.arange(T, dtype=np.float32) * dt_s
+    yy, xx = np.meshgrid(np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="ij")
+    mask = ((yy >= 6) & (yy < 26) & (xx >= 6) & (xx < 26)).astype(np.float32)
+    sig0 = 180.0 + 45.0 * np.sin(2.0 * np.pi * freq_hz * t)[:, None, None] * mask[None, :, :]
+    sig1 = 150.0 + 35.0 * np.cos(2.0 * np.pi * freq_hz * t)[:, None, None] * mask[None, :, :]
+    arr = np.stack([sig0, sig1][:C], axis=1)
+    arr = np.clip(arr, 0, 65535).astype(np.uint16)
+    tifffile.imwrite(
+        str(path),
+        arr,
+        ome=True,
+        metadata={
+            "axes": "TCYX",
+            "TimeIncrement": float(dt_s),
+            "TimeIncrementUnit": "s",
+            "PhysicalSizeX": 0.5,
+            "PhysicalSizeXUnit": "um",
+            "PhysicalSizeY": 0.5,
+            "PhysicalSizeYUnit": "um",
+        },
+    )
+    return path
+
+
+def _make_spim_dir(root: Path, T: int = 8, Z: int = 4, H: int = 20, W: int = 20, dt_s: float = 3.0) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "FlamingoMetaData.txt").write_text(
+        "\n".join(
+            [
+                "<MetaData>",
+                "  <Image>",
+                "    <Size>",
+                "      StepSizeX = 0.8",
+                "      StepSizeY = 0.8",
+                "      StepSizeZ = 2.5",
+                f"      StepSizeT = {dt_s}",
+                "    </Size>",
+                "  </Image>",
+                "</MetaData>",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for t in range(T):
+        c0 = np.full((Z, H, W), 120, dtype=np.uint16)
+        c0[:, 4:16, 4:16] = 400 + 40 * (t % 3)
+        tifffile.imwrite(str(root / f"S000_t{t:06d}_V000_R0000_X000_Y000_C01_I0_D1_P00001.tif"), c0)
+    return root
+
+
+def test_smart_open_dt_sync_band_squeeze_shapes_and_toml(tmp_path):
+    from napari._qt.qt_event_loop import get_qapp
+    from cellstream.runner import load_job_config, resolve_job_params, run_job
+
+    app = get_qapp()
+    tif_small = _write_4d_synthetic_ome_tif(tmp_path / "syn_4d.ome.tif", T=120, C=2, H=32, W=32, dt_s=2.0)
+    spim_dir = _make_spim_dir(tmp_path / "spim_auto")
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+    fft_mod.current_viewer = lambda: vm
+    cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
+    tools_mod.current_viewer = lambda: vm
+    tools3d_mod.current_viewer = lambda: vm
+    long_mod.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        # 1. Unified smart Open Movie routes 4D TIFF in-memory and SPIM folder to 5D
+        assert hasattr(sw, "open_movie_button")
+        assert hasattr(sw, "load_mode_combo")
+        assert hasattr(sw, "dt_spin")
+
+        lyr_4d = sw.open_smart_movie(str(tif_small), mode="Auto")
+        assert isinstance(lyr_4d.data, np.ndarray) and lyr_4d.data.shape == (120, 2, 32, 32)
+        assert abs(sw.dt_spin.value() - 2.0) < 1e-3
+
+        lyr_5d = sw.open_smart_movie(str(spim_dir), mode="Auto", auto_crop_tissue=False, pool_xy=1)
+        assert lyr_5d.data.ndim == 5
+        assert abs(sw.dt_spin.value() - 3.0) < 1e-3
+
+        # Re-select 4D layer and edit dt_spin live -> updates acquisition & Pixel Inspector mHz axis
+        vm.layers.selection.active = lyr_4d
+        app.processEvents()
+        assert abs(sw.dt_spin.value() - 2.0) < 1e-3
+
+        sw.last_layer = lyr_4d
+        sw.last_x = 16
+        sw.last_y = 16
+        sw.process_pixel(lyr_4d, 16, 16)
+        assert "mHz" in sw._axes[1, 0].get_xlabel()
+
+        sw.dt_spin.setValue(4.0)
+        app.processEvents()
+        assert abs(lyr_4d.metadata["acquisition"]["dt_s"] - 4.0) < 1e-6
+        assert abs(lyr_4d.metadata["acquisition"]["fs_hz"] - 0.25) < 1e-6
+        # Reset back to true 2.0 s for band & transform verification
+        sw.dt_spin.setValue(2.0)
+        app.processEvents()
+
+        # 2. Sync Band -> Transforms from zoomed FFT axis (25..55 mHz around 40 mHz peak)
+        sw._axes[1, 0].set_xlim(25.0, 55.0)
+        band = sw.sync_band_to_widgets()
+        assert band is not None
+        assert 24.0 <= band[0] <= 26.0 and 54.0 <= band[1] <= 56.0
+        assert abs(stft_mod.stft_gui_widget.min_freq_mhz.value - band[0]) < 0.2
+        assert abs(stft_mod.stft_gui_widget.max_freq_mhz.value - band[1]) < 0.2
+        assert abs(cwt_mod.generate_cwt_features_widget.min_freq_mhz.value - band[0]) < 0.2
+        assert abs(cwt_mod.generate_cwt_features_widget.max_freq_mhz.value - band[1]) < 0.2
+        assert abs(fft_mod.fft_gui_widget.max_freq_mhz.value - band[1]) < 0.2
+        assert fft_mod.fft_gui_widget.max_bin.value >= 12
+
+        # 3a. FFT with max_freq_mhz + _attrs provenance
+        vm.layers.selection.active = lyr_4d
+        fft_mod.fft_gui_widget.use_gpu.value = False
+        fft_mod.fft_gui_widget.max_freq_mhz.value = 60.0
+        fft_mod.fft_gui_widget()
+        _await_condition(app, lambda: "FFT_z_score" in [l.name for l in vm.layers])
+
+        # 3b. CWT with use_mhz_band=True + 4D viewer squeezing (banks==1 -> 4D T,C,Y,X layer, canonical 4D ch dict)
+        vm.layers.selection.active = lyr_4d
+        cwt_mod.generate_cwt_features_widget.use_mhz_band.value = True
+        cwt_mod.generate_cwt_features_widget.min_freq_mhz.value = 25.0
+        cwt_mod.generate_cwt_features_widget.max_freq_mhz.value = 55.0
+        cwt_mod.generate_cwt_features_widget.num_filter_banks.value = 1
+        cwt_mod.generate_cwt_features_widget.use_gpu.value = False
+        cwt_mod.generate_cwt_features_widget.blocks.value = "8"
+        cwt_mod.generate_cwt_features_widget()
+        _await_condition(app, lambda: "amp" in [l.name for l in vm.layers] and "freq" in [l.name for l in vm.layers])
+
+        cwt_amp_lyr = vm.layers["amp"]
+        cwt_freq_lyr = vm.layers["freq"]
+        assert cwt_amp_lyr.data.ndim == 4 and cwt_amp_lyr.data.shape == (120, 2, 32, 32)
+        assert tuple(float(x) for x in cwt_amp_lyr.scale) == (1.0, 1.0, 1.0, 1.0)
+        med_f = float(np.median(cwt_freq_lyr.data[:, 0, 10:22, 10:22]))
+        assert 25.0 <= med_f <= 56.0
+
+        # Canonical results_dict still preserves (T, 1, Y, X) per channel
+        cwt_entry = next(
+            (v for k, v in sw.results_dict.items() if isinstance(v, dict) and (v.get("_attrs") or {}).get("job_type") == "cwt"),
+            None,
+        )
+        assert cwt_entry is not None
+        assert cwt_entry[0]["amp"].shape == (120, 1, 32, 32)
+
+        # 3c. STFT with banks==1 -> 4D viewer layer (T_out, C, Y, X) with hop scale
+        vm.layers.selection.active = lyr_4d
+        stft_mod.stft_gui_widget.n_fft.value = 32
+        stft_mod.stft_gui_widget.hop_length.value = 4
+        stft_mod.stft_gui_widget.min_freq_mhz.value = 20.0
+        stft_mod.stft_gui_widget.max_freq_mhz.value = 60.0
+        stft_mod.stft_gui_widget.use_gpu.value = False
+        stft_mod.stft_gui_widget()
+        _await_condition(app, lambda: "stft_freq" in [l.name for l in vm.layers])
+        stft_freq_lyr = vm.layers["stft_freq"]
+        assert stft_freq_lyr.data.ndim == 4 and stft_freq_lyr.data.shape[1] == 2
+        assert tuple(float(x) for x in stft_freq_lyr.scale) == (4.0, 1.0, 1.0, 1.0)
+
+        # 4. Grab Bounds from Shapes rectangle inside Extract Stream ROI
+        vm.layers.selection.active = lyr_4d
+        rect = np.array([[6.0, 8.0], [6.0, 24.0], [22.0, 24.0], [22.0, 8.0]], dtype=np.float32)
+        vm.add_shapes([rect], shape_type="rectangle", name="TestROI")
+        bounds = long_mod.grab_roi_bounds(viewer=vm, widget=long_mod.extract_stream_roi_widget)
+        assert bounds == (6, 22, 8, 24)
+        assert long_mod.extract_stream_roi_widget.y_start.value == 6
+        assert long_mod.extract_stream_roi_widget.y_end.value == 22
+        assert long_mod.extract_stream_roi_widget.x_start.value == 8
+        assert long_mod.extract_stream_roi_widget.x_end.value == 24
+
+        # 5. Export .toml for FFT, CWT, and STFT and validate with cellstream.runner dry-run
+        for ti in range(sw.results_tree.topLevelItemCount()):
+            item = sw.results_tree.topLevelItem(ti)
+            rname = item.text(0)
+            if not any(rname.startswith(pfx) for pfx in ("FFT_Result", "CWT_Result", "STFT_Result")):
+                continue
+            rdata = sw.results_dict[id(item)]
+            toml_str = build_pipeline_toml_for_result(rname, rdata, fallback_source_path=str(tif_small))
+            toml_path = tmp_path / f"{rname.split(' ')[0]}.toml"
+            toml_path.write_text(toml_str, encoding="utf-8")
+
+            cfg = load_job_config(toml_path)
+            defaults = cfg.get("defaults", {})
+            prev_out = None
+            for job in cfg["jobs"]:
+                jt, jm, rp = resolve_job_params(job, defaults, previous_output=prev_out)
+                prev_out = run_job(jt, jm, rp, dry_run=True)
+    finally:
+        sw.close()

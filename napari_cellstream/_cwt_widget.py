@@ -7,11 +7,15 @@ import torch
 import numpy as np
 
 from cellstream.cwt.utils import generate_cwt_image_cellstreams
+from cellstream.metadata import freq_mhz_to_cwt_scales
 
 from napari.qt.threading import thread_worker
 
 @magicgui(
     call_button="Generate CWT Features",
+    use_mhz_band={"tooltip": "Specify physical frequency range in mHz instead of manual wavelet scales"},
+    min_freq_mhz={"step": 1.0, "min": 0.0, "max": 500.0},
+    max_freq_mhz={"step": 1.0, "min": 0.5, "max": 500.0},
     blocks={"tooltip": "Enter 'auto' or a number of blocks"},
     temporal_stride={"min": 1, "max": 64, "tooltip": "Temporal decimation stride before CWT (1 = full rate)"},
     wavelet_choice={"visible": False},
@@ -20,6 +24,9 @@ from napari.qt.threading import thread_worker
     downsample_by={"step": 0.000001},
 )
 def generate_cwt_features_widget(
+    use_mhz_band: bool = False,
+    min_freq_mhz: float = 12.0,
+    max_freq_mhz: float = 65.0,
     min_scale: int = 80,
     max_scale: int = 180,
     num_filter_banks: int = 1,
@@ -69,12 +76,43 @@ def generate_cwt_features_widget(
     else:
         img_tensor = torch.from_numpy(np.asarray(img, dtype="float32"))
 
+    #prepare wavelet parameters BEFORE scale conversion
+    if wavelet_parameters==None:
+        wavelet=wavelet_choice #pure string
+    else:
+        wavelet=(wavelet_choice,wavelet_parameters) # tuple
+
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
     fs_hz = acq.get("fs_hz")
     if fs_hz is None and acq.get("dt_s"):
         fs_hz = 1.0 / max(float(acq["dt_s"]), 1e-12)
-    sampling = {"fs": float(fs_hz), "N": int(T)} if (convert_to_mhz and fs_hz) else None
+
+    t_st = max(1, int(temporal_stride))
+    T_eff = max(2, (int(T) + t_st - 1) // t_st)
+    fs_eff = float(fs_hz) / float(t_st) if fs_hz else None
+
+    min_scale_eff = int(min_scale)
+    max_scale_eff = int(max_scale)
+    convert_mhz_eff = bool(convert_to_mhz)
+
+    if use_mhz_band:
+        if fs_eff is None:
+            raise RuntimeError("Physical mHz band requires dt_s / fs_hz in the active layer metadata.")
+        s0, s1 = freq_mhz_to_cwt_scales(
+            min_freq_mhz=float(min_freq_mhz),
+            max_freq_mhz=float(max_freq_mhz),
+            fs_hz=fs_eff,
+            n_frames=T_eff,
+            wavelet=wavelet,
+            nv=int(nv),
+        )
+        min_scale_eff, max_scale_eff = int(s0), int(s1)
+        generate_cwt_features_widget.min_scale.value = min_scale_eff
+        generate_cwt_features_widget.max_scale.value = max_scale_eff
+        convert_mhz_eff = True
+
+    sampling = {"fs": float(fs_hz), "N": int(T)} if (convert_mhz_eff and fs_hz) else None
 
     generate_cwt_features_widget._abort_flag = False
 
@@ -92,12 +130,6 @@ def generate_cwt_features_widget(
             channel_returns.append('z_score')
         channel_outputs[c]=channel_returns
     
-    #prepare wavelet parameters:
-    if wavelet_parameters==None:
-        wavelet=wavelet_choice #pure string
-    else:
-        wavelet=(wavelet_choice,wavelet_parameters) # tuple
-
     blocks_val = 'auto' if str(blocks).strip(" '\"").lower() == 'auto' else int(str(blocks).strip(" '\""))
 
     from napari.utils import progress
@@ -154,8 +186,8 @@ def generate_cwt_features_widget(
         try:
             results = generate_cwt_image_cellstreams(
                 img=img_tensor,
-                min_scale=min_scale,
-                max_scale=max_scale,
+                min_scale=min_scale_eff,
+                max_scale=max_scale_eff,
                 num_filter_banks=num_filter_banks,
                 normalize_amplitudes=normalize_amplitudes,
                 blocks=blocks_val,
@@ -164,7 +196,7 @@ def generate_cwt_features_widget(
                 downsample_by=downsample_by,
                 temporal_stride=temporal_stride,
                 detrend_window=detrend_window if int(detrend_window) >= 3 else None,
-                freq_unit="mhz" if convert_to_mhz else "hz",
+                freq_unit="mhz" if convert_mhz_eff else "hz",
                 normalize_histogram=normalize_histogram,
                 mean_center=mean_center,
                 carrier_channel=carrier_channel,
@@ -173,13 +205,37 @@ def generate_cwt_features_widget(
                 wavelet=wavelet,
                 nv=nv
             )
-            if isinstance(results, dict) and isinstance(results.get("_attrs"), dict) and acq:
-                cwt_acq = dict(acq)
-                t_st = max(1, int(temporal_stride))
-                if t_st > 1 and cwt_acq.get("dt_s"):
-                    cwt_acq["dt_s"] = float(cwt_acq["dt_s"]) * t_st
-                    cwt_acq["fs_hz"] = 1.0 / float(cwt_acq["dt_s"])
-                results["_attrs"]["acquisition"] = cwt_acq
+            if isinstance(results, dict):
+                attrs = dict(results.get("_attrs") or {})
+                if acq:
+                    cwt_acq = dict(acq)
+                    if t_st > 1 and cwt_acq.get("dt_s"):
+                        cwt_acq["dt_s"] = float(cwt_acq["dt_s"]) * t_st
+                        cwt_acq["fs_hz"] = 1.0 / float(cwt_acq["dt_s"])
+                    attrs["acquisition"] = cwt_acq
+                attrs.update(
+                    {
+                        "job_type": "cwt",
+                        "use_mhz_band": bool(use_mhz_band),
+                        "min_freq_mhz": float(min_freq_mhz),
+                        "max_freq_mhz": float(max_freq_mhz),
+                        "min_scale": int(min_scale_eff),
+                        "max_scale": int(max_scale_eff),
+                        "num_filter_banks": int(num_filter_banks),
+                        "carrier_channel": int(carrier_channel),
+                        "temporal_stride": int(t_st),
+                        "detrend_window": int(detrend_window),
+                        "downsample_by": float(downsample_by),
+                        "normalize_histogram": bool(normalize_histogram),
+                        "mean_center": bool(mean_center),
+                        "freq_unit": "mhz" if convert_mhz_eff else "hz",
+                        "wavelet_choice": str(wavelet_choice),
+                        "wavelet_parameters": wavelet_parameters,
+                        "nv": int(nv),
+                        "use_gpu": bool(use_gpu),
+                    }
+                )
+                results["_attrs"] = attrs
             return results
         finally:
             if original_tqdm is not None:

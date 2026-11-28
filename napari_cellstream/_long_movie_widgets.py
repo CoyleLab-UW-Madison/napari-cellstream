@@ -1,6 +1,7 @@
 from magicgui import magicgui
+from magicgui.widgets import PushButton
 from napari import current_viewer
-from napari.layers import Image
+from napari.layers import Image, Shapes
 from napari.qt.threading import thread_worker
 import numpy as np
 import pandas as pd
@@ -210,11 +211,14 @@ def wave_navigator_scout_widget(
             "Nav_Z_Score": z_arr,
             "Nav_Activity_Heatmap": heatmap,
             "_attrs": {
+                "job_type": "windowed_vocoder",
+                "carrier_channel": int(ch),
                 "window_s": float(window_s),
                 "step_s": float(step_s),
                 "detrend_window": int(detrend_window),
                 "min_freq_mhz": float(min_freq_mhz),
                 "max_freq_mhz": float(max_freq_mhz),
+                "downsample_by": float(downsample_by),
                 "acquisition": win_acq,
                 "_viewer_layers": extra_layers,
             },
@@ -341,6 +345,75 @@ def extract_stream_roi_widget(
     return worker
 
 
+def grab_roi_bounds(viewer=None, widget=None):
+    """Populate `extract_stream_roi_widget` Y/X bounds from active Shapes rectangle or zoomed viewport."""
+    v = viewer if viewer is not None else current_viewer()
+    w = widget if widget is not None else extract_stream_roi_widget
+    if v is None:
+        return None
+
+    active = v.layers.selection.active
+    img_lyr = active if isinstance(active, Image) else next((lyr for lyr in v.layers if isinstance(lyr, Image)), None)
+    if img_lyr is None or getattr(img_lyr.data, "ndim", 0) < 2:
+        return None
+    Y_tot, X_tot = int(img_lyr.data.shape[-2]), int(img_lyr.data.shape[-1])
+
+    bounds = None
+    # 1. Prefer most recently added non-empty Shapes polygon/rectangle
+    for lyr in reversed(list(v.layers)):
+        is_shapes = isinstance(lyr, Shapes) or type(lyr).__name__ == "Shapes"
+        if is_shapes and getattr(lyr, "data", None):
+            pts = np.asarray(lyr.data[-1], dtype=np.float64)
+            if pts.ndim >= 2 and pts.shape[0] >= 2 and pts.shape[-1] >= 2:
+                yx = pts[..., -2:]
+                y0 = int(np.floor(np.nanmin(yx[:, 0])))
+                y1 = int(np.ceil(np.nanmax(yx[:, 0])))
+                x0 = int(np.floor(np.nanmin(yx[:, 1])))
+                x1 = int(np.ceil(np.nanmax(yx[:, 1])))
+                bounds = (y0, y1, x0, x1)
+                break
+
+    # 2. Fall back to viewer crop bounds (set by proxy canvas or napari corner_pixels when zoomed)
+    if bounds is None:
+        vmeta = getattr(v, "metadata", None) or {}
+        cb = vmeta.get("_cellstream_crop_bounds")
+        if cb is not None and len(cb) == 4:
+            y0, y1, x0, x1 = (int(round(float(val))) for val in cb)
+            if (y1 - y0) < Y_tot - 2 or (x1 - x0) < X_tot - 2:
+                bounds = (y0, y1, x0, x1)
+
+    if bounds is None and hasattr(img_lyr, "corner_pixels") and img_lyr.corner_pixels is not None:
+        cp = np.asarray(img_lyr.corner_pixels, dtype=np.float64)
+        if cp.ndim == 2 and cp.shape[0] == 2 and cp.shape[1] >= 2:
+            yx = cp[:, -2:]
+            y0, x0 = int(np.floor(yx[0, 0])), int(np.floor(yx[0, 1]))
+            y1, x1 = int(np.ceil(yx[1, 0])), int(np.ceil(yx[1, 1]))
+            if (y1 - y0) < Y_tot - 2 or (x1 - x0) < X_tot - 2:
+                bounds = (y0, y1, x0, x1)
+
+    if bounds is None:
+        bounds = (0, Y_tot, 0, X_tot)
+
+    ry0 = max(0, min(Y_tot - 2, int(bounds[0])))
+    ry1 = max(ry0 + 1, min(Y_tot, int(bounds[1])))
+    rx0 = max(0, min(X_tot - 2, int(bounds[2])))
+    rx1 = max(rx0 + 1, min(X_tot, int(bounds[3])))
+
+    w.y_start.value = ry0
+    w.y_end.value = ry1
+    w.x_start.value = rx0
+    w.x_end.value = rx1
+    return (ry0, ry1, rx0, rx1)
+
+
+grab_roi_button = PushButton(
+    text="Grab Bounds from Shapes / View",
+    tooltip="Read Y/X bounds from the active Shapes rectangle (or current zoomed viewport)",
+)
+grab_roi_button.changed.connect(lambda: grab_roi_bounds())
+extract_stream_roi_widget.insert(0, grab_roi_button)
+
+
 @magicgui(
     call_button="Track FM Ridges & Flashes",
     z_min={"step": 0.5, "min": 0.5, "max": 40.0},
@@ -378,12 +451,12 @@ def fm_ridge_tracker_widget(
 
     def _to_tyx(val):
         a = val.detach().cpu().numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
+        ch_i = min(max(0, int(channel)), a.shape[1] - 1) if a.ndim >= 4 else 0
         while a.ndim > 3:
             if a.ndim == 5:
-                ch_i = min(max(0, int(channel)), a.shape[1] - 1)
                 a = a[:, ch_i, 0]
             else:
-                a = a[:, 0]
+                a = a[:, ch_i if a.shape[1] > 1 else 0]
         return a.astype(np.float32, copy=False)
 
     if panel is not None:

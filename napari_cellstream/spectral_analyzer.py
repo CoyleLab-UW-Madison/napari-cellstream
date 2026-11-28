@@ -10,7 +10,7 @@ import numpy as np
 import nd2
 import tifffile
 import time
-from typing import Optional
+from typing import Any, Optional
 import zarr
 
 from qtpy.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QLabel, 
@@ -72,6 +72,204 @@ WAVELET_PARAMS = {
     
     'hhhat': { "mu": (5,0,1000,1)
             }}
+
+
+def _toml_quote(val: str) -> str:
+    s = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+
+def build_pipeline_toml_for_result(
+    root_name: str,
+    data: Any,
+    fallback_source_path: Optional[str] = None,
+) -> str:
+    """Serialize a Results History entry and its `_attrs` into a runnable `cellstream` TOML pipeline."""
+    attrs = data.get("_attrs", {}) if isinstance(data, dict) else {}
+    if not isinstance(attrs, dict):
+        attrs = {}
+    acq = attrs.get("acquisition", {}) if isinstance(attrs.get("acquisition"), dict) else {}
+    src_path = str(acq.get("source_path") or fallback_source_path or "input_movie.tif")
+
+    job_type = str(attrs.get("job_type", "")).lower().strip()
+    rn_low = str(root_name).lower()
+    if not job_type:
+        if rn_low.startswith("stft_result"):
+            job_type = "stft"
+        elif rn_low.startswith("cwt_result"):
+            job_type = "cwt"
+        elif rn_low.startswith("fft_result"):
+            job_type = "fft"
+        elif rn_low.startswith("scout_result"):
+            job_type = "windowed_vocoder"
+        elif rn_low.startswith("vocoder_3d") or rn_low.startswith("reg3d"):
+            job_type = "volumetric_3d"
+        else:
+            job_type = "fft"
+
+    is_3d = job_type == "volumetric_3d" or int((acq.get("sizes") or {}).get("Z", 1) or 1) > 1
+    dt_s = acq.get("dt_s")
+    carrier_ch = int(attrs.get("carrier_channel", 0) or 0)
+    use_gpu = bool(attrs.get("use_gpu", True))
+
+    lines = [
+        f"# Exported from napari-cellstream Results History: {root_name}",
+        "# Run dry-run: cellstream run <file>.toml --dry-run",
+        "# Run job:     cellstream run <file>.toml",
+    ]
+    if dt_s:
+        lines.append(f"# Acquisition: dt_s = {float(dt_s):.4f} s (fs_hz = {1.0 / float(dt_s):.6f} Hz)")
+    lines.extend(
+        [
+            "",
+            "[defaults]",
+            f"images = {_toml_quote(src_path)}",
+            'output = "./outputs/cellstream_pipeline"',
+            f"carrier_channel = {carrier_ch}",
+            f"use_gpu = {'true' if use_gpu else 'false'}",
+            "",
+        ]
+    )
+
+    if job_type == "volumetric_3d":
+        f_min = float(attrs.get("min_freq_mhz", 15.0))
+        f_max = float(attrs.get("max_freq_mhz", 52.0))
+        z_thr = float(attrs.get("z_thresh", 4.5))
+        lines.extend(
+            [
+                "[[jobs]]",
+                'name = "volumetric_3d_vocoder"',
+                'type = "volumetric_3d"',
+                'z_policy = "keep"',
+                f"min_freq_mhz = {f_min}",
+                f"max_freq_mhz = {f_max}",
+                f"z_thresh = {z_thr}",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    # Standard 2D+T / 4D Zarr-chained pipeline: ingest -> compute
+    lines.extend(
+        [
+            "[[jobs]]",
+            'name = "ingest_movie"',
+            'type = "ingest"',
+            f'z_policy = "{"keep" if is_3d else "max"}"',
+            "normalize_histogram = false",
+            "",
+        ]
+    )
+
+    if job_type == "fft":
+        max_bin = int(attrs.get("max_bin", 128))
+        max_mhz = float(attrs.get("max_freq_mhz", 0.0) or 0.0)
+        norm_h = bool(attrs.get("normalize_histogram", True))
+        lines.extend(
+            [
+                "[[jobs]]",
+                'name = "fft_features"',
+                'type = "fft"',
+                "process_full_field = true",
+                "cutoff_frequency_bin = 1",
+                f"max_bin = {max_bin}",
+                f"normalize_histogram = {'true' if norm_h else 'false'}",
+            ]
+        )
+        if max_mhz > 0.0:
+            lines.append(f"max_freq_mhz = {max_mhz}")
+        lines.append("")
+    elif job_type == "cwt":
+        min_s = int(attrs.get("min_scale", 80))
+        max_s = int(attrs.get("max_scale", 180))
+        n_banks = int(attrs.get("num_filter_banks", 1))
+        t_st = max(1, int(attrs.get("temporal_stride", 1) or 1))
+        det_w = int(attrs.get("detrend_window", 0) or 0)
+        norm_h = bool(attrs.get("normalize_histogram", True))
+        mean_c = bool(attrs.get("mean_center", False))
+        use_mhz = bool(attrs.get("use_mhz_band", False))
+        f_unit = str(attrs.get("freq_unit", "hz"))
+        nv_val = int(attrs.get("nv", 32) or 32)
+        w_choice = str(attrs.get("wavelet_choice", "gmw"))
+        w_params = attrs.get("wavelet_parameters")
+        w_str = f"('{w_choice}', {repr(w_params)})" if w_params is not None else w_choice
+
+        lines.extend(
+            [
+                "[[jobs]]",
+                'name = "cwt_features"',
+                'type = "cwt"',
+                "process_full_field = true",
+                f"min_scale = {min_s}",
+                f"max_scale = {max_s}",
+                f"num_filter_banks = {n_banks}",
+                f"freq_unit = {_toml_quote(f_unit)}",
+                f"normalize_histogram = {'true' if norm_h else 'false'}",
+                f"mean_center = {'true' if mean_c else 'false'}",
+                f"wavelet = {_toml_quote(w_str)}",
+                f"nv = {nv_val}",
+            ]
+        )
+        if use_mhz:
+            lines.append(f"min_freq_mhz = {float(attrs.get('min_freq_mhz', 12.0))}")
+            lines.append(f"max_freq_mhz = {float(attrs.get('max_freq_mhz', 65.0))}")
+        if t_st > 1:
+            lines.append(f"temporal_stride = {t_st}")
+        if det_w >= 3:
+            lines.append(f"detrend_window = {det_w}")
+        lines.append("")
+    elif job_type == "stft":
+        n_fft = int(attrs.get("n_fft", 256))
+        hop = int(attrs.get("hop_length", 4))
+        det_w = int(attrs.get("detrend_window", 15) or 0)
+        f_min = float(attrs.get("min_freq_mhz", 8.0))
+        f_max = float(attrs.get("max_freq_mhz", 65.0))
+        norm_h = bool(attrs.get("normalize_histogram", False))
+        mean_c = bool(attrs.get("mean_center", True))
+        lines.extend(
+            [
+                "[[jobs]]",
+                'name = "stft_features"',
+                'type = "stft"',
+                f"n_fft = {n_fft}",
+                f"hop_length = {hop}",
+                f"detrend_window = {det_w}",
+                f"min_freq_mhz = {f_min}",
+                f"max_freq_mhz = {f_max}",
+                f"normalize_histogram = {'true' if norm_h else 'false'}",
+                f"mean_center = {'true' if mean_c else 'false'}",
+                "",
+            ]
+        )
+    elif job_type == "windowed_vocoder":
+        win_s = float(attrs.get("window_s", 360.0))
+        step_s = float(attrs.get("step_s", 180.0))
+        f_min = float(attrs.get("min_freq_mhz", 10.0))
+        f_max = float(attrs.get("max_freq_mhz", 70.0))
+        lines.extend(
+            [
+                "[[jobs]]",
+                'name = "wave_navigator_scout"',
+                'type = "windowed_vocoder"',
+                f"window_s = {win_s}",
+                f"step_s = {step_s}",
+                f"min_freq_mhz = {f_min}",
+                f"max_freq_mhz = {f_max}",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "[[jobs]]",
+                'name = "fft_features"',
+                'type = "fft"',
+                "process_full_field = true",
+                "",
+            ]
+        )
+
+    return "\n".join(lines)
 
 
 
@@ -144,6 +342,10 @@ class SpectralWidget(QWidget):
         self.fft_gui.use_gpu.value = self.use_gpu
         if not self.use_gpu:
             self.fft_gui.use_gpu.enabled = False
+        try:
+            self.fft_gui.called.disconnect()
+        except (ValueError, TypeError):
+            pass
         self.fft_gui.called.connect(self.handle_fft_result)
         
         fft_group = QGroupBox("     Generate FFT features")
@@ -162,7 +364,10 @@ class SpectralWidget(QWidget):
         if not self.use_gpu:
             self.cwt_gui.use_gpu.enabled = False
 
-        #self.cwt_gui.wavelet_tuple=self.get_wavelet_tuple() ##fix this later
+        try:
+            self.cwt_gui.called.disconnect()
+        except (ValueError, TypeError):
+            pass
         self.cwt_gui.called.connect(self.handle_cwt_result)
         
         cwt_group = QGroupBox("     Generate CWT features")
@@ -180,6 +385,10 @@ class SpectralWidget(QWidget):
         self.stft_gui.use_gpu.value = self.use_gpu
         if not self.use_gpu:
             self.stft_gui.use_gpu.enabled = False
+        try:
+            self.stft_gui.called.disconnect()
+        except (ValueError, TypeError):
+            pass
         self.stft_gui.called.connect(self.handle_stft_result)
 
         stft_group = QGroupBox("     Generate STFT features")
@@ -192,21 +401,45 @@ class SpectralWidget(QWidget):
         stft_layout.addWidget(self.stft_gui.native)
         stft_group.setLayout(stft_layout)
         
-        # Load image, 3D SPIM & Long Stream buttons
-        self.load_button = QPushButton("Load Image")
-        self.load_button.clicked.connect(self.open_file_dialog)
+        # Unified smart movie opener + editable dt (s) chip
+        self.open_movie_button = QPushButton("Open Movie")
+        self.open_movie_button.setToolTip("Smart-open TIFF, OME-TIFF, ND2, Zarr, or 3D SPIM folder")
+        self.open_movie_button.clicked.connect(self.open_smart_dialog)
+        self.load_button = self.open_movie_button  # Backwards-compatible alias
+
+        self.load_mode_combo = QComboBox()
+        self.load_mode_combo.addItems(["Auto", "In-Memory", "Lazy Stream", "3D / SPIM"])
+        self.load_mode_combo.setToolTip(
+            "Auto routes standard 4D movies in-memory, multi-hour movies to Lazy Stream, and Z-stacks/SPIM dirs to 3D SPIM crop"
+        )
+
+        self.dt_spin = QDoubleSpinBox()
+        self.dt_spin.setRange(0.001, 36000.0)
+        self.dt_spin.setDecimals(2)
+        self.dt_spin.setSingleStep(0.5)
+        self.dt_spin.setValue(1.0)
+        self.dt_spin.setPrefix("dt: ")
+        self.dt_spin.setSuffix(" s")
+        self.dt_spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        self.dt_spin.setAlignment(Qt.AlignCenter)
+        self.dt_spin.setMinimumWidth(92)
+        self.dt_spin.setToolTip("Frame interval dt (s) for active layer — edit to override physical mHz & hours")
+        self.dt_spin.valueChanged.connect(self._on_dt_spin_edited)
+
+        # Backwards-compatible legacy button attributes (not shown in compact top bar)
         self.load_3d_button = QPushButton("Load 3D / SPIM")
-        self.load_3d_button.setToolTip("Load a 5D Z-stack or multi-TIFF SPIM folder with smart tissue crop & XY pooling")
+        self.load_3d_button.setVisible(False)
         self.load_3d_button.clicked.connect(self.open_3d_spim_dialog)
         self.stream_long_button = QPushButton("Stream Long Movie")
-        self.stream_long_button.setToolTip("Open multi-hour TIFF, ND2, or Zarr lazily with bounded RAM")
+        self.stream_long_button.setVisible(False)
         self.stream_long_button.clicked.connect(self.open_long_movie_dialog)
+
         load_row = QHBoxLayout()
         load_row.setContentsMargins(0, 0, 0, 0)
         load_row.setSpacing(6)
-        load_row.addWidget(self.load_button)
-        load_row.addWidget(self.load_3d_button)
-        load_row.addWidget(self.stream_long_button)
+        load_row.addWidget(self.open_movie_button, 3)
+        load_row.addWidget(self.load_mode_combo, 2)
+        load_row.addWidget(self.dt_spin, 2)
 
         # Save plots button
         self.save_plot_button = QPushButton("Save Timeseries")
@@ -249,6 +482,11 @@ class SpectralWidget(QWidget):
         self.write_zarr_button = QPushButton("Write to Zarr")
         self.write_zarr_button.clicked.connect(self.save_result_to_zarr)
         buttons_layout.addWidget(self.write_zarr_button)
+
+        self.export_toml_button = QPushButton("Export .toml")
+        self.export_toml_button.setToolTip("Export selected result parameters as a runnable cellstream CLI .toml pipeline")
+        self.export_toml_button.clicked.connect(self.export_result_to_toml)
+        buttons_layout.addWidget(self.export_toml_button)
 
         self.load_zarr_button = QPushButton("Load Zarr")
         self.load_zarr_button.clicked.connect(self.load_result_from_zarr)
@@ -439,9 +677,91 @@ class SpectralWidget(QWidget):
         self.setMinimumWidth(150)
 
         #initialize connections
+        self.viewer.layers.selection.events.active.connect(self._sync_dt_spin_from_active_layer)
         self.toggle_activation(True)
         self.propagate_wavelet_params_to_cwt_widget()
         self.fmax=self.fft_gui.max_bin.value
+
+    def open_smart_dialog(self):
+        mode = self.load_mode_combo.currentText() if hasattr(self, "load_mode_combo") else "Auto"
+        if mode == "3D / SPIM":
+            self.open_3d_spim_dialog()
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Movie or Volume",
+            "",
+            "Movie & Volume Files (*.ome.tif *.ome.tiff *.tif *.tiff *.nd2 *.zarr);;All Files (*)",
+        )
+        if file_path:
+            self.open_smart_movie(file_path, mode=mode)
+
+    def open_smart_movie(self, path: str, mode: Optional[str] = None, **kwargs):
+        """Route a movie file or SPIM directory to In-Memory, Lazy Stream, or 3D SPIM crop loader."""
+        mode_eff = (mode or (self.load_mode_combo.currentText() if hasattr(self, "load_mode_combo") else "Auto")).strip()
+        if mode_eff == "In-Memory":
+            return self.load_image(path, **kwargs)
+        if mode_eff == "Lazy Stream":
+            return self.load_lazy_stream(path, **kwargs)
+        if mode_eff == "3D / SPIM":
+            return self.load_volumetric_stream(path, **kwargs)
+
+        # Auto dispatch from lightweight file metadata
+        from cellstream.io import plan_memory_strategy
+        from cellstream.metadata import inspect_file_metadata
+
+        meta = inspect_file_metadata(path)
+        plan = plan_memory_strategy(meta, z_policy="max", max_ram_fraction=0.30)
+        if meta.format == "spim_dir" or int(meta.sizes.get("Z", 1)) > 1:
+            return self.load_volumetric_stream(path, **kwargs)
+        if int(meta.sizes.get("T", 1)) >= 1500 or int(plan.output_float32_bytes) >= 500 * 1024 * 1024:
+            return self.load_lazy_stream(path, **kwargs)
+        return self.load_image(path, **kwargs)
+
+    def _sync_dt_spin_from_active_layer(self, event=None):
+        if not hasattr(self, "dt_spin"):
+            return
+        layer = self.viewer.layers.selection.active
+        if layer is None:
+            return
+        acq = (getattr(layer, "metadata", None) or {}).get("acquisition") or {}
+        dt_val = acq.get("dt_s")
+        if dt_val is None and acq.get("fs_hz"):
+            try:
+                dt_val = 1.0 / float(acq["fs_hz"])
+            except (TypeError, ValueError, ZeroDivisionError):
+                dt_val = None
+        if dt_val is not None:
+            try:
+                dt_f = float(dt_val)
+            except (TypeError, ValueError):
+                return
+            if dt_f > 0:
+                self.dt_spin.blockSignals(True)
+                self.dt_spin.setValue(dt_f)
+                self.dt_spin.blockSignals(False)
+
+    def _on_dt_spin_edited(self, value: float):
+        dt_f = float(value)
+        if dt_f <= 0:
+            return
+        layer = self.viewer.layers.selection.active or self.last_layer
+        if layer is None:
+            return
+        meta = dict(getattr(layer, "metadata", None) or {})
+        acq = dict(meta.get("acquisition") or {})
+        acq["dt_s"] = dt_f
+        acq["fs_hz"] = 1.0 / dt_f
+        meta["acquisition"] = acq
+        layer.metadata = meta
+        if getattr(layer.data, "is_lazy", False) and hasattr(layer.data, "metadata"):
+            try:
+                layer.data.metadata.dt_s = dt_f
+                layer.data.metadata.fs_hz = 1.0 / dt_f
+            except Exception:
+                pass
+        if self.last_layer is layer and self.last_x is not None and self.last_y is not None:
+            self.refresh_plots()
 
     def open_file_dialog(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Select Image", "", "Image Files (*.tif *.tiff *.png *.jpg *.jpeg *.nd2)")
@@ -479,6 +799,7 @@ class SpectralWidget(QWidget):
         lazy = LazyMovieStream(path, z_policy=z_policy)
         self._lazy_streams.append(lazy)
         acq_dict = lazy.metadata.to_dict()
+        acq_dict["source_path"] = os.path.abspath(str(path))
         lo, hi = lazy.sample_contrast_limits(1.0, 99.6, n_samples=5)
 
         norm_path = os.path.normpath(path)
@@ -494,6 +815,7 @@ class SpectralWidget(QWidget):
             contrast_limits=(lo, hi),
             metadata={"acquisition": acq_dict, "is_lazy_stream": True},
         )
+        self._sync_dt_spin_from_active_layer()
         if hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
             nyq_bins = max(128, int(lazy.shape[0] // 2 + 1))
             if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
@@ -573,12 +895,14 @@ class SpectralWidget(QWidget):
                 {"T": int(vol.shape[0]), "Z": int(vol.shape[1]), "C": int(vol.shape[2]), "Y": int(vol.shape[3]), "X": int(vol.shape[4])}
             )
         acq_dict = meta_out.to_dict()
+        acq_dict["source_path"] = os.path.abspath(str(path))
         layer_meta = {"acquisition": acq_dict}
         add_kw = {"name": layer_name, "metadata": layer_meta, "colormap": "gray"}
         scale = self._resolve_napari_scale(vol, acq_dict)
         if scale is not None:
             add_kw["scale"] = scale
         layer = self.viewer.add_image(vol, **add_kw)
+        self._sync_dt_spin_from_active_layer()
         set_viewer_5d_cache(self.viewer, vol, acq_dict, scale=scale)
         # Ensure FFT inspector spans full Nyquist frequency range for long SPIM timelapses
         if vol.ndim >= 4 and hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
@@ -676,19 +1000,25 @@ class SpectralWidget(QWidget):
                 image = np.expand_dims(image, axis=1)
                 logger.info("Inserting channel dimension...")
 
-        layer_meta = {"acquisition": acq_meta} if acq_meta is not None else {}
+        if acq_meta is None:
+            acq_meta = {}
+        else:
+            acq_meta = dict(acq_meta)
+        acq_meta["source_path"] = os.path.abspath(str(path))
+        layer_meta = {"acquisition": acq_meta}
         add_kw = {"name": layer_name, "metadata": layer_meta}
         scale = self._resolve_napari_scale(image, acq_meta)
         if scale is not None:
             add_kw["scale"] = scale
-        self.viewer.add_image(image, **add_kw)
+        layer = self.viewer.add_image(image, **add_kw)
+        self._sync_dt_spin_from_active_layer()
         if image.ndim >= 4 and hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
             nyq_bins = max(128, int(image.shape[0] // 2 + 1))
             if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
                 self.fft_gui.max_bin.max = nyq_bins
             if int(self.fft_gui.max_bin.value) < nyq_bins:
                 self.fft_gui.max_bin.value = nyq_bins
-        return
+        return layer
     
     def save_timeseries(self):
         if self.last_layer is None or self.last_x is None or self.last_y is None:
@@ -814,14 +1144,15 @@ class SpectralWidget(QWidget):
         root_name = f"CWT_Result_{self.cwt_count} (wavelet={wavelet_name}, nv={nv_val})"
         root_item = QTreeWidgetItem(self.results_tree)
         root_item.setText(0, root_name)
-        root_item.setText(1, f"Dict ({len(results)} channels)")
+        n_ch = sum(1 for k in results.keys() if k != "_attrs")
+        root_item.setText(1, f"Dict ({n_ch} channels)")
         self.populate_tree(root_item, results)
         self.results_dict[id(root_item)] = results
 
-        #reorganize spectra
+        #reorganize spectra (preserve canonical 4D/5D tensors inside results_dict for Zarr/downstream tools)
         consolidated = {}
         for channel_key, ch_data in results.items():
-            if channel_key == '_attrs':
+            if channel_key == '_attrs' or not isinstance(ch_data, dict):
                 continue
             for key, arr in ch_data.items():
                 if key not in consolidated:
@@ -836,14 +1167,23 @@ class SpectralWidget(QWidget):
         for key in consolidated:
             consolidated[key] = np.stack(consolidated[key], axis=0)
     
-        # Add results to Napari viewer
+        attrs = results.get("_attrs", {}) if isinstance(results, dict) else {}
+        t_stride = float(attrs.get("temporal_stride", 1) or 1)
+        cwt_acq = attrs.get("acquisition")
+
+        # Add clean 4D (T, C, Y, X) overlays when num_filter_banks == 1 (5D only when banks > 1)
         for feature, array in consolidated.items():
-            layer_name = f"{feature}"
+            stacked = array.swapaxes(0, 1)  # (T_out, C, banks, Y, X)
+            if stacked.ndim == 5 and stacked.shape[2] == 1:
+                stacked = stacked[:, :, 0, :, :]
+                scale_arg = [t_stride, 1.0, 1.0, 1.0]
+            else:
+                scale_arg = [t_stride, 1.0, 1.0, 1.0, 1.0]
             self.viewer.add_image(
-                array.swapaxes(0,1),  #  organize as (T, num_filter_banks "Z", C, X, Y)
-                name=layer_name,
-                scale=[20,1,1],
-                metadata={"source": "cwt", "feature": feature}
+                stacked,
+                name=f"{feature}",
+                scale=scale_arg,
+                metadata={"source": "cwt", "feature": feature, "acquisition": cwt_acq},
             )
 
     def handle_stft_result(self, results):
@@ -883,10 +1223,17 @@ class SpectralWidget(QWidget):
 
         stft_acq = attrs.get("acquisition")
         for feature, chunks in consolidated.items():
-            stacked = np.stack(chunks, axis=0).swapaxes(0, 1)  # (T_out, banks, C, Y, X)
+            stacked = np.stack(chunks, axis=0).swapaxes(0, 1)  # (T_out, C, banks, Y, X)
+            if stacked.ndim == 5 and stacked.shape[2] == 1:
+                stacked = stacked[:, :, 0, :, :]
+                scale_arg = [float(hop_val), 1.0, 1.0, 1.0]
+            elif stacked.ndim == 5:
+                scale_arg = [float(hop_val), 1.0, 1.0, 1.0, 1.0]
+            else:
+                scale_arg = [float(hop_val), 1.0, 1.0]
             add_kw = {
                 "name": f"stft_{feature}",
-                "scale": [float(hop_val), 1.0, 1.0, 1.0, 1.0] if stacked.ndim == 5 else [float(hop_val), 1.0, 1.0],
+                "scale": scale_arg,
                 "metadata": {"source": "stft", "feature": feature, "acquisition": stft_acq},
             }
             if feature == "freq":
@@ -1318,10 +1665,20 @@ class SpectralWidget(QWidget):
         self.track_cursor_check.setToolTip("Uncheck to disable plot redraws while scrubbing the movie")
         controls_layout.addWidget(self.track_cursor_check)
         
-        # Refresh button
+        # Refresh + Sync Band buttons
+        spec_btn_row = QHBoxLayout()
+        spec_btn_row.setContentsMargins(0, 0, 0, 0)
+        spec_btn_row.setSpacing(6)
         self.refresh_button = QPushButton("Refresh Plots")
         self.refresh_button.clicked.connect(self.refresh_plots)
-        controls_layout.addWidget(self.refresh_button)
+        self.sync_band_button = QPushButton("Sync Band -> Transforms")
+        self.sync_band_button.setToolTip(
+            "Push zoomed FFT window (or dominant pixel peak band) into FFT, CWT, and STFT widgets"
+        )
+        self.sync_band_button.clicked.connect(self.sync_band_to_widgets)
+        spec_btn_row.addWidget(self.refresh_button, 1)
+        spec_btn_row.addWidget(self.sync_band_button, 1)
+        controls_layout.addLayout(spec_btn_row)
         
         # Wrap content widget in the group's own layout
         group_layout = QVBoxLayout()
@@ -1500,6 +1857,109 @@ class SpectralWidget(QWidget):
         finally:
             self._linking = False
     
+    def sync_band_to_widgets(self):
+        """Sync the inspected frequency window (or dominant FFT peak band) into FFT, CWT, and STFT widgets."""
+        from cellstream.metadata import freq_mhz_to_cwt_scales, freq_mhz_to_fft_bins
+
+        layer = self.last_layer or self.viewer.layers.selection.active
+        if layer is None or not hasattr(layer, "data") or getattr(layer.data, "ndim", 0) < 3:
+            return None
+        T = int(layer.data.shape[0])
+        acq = (getattr(layer, "metadata", None) or {}).get("acquisition") or {}
+        dt_val = acq.get("dt_s") or (self.dt_spin.value() if hasattr(self, "dt_spin") else 1.0)
+        fs_hz = acq.get("fs_hz") or (1.0 / max(float(dt_val), 1e-12))
+        fs_hz = float(fs_hz)
+        nyq_mhz = 0.5 * fs_hz * 1000.0
+
+        lo_mhz, hi_mhz = None, None
+        if self._axes is not None and self._axes.shape[0] >= 2 and len(self._axes[1, 0].lines) > 0:
+            line0 = self._axes[1, 0].lines[0]
+            xdata = np.asarray(line0.get_xdata(), dtype=np.float64)
+            xlabel = str(self._axes[1, 0].get_xlabel() or "")
+            xlim = self._axes[1, 0].get_xlim()
+            if len(xdata) >= 2:
+                full_lo, full_hi = float(xdata.min()), float(xdata.max())
+                is_bins = "bin" in xlabel.lower()
+                is_nyq = "nyquist" in xlabel.lower()
+                if (xlim[1] - xlim[0]) < 0.90 * max(1e-6, (full_hi - full_lo)):
+                    x0, x1 = float(max(0.0, xlim[0])), float(xlim[1])
+                    if is_bins:
+                        df_mhz = (fs_hz * 1000.0) / float(T)
+                        lo_mhz, hi_mhz = max(0.5, x0 * df_mhz), min(nyq_mhz, x1 * df_mhz)
+                    elif is_nyq:
+                        lo_mhz, hi_mhz = max(0.5, x0 * nyq_mhz), min(nyq_mhz, x1 * nyq_mhz)
+                    else:
+                        lo_mhz, hi_mhz = max(0.5, x0), min(nyq_mhz, x1)
+
+            if lo_mhz is None:
+                # Auto-estimate compact band around dominant non-DC peak across channels
+                best_amp = -np.inf
+                best_freq_mhz = 40.0
+                for ci in range(self._axes.shape[1]):
+                    if not self._axes[1, ci].lines:
+                        continue
+                    lx = np.asarray(self._axes[1, ci].lines[0].get_xdata(), dtype=np.float64)
+                    ly = np.asarray(self._axes[1, ci].lines[0].get_ydata(), dtype=np.float64)
+                    if "bin" in xlabel.lower():
+                        lx = lx * (fs_hz * 1000.0) / float(T)
+                    elif "nyquist" in xlabel.lower():
+                        lx = lx * nyq_mhz
+                    mask = np.isfinite(lx) & np.isfinite(ly) & (lx >= max(2.0, 2.0 * fs_hz * 1000.0 / float(T)))
+                    if np.any(mask):
+                        idx_pk = int(np.argmax(ly[mask]))
+                        pk_y = float(ly[mask][idx_pk])
+                        if pk_y > best_amp:
+                            best_amp = pk_y
+                            best_freq_mhz = float(lx[mask][idx_pk])
+                lo_mhz = max(2.0, round(0.45 * best_freq_mhz, 1))
+                hi_mhz = min(nyq_mhz, round(1.55 * best_freq_mhz, 1))
+
+        if lo_mhz is None or hi_mhz is None or hi_mhz <= lo_mhz:
+            lo_mhz, hi_mhz = 10.0, min(nyq_mhz, 65.0)
+
+        lo_mhz = float(round(max(0.5, lo_mhz), 1))
+        hi_mhz = float(round(min(nyq_mhz, max(lo_mhz + 2.0, hi_mhz)), 1))
+
+        # 1. Update STFT widget bounds
+        if hasattr(self, "stft_gui"):
+            self.stft_gui.min_freq_mhz.value = lo_mhz
+            self.stft_gui.max_freq_mhz.value = hi_mhz
+
+        # 2. Update FFT max_freq_mhz + max_bin
+        _, hi_bin = freq_mhz_to_fft_bins(lo_mhz, hi_mhz, fs_hz=fs_hz, n_frames=T)
+        if hasattr(self, "fft_gui"):
+            if hasattr(self.fft_gui, "max_freq_mhz"):
+                self.fft_gui.max_freq_mhz.value = hi_mhz
+            if hi_bin is not None:
+                if getattr(self.fft_gui.max_bin, "max", 0) < int(hi_bin):
+                    self.fft_gui.max_bin.max = int(hi_bin)
+                self.fft_gui.max_bin.value = int(hi_bin)
+
+        # 3. Update CWT mHz bounds + equivalent scales
+        if hasattr(self, "cwt_gui"):
+            if hasattr(self.cwt_gui, "min_freq_mhz"):
+                self.cwt_gui.min_freq_mhz.value = lo_mhz
+                self.cwt_gui.max_freq_mhz.value = hi_mhz
+            t_st = max(1, int(getattr(self.cwt_gui.temporal_stride, "value", 1)))
+            T_eff = max(4, T // t_st)
+            fs_eff = fs_hz / float(t_st)
+            try:
+                s0, s1 = freq_mhz_to_cwt_scales(
+                    min_freq_mhz=lo_mhz,
+                    max_freq_mhz=hi_mhz,
+                    fs_hz=fs_eff,
+                    n_frames=T_eff,
+                    wavelet=self.get_wavelet_tuple(),
+                    nv=int(self.nv),
+                )
+                self.cwt_gui.min_scale.value = int(s0)
+                self.cwt_gui.max_scale.value = int(s1)
+            except Exception as exc:
+                logger.debug(f"Scale conversion skipped during Sync Band: {exc}")
+
+        self.status_label.setText(f"Synced band {lo_mhz:.1f}–{hi_mhz:.1f} mHz -> FFT / CWT / STFT")
+        return (lo_mhz, hi_mhz)
+
     def refresh_plots(self):
         """Refresh plots with current settings"""
         if self.last_layer and self.last_x is not None and self.last_y is not None:
@@ -1848,6 +2308,23 @@ class SpectralWidget(QWidget):
         except (ValueError, RuntimeError):
             pass
 
+        try:
+            self.viewer.layers.selection.events.active.disconnect(self._sync_dt_spin_from_active_layer)
+        except (ValueError, RuntimeError):
+            pass
+
+        for gui_attr, cb in (
+            ("fft_gui", self.handle_fft_result),
+            ("cwt_gui", self.handle_cwt_result),
+            ("stft_gui", self.handle_stft_result),
+        ):
+            g = getattr(self, gui_attr, None)
+            if g is not None:
+                try:
+                    g.called.disconnect(cb)
+                except (ValueError, RuntimeError, TypeError):
+                    pass
+
         for ls in getattr(self, "_lazy_streams", []):
             try:
                 ls.close()
@@ -1916,7 +2393,7 @@ class SpectralWidget(QWidget):
         if isinstance(val, (torch.Tensor, np.ndarray)):
             if isinstance(val, torch.Tensor):
                 val = val.detach().cpu().numpy()
-            
+
             # Form layer name by joining the path elements
             layer_name = "_".join(path)
             layer_meta = {}
@@ -2024,6 +2501,61 @@ class SpectralWidget(QWidget):
             logger.error(f"Error writing to zarr: {e}")
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.critical(self, "Save Failed", f"Failed to save to Zarr:\n{str(e)}")
+
+    def export_result_to_toml(self):
+        """Export the selected Results History entry as a runnable `cellstream` .toml pipeline."""
+        from qtpy.QtWidgets import QMessageBox
+
+        current_item = self.results_tree.currentItem()
+        if current_item is None and self.results_tree.topLevelItemCount() > 0:
+            current_item = self.results_tree.topLevelItem(self.results_tree.topLevelItemCount() - 1)
+        if current_item is None:
+            QMessageBox.warning(self, "No Selection", "Please select a result from Results History first.")
+            return
+
+        root_item = current_item
+        while root_item.parent() is not None:
+            root_item = root_item.parent()
+
+        root_name = root_item.text(0)
+        data = self.results_dict.get(id(root_item))
+        if data is None:
+            QMessageBox.warning(self, "No Data", "Could not find metadata for the selected result.")
+            return
+
+        fallback_src = None
+        for lyr in [self.last_layer, self.viewer.layers.selection.active]:
+            if lyr is not None:
+                acq = (getattr(lyr, "metadata", None) or {}).get("acquisition") or {}
+                if acq.get("source_path"):
+                    fallback_src = acq["source_path"]
+                    break
+
+        toml_text = build_pipeline_toml_for_result(root_name, data, fallback_source_path=fallback_src)
+        safe_stem = root_name.split("(")[0].strip().replace(" ", "_").lower()
+        suggested_name = f"{safe_stem}_pipeline.toml"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Cellstream TOML Pipeline",
+            suggested_name,
+            "TOML Pipeline (*.toml);;All Files (*)",
+        )
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".toml"):
+            file_path = f"{file_path}.toml"
+
+        try:
+            with open(file_path, "w", encoding="utf-8") as fh:
+                fh.write(toml_text)
+            QMessageBox.information(
+                self,
+                "Export Successful",
+                f"Exported runnable cellstream pipeline to:\n{file_path}",
+            )
+        except Exception as exc:
+            logger.error(f"Error exporting TOML pipeline: {exc}")
+            QMessageBox.critical(self, "Export Failed", f"Failed to write TOML file:\n{exc}")
 
     def load_result_from_zarr(self):
         """Load a saved Zarr store directory and display its tree structure in the table."""

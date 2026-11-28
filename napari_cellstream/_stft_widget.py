@@ -176,13 +176,31 @@ def stft_gui_widget(
                 channel_outputs=channel_outputs,
                 sampling=sampling,
             )
-            if isinstance(res, dict) and isinstance(res.get("_attrs"), dict) and acq:
-                stft_acq = dict(acq)
-                eff_dt = res["_attrs"].get("effective_dt_s")
-                if eff_dt:
-                    stft_acq["dt_s"] = float(eff_dt)
-                    stft_acq["fs_hz"] = 1.0 / float(eff_dt)
-                res["_attrs"]["acquisition"] = stft_acq
+            if isinstance(res, dict):
+                attrs = dict(res.get("_attrs") or {})
+                if acq:
+                    stft_acq = dict(acq)
+                    eff_dt = attrs.get("effective_dt_s")
+                    if eff_dt:
+                        stft_acq["dt_s"] = float(eff_dt)
+                        stft_acq["fs_hz"] = 1.0 / float(eff_dt)
+                    attrs["acquisition"] = stft_acq
+                attrs.update(
+                    {
+                        "job_type": "stft",
+                        "carrier_channel": int(car_ch),
+                        "n_fft": int(n_fft),
+                        "hop_length": int(hop_length),
+                        "detrend_window": int(detrend_window),
+                        "min_freq_mhz": float(min_freq_mhz),
+                        "max_freq_mhz": float(max_freq_mhz),
+                        "normalize_histogram": bool(normalize_histogram),
+                        "mean_center": bool(mean_center),
+                        "downsample_by": float(downsample_by),
+                        "use_gpu": bool(use_gpu),
+                    }
+                )
+                res["_attrs"] = attrs
             return res
         finally:
             if original_tqdm is not None:
