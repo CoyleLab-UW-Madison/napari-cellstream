@@ -586,6 +586,9 @@ class SpectralWidget(QWidget):
             (temporal_convolution_widget, "Temporal Convolution"),
             (phase_features_widget, "Phase Features"),
         ]
+        if hasattr(image_registration_widget, "use_gpu") and not self.use_gpu:
+            image_registration_widget.use_gpu.value = False
+            image_registration_widget.use_gpu.enabled = False
         for widget, name in _tool_widgets:
             try:
                 widget.called.disconnect()

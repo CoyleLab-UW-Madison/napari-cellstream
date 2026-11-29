@@ -19,7 +19,7 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 - **STFT Features:** Rolling short-time spectral & FM-frequency maps (`Generate STFT features`) tuned for long, non-stationary recordings.
 
 ### 3. Image Toolbox, 3D Tools & Long Movie Tabs
-- **Image Toolbox:** GPU-accelerated **Phase Features** (analytical phase, topological defects), **Phase Velocity & Flow Topology** (**Transport Highways**, **Static Streamlines**, vector overlays, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR / Bandpass Filter**, **Image Registration**, **Hann Window**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
+- **Image Toolbox:** GPU-accelerated **Phase Features** (analytical phase, topological defects), **Phase Velocity & Flow Topology** (**Transport Highways**, **Static Streamlines**, vector overlays, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR / Bandpass Filter**, **Image Registration** (`WAVE_SAFE` GPU/CPU DoG phase correlation & `StackReg` modes), **Hann Window**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
 - **3D Tools:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode** (`seg3d`), **3D Raycast & Turntable** (`cutaway_turntable`, `smoked_glass`), and **3D Cutaway Wave Playback** inside a live volume cutout.
 - **Long Movie:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **STFT / FM Ridge Tracker**.
 

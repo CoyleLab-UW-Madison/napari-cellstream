@@ -380,46 +380,168 @@ def _on_filter_type_changed(value: str):
 fir_filter_widget.cutoff_freq_high.enabled = False
 
 # 6. Image Registration Tool
-@magicgui(call_button="Register Timeseries", downsample_factor={"step": 0.000001})
+@magicgui(
+    call_button="Register Timeseries",
+    registration_mode={
+        "choices": ["WAVE_SAFE", "TRANSLATION", "RIGID_BODY", "SCALED_ROTATION", "AFFINE"],
+        "tooltip": "WAVE_SAFE: GPU/CPU DoG phase correlation (best for drift & waves); StackReg modes model rotation/scaling",
+    },
+    reg_channel={"min": 0, "max": 16},
+    temporal_block_s={
+        "label": "Wave-Avg Window (s, 0=per-frame)",
+        "min": 0.0,
+        "max": 600.0,
+        "step": 5.0,
+        "tooltip": "Optional median window in seconds to average out traveling waves before shift fitting",
+    },
+    upsample_factor={"min": 1, "max": 50, "tooltip": "Subpixel precision (10 = 0.1 px)"},
+    use_gpu={"label": "Use GPU (WAVE_SAFE)"},
+    reference_mode={
+        "choices": ["previous", "first", "mean"],
+        "tooltip": "StackReg anchor mode",
+    },
+    downsample_factor={"min": 0.05, "max": 1.0, "step": 0.05},
+)
 def image_registration_widget(
+    registration_mode: str = "WAVE_SAFE",
     reg_channel: int = 0,
-    downsample_factor: float = 0.25,
-    registration_mode: str = 'RIGID_BODY',
-    reference_mode: str = 'previous'
+    temporal_block_s: float = 0.0,
+    upsample_factor: int = 10,
+    use_gpu: bool = True,
+    reference_mode: str = "previous",
+    downsample_factor: float = 1.0,
 ):
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
+    lmeta = dict(getattr(layer, "metadata", None) or {})
+    acq = dict(lmeta.get("acquisition") or {})
+    dt_val = acq.get("dt_s")
+    if dt_val is None and acq.get("fs_hz"):
+        dt_val = 1.0 / max(float(acq["fs_hz"]), 1e-12)
+    dt_s = float(dt_val) if dt_val else 1.0
+
+    is_wave_safe = str(registration_mode).upper() in ("WAVE_SAFE", "PHASE", "PHASE_CORR")
+    try:
+        src_itemsize = int(np.dtype(getattr(raw_data, "dtype", np.float32)).itemsize)
+    except Exception:
+        src_itemsize = 4
+    n_elems = float(np.prod(raw_data.shape))
+    in_bytes = n_elems * (float(src_itemsize) if is_wave_safe else 4.0)
+    out_bytes = n_elems * 4.0
+    proceed, _ = resolve_ram_budget_or_prompt("Image Registration", in_bytes + out_bytes + 512 * 1024**2, None)
+    if not proceed:
+        return None
+
+    dev_str = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
+    layer_name = str(layer.name)
+    layer_scale = tuple(float(v) for v in layer.scale) if hasattr(layer, "scale") else None
+    layer_translate = tuple(float(v) for v in layer.translate) if hasattr(layer, "translate") else None
+    clims = tuple(float(c) for c in layer.contrast_limits) if hasattr(layer, "contrast_limits") else None
+
     image_registration_widget._abort_flag = False
-    pbar, emitter, _ = _setup_progress(image_registration_widget, "Registering...")
+    pbar = progress(total=0)
+    pbar.set_description("Preparing registration...")
+    emitter = ProgressEmitter()
+    emitter.total_signal.connect(lambda val: setattr(pbar, "total", max(1, int(val))))
+    emitter.update_signal.connect(pbar.update)
 
     @thread_worker
     def _registration_worker():
         from cellstream.registration import register_and_transform_image_timeseries
+
         try:
-            emitter.total_signal.emit(1)
-            img = layer_data_to_float_tensor(raw_data)
-            registered = register_and_transform_image_timeseries(
-                img=img,
-                reg_channel=reg_channel,
-                downsample_factor=downsample_factor,
-                registration_mode=registration_mode,
-                reference_mode=reference_mode
+            read_state = {"init": False, "last": 0}
+
+            def _read_prog(done, total):
+                if getattr(image_registration_widget, "_abort_flag", False):
+                    raise RuntimeError("Job cancelled by user.")
+                if not read_state["init"]:
+                    emitter.total_signal.emit(max(1, int(total)))
+                    read_state["init"] = True
+                delta = max(0, int(done) - read_state["last"])
+                read_state["last"] = int(done)
+                if delta > 0:
+                    emitter.update_signal.emit(delta)
+
+            img_src = materialize_layer_source(
+                raw_data,
+                keep_compact=is_wave_safe,
+                progress_cb=_read_prog,
             )
-            if getattr(image_registration_widget, '_abort_flag', False):
+            if getattr(image_registration_widget, "_abort_flag", False):
                 raise RuntimeError("Cancelled")
+            emitter.total_signal.emit(1)
+            reg_kw = {
+                "reg_channel": int(reg_channel),
+                "downsample_factor": float(downsample_factor),
+                "registration_mode": str(registration_mode),
+                "reference_mode": str(reference_mode),
+                "dt_s": float(dt_s),
+                "temporal_block_s": float(temporal_block_s) if float(temporal_block_s) > 0 else None,
+                "upsample_factor": int(upsample_factor),
+                "device": dev_str,
+                "return_tmats": True,
+            }
+            registered, tmats = register_and_transform_image_timeseries(img_src, **reg_kw)
+            if getattr(image_registration_widget, "_abort_flag", False):
+                raise RuntimeError("Cancelled")
+            if is_wave_safe and isinstance(tmats, np.ndarray) and tmats.ndim == 2 and tmats.shape[-1] == 2:
+                max_dy = float(np.max(np.abs(tmats[:, 0]))) if len(tmats) else 0.0
+                max_dx = float(np.max(np.abs(tmats[:, 1]))) if len(tmats) else 0.0
+                _logger.info(f"WAVE_SAFE registration complete (device={dev_str}, max |dy|={max_dy:.2f} px, max |dx|={max_dx:.2f} px)")
             emitter.update_signal.emit(1)
-            return registered.detach().cpu().numpy()
+
+            reg_np = registered.detach().cpu().numpy() if isinstance(registered, torch.Tensor) else np.asarray(registered)
+            acq_out = dict(acq)
+            acq_out["registration_mode"] = str(registration_mode)
+            out_dict = {
+                "action": "add_image",
+                "name": f"{layer_name}_reg",
+                "data": reg_np,
+                "colormap": "gray",
+                "metadata": {
+                    "acquisition": acq_out,
+                    "source": "register_2d",
+                    "registration_mode": str(registration_mode),
+                },
+            }
+            if layer_scale is not None:
+                out_dict["scale"] = layer_scale
+            if layer_translate is not None:
+                out_dict["translate"] = layer_translate
+            if clims is not None:
+                out_dict["contrast_limits"] = clims
+            return out_dict
         finally:
-            if getattr(image_registration_widget, '_abort_flag', False) and torch.cuda.is_available():
+            if getattr(image_registration_widget, "_abort_flag", False) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     worker = _registration_worker()
     _add_cancel_button(image_registration_widget, worker, pbar)
     return worker
+
+
+@image_registration_widget.registration_mode.changed.connect
+def _on_registration_mode_changed(value: str):
+    is_ws = str(value).upper() in ("WAVE_SAFE", "PHASE", "PHASE_CORR")
+    image_registration_widget.temporal_block_s.enabled = is_ws
+    image_registration_widget.upsample_factor.enabled = is_ws
+    image_registration_widget.use_gpu.enabled = is_ws
+    image_registration_widget.reference_mode.enabled = not is_ws
+    cur_ds = float(image_registration_widget.downsample_factor.value)
+    if is_ws and abs(cur_ds - 0.25) < 1e-4:
+        image_registration_widget.downsample_factor.value = 1.0
+    elif (not is_ws) and abs(cur_ds - 1.0) < 1e-4:
+        image_registration_widget.downsample_factor.value = 0.25
+
+
+_on_registration_mode_changed(image_registration_widget.registration_mode.value)
 
 # 7. Pixel Spectrum Profiling Tool
 @magicgui(call_button="Profile Pixel Spectra", c_val={"step": 0.000001})

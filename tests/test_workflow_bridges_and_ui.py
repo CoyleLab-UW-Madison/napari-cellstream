@@ -304,5 +304,29 @@ def test_lazy_uint16_stream_gui_widgets_end_to_end(tmp_path):
         tools_mod.fir_filter_widget.window_size.value = 11
         tools_mod.fir_filter_widget()
         _await_condition(app, lambda: any("FIR" in l.name for l in vm.layers))
+
+        # Test image_registration_widget WAVE_SAFE <-> RIGID_BODY toggle and execution on LazyMovieStream
+        reg_w = tools_mod.image_registration_widget
+        reg_w.registration_mode.value = "RIGID_BODY"
+        app.processEvents()
+        assert reg_w.reference_mode.enabled is True
+        assert reg_w.temporal_block_s.enabled is False
+        assert abs(float(reg_w.downsample_factor.value) - 0.25) < 1e-4
+
+        reg_w.registration_mode.value = "WAVE_SAFE"
+        app.processEvents()
+        assert reg_w.reference_mode.enabled is False
+        assert reg_w.temporal_block_s.enabled is True
+        assert reg_w.upsample_factor.enabled is True
+        assert abs(float(reg_w.downsample_factor.value) - 1.0) < 1e-4
+
+        vm.layers.selection.active = lyr
+        reg_w.use_gpu.value = False
+        reg_w()
+        _await_condition(app, lambda: f"{lyr.name}_reg" in [l.name for l in vm.layers])
+        reg_lyr = vm.layers[f"{lyr.name}_reg"]
+        assert reg_lyr.data.shape == (48, 2, 24, 24)
+        assert abs(reg_lyr.metadata["acquisition"]["dt_s"] - 2.0) < 1e-6
+        assert reg_lyr.metadata["acquisition"]["registration_mode"] == "WAVE_SAFE"
     finally:
         sw.close()
