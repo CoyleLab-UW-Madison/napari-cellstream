@@ -25,7 +25,6 @@ dependencies = [
     "magicgui",
     "numpy",
     "matplotlib",
-    "ssqueezepy",
     "torch",
     "nd2",
     "tifffile",

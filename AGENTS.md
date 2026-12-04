@@ -4,10 +4,10 @@
 
 ## 1. Architecture & Entry Points (`napari_cellstream/`)
 
-- **`_plugin.py` (`make_spectral_widget`)**: npe2 widget factory (`napari.yaml` command `napari_cellstream.make_spectral_widget`). Prompts for GPU mode (sets `SSQ_GPU`), displays `splash.png`, calls `cellstream.viz.patch_napari_for_torch()`, and instantiates `SpectralWidget(viewer, use_gpu=...)`.
+- **`_plugin.py` (`make_spectral_widget`)**: npe2 widget factory (`napari.yaml` command `napari_cellstream.make_spectral_widget`). Prompts for GPU mode, displays `splash.png`, calls `cellstream.viz.patch_napari_for_torch()`, and instantiates `SpectralWidget(viewer, use_gpu=...)`.
 - **`spectral_analyzer.py` (`SpectralWidget`)**: Main dockable Qt coordinator hosting:
   - **Unified `Open Movie` & Zarr I/O**: Memory-safe loading via `cellstream.metadata.inspect_file_metadata`, `plan_memory_strategy`, and `load_image(..., return_metadata=True)` (`Auto | In-Memory | Lazy Stream | 3D / SPIM`), live editable `dt (s)` chip (`dt_spin`), and lazy Zarr-backed array wrappers for multi-hour datasets.
-  - **Pixel Inspector (`process_pixel`) + `Sync Band -> Transforms`**: Shift+Click interactive pixel plots showing raw time series, frequency domain spectrum (plotted in **mHz** via `fs_hz` from `layer.metadata["acquisition"]`), and live `ssqueezepy.cwt` scalogram, plus one-click syncing of inspected frequency bands to FFT (`max_freq_mhz`), CWT (`use_mhz_band`, `min_freq_mhz`–`max_freq_mhz`), and STFT widgets.
+  - **Pixel Inspector (`process_pixel`) + `Sync Band -> Transforms`**: Shift+Click interactive pixel plots showing raw time series, frequency domain spectrum (plotted in **mHz** via `fs_hz` from `layer.metadata["acquisition"]`), and live `cellstream.cwt.cwt` scalogram, plus one-click syncing of inspected frequency bands to FFT (`max_freq_mhz`), CWT (`use_mhz_band`, `min_freq_mhz`–`max_freq_mhz`), and STFT widgets.
   - **Results History Tree**: Hierarchical result storage (`QTreeWidget`) with `Write to Zarr` / `Load Zarr` compatible with both Zarr v2 and Zarr v3 (`cellstream.io.write_to_zarr`, DataFrame Parquet/CSV saving via `save_dataframe_safely`) and `Export .toml` to serialize reproducible `cellstream run` pipelines.
 - **`@magicgui` + `@thread_worker` Panels**:
   - `_fft_widget.py` (`fft_gui_widget`): Non-blocking batched FFT feature computation (`cellstream.fft.generate_fft_features`) with `max_freq_mhz` constraint and cancel support.

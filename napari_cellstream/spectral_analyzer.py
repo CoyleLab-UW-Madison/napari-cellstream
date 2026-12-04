@@ -26,7 +26,7 @@ from matplotlib.figure import Figure
 from qtpy.QtWidgets import QSizePolicy
 
 
-from ssqueezepy import cwt
+from cellstream.cwt import cwt
 
 from ._fft_widget import fft_gui_widget
 from ._cwt_widget import generate_cwt_features_widget
@@ -2266,7 +2266,8 @@ class SpectralWidget(QWidget):
             else:
                 wavelet_tuple = self.get_wavelet_tuple()
                 logger.debug("Plotting cwt domain")
-                Wx, _ = cwt(ts, wavelet=wavelet_tuple, nv=self.nv)
+                cwt_dev = "cuda" if (self.use_gpu and torch.cuda.is_available()) else None
+                Wx, _ = cwt(ts, wavelet=wavelet_tuple, nv=self.nv, device=cwt_dev)
                 if isinstance(Wx, torch.Tensor):
                     cwt_mag = Wx.abs().cpu().numpy()
                 else:

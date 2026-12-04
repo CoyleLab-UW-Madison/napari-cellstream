@@ -330,3 +330,40 @@ def test_lazy_uint16_stream_gui_widgets_end_to_end(tmp_path):
         assert reg_lyr.metadata["acquisition"]["registration_mode"] == "WAVE_SAFE"
     finally:
         sw.close()
+
+
+def test_pixel_inspector_all_wavelets_without_ssqueezepy(tmp_path):
+    import sys
+    from unittest.mock import patch
+    from napari._qt.qt_event_loop import get_qapp
+    from napari_cellstream.spectral_analyzer import WAVELET_PARAMS
+
+    app = get_qapp()
+    tif_small = _write_4d_synthetic_ome_tif(
+        tmp_path / "syn_wavelets.ome.tif", T=96, C=2, H=20, W=20, dt_s=2.0
+    )
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+    cwt_mod.current_viewer = lambda: vm
+
+    with patch.dict(sys.modules, {"ssqueezepy": None, "ssqueezepy.experimental": None}):
+        sw = SpectralWidget(vm, use_gpu=False)
+        try:
+            lyr = sw.open_smart_movie(str(tif_small), mode="Auto")
+            vm.layers.selection.active = lyr
+            sw.last_layer = lyr
+            sw.last_x = 10
+            sw.last_y = 10
+
+            for wname in WAVELET_PARAMS:
+                sw.wavelet_combo.setCurrentText(wname)
+                app.processEvents()
+                sw.process_pixel(lyr, 10, 10)
+                assert len(sw.cwt_magnitudes) == 2
+                assert np.all(np.isfinite(sw.cwt_magnitudes[0]))
+                assert f"CWT: {wname}" in sw._axes[2, 0].get_title()
+        finally:
+            sw.close()
+

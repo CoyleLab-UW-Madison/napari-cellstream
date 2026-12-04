@@ -19,7 +19,7 @@ def make_spectral_widget(viewer=None):
         if viewer is None:
             raise RuntimeError("No active viewer found via napari.current_viewer()")
 
-    #set ssq_gpu environment if not already set
+    # Prompt for GPU preference once per session
     if _USE_GPU is None:
         msg = QMessageBox()
         msg.setWindowTitle("Enable GPU Support?")
@@ -32,11 +32,6 @@ def make_spectral_widget(viewer=None):
             _USE_GPU = True
         else:
             _USE_GPU = False
-
-    if _USE_GPU:
-        os.environ["SSQ_GPU"] = "1"
-    else:
-        os.environ["SSQ_GPU"] = "0"
 
     # Show splash screen while loading the heavy imports
     from qtpy.QtWidgets import QSplashScreen, QApplication
@@ -76,7 +71,6 @@ def make_spectral_widget(viewer=None):
     except Exception as e:
         logger.error(f"Failed to apply torch patch: {e}")
 
-    # Wait on importing widget until *after* setting the ssq_gpu env var
     from .spectral_analyzer import SpectralWidget
     widget = SpectralWidget(viewer, use_gpu=_USE_GPU)
     
