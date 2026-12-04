@@ -367,3 +367,136 @@ def test_pixel_inspector_all_wavelets_without_ssqueezepy(tmp_path):
         finally:
             sw.close()
 
+
+def test_bidirectional_freq_toggle_greyout_and_multistage_eta_progress(tmp_path):
+    from napari._qt.qt_event_loop import get_qapp
+    from napari._qt.widgets.qt_progress_bar import QtLabeledProgressBar
+
+    app = get_qapp()
+    tif_small = _write_4d_synthetic_ome_tif(
+        tmp_path / "syn_toggle.ome.tif", T=100, C=2, H=20, W=20, dt_s=2.0
+    )  # fs_hz = 0.5 Hz -> Nyquist = 250 mHz
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+    fft_mod.current_viewer = lambda: vm
+    cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
+    tools_mod.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        lyr = sw.open_smart_movie(str(tif_small), mode="Auto")
+        vm.layers.selection.active = lyr
+        sw.fft_group.setChecked(True)
+        sw.cwt_group.setChecked(True)
+        sw.stft_group.setChecked(True)
+        sw._sync_dt_spin_from_active_layer()
+        app.processEvents()
+
+        # --- 1. FFT toggle grey-out & bidirectional auto-population ---
+        fft_mod.fft_gui_widget.use_mhz_band.value = False
+        app.processEvents()
+        assert fft_mod.fft_gui_widget.max_bin.enabled is True
+        assert fft_mod.fft_gui_widget.max_freq_mhz.enabled is False
+        fft_mod.fft_gui_widget.max_bin.value = 11  # (11 - 1) * 0.5 * 1000 / 100 = 50.0 mHz
+        app.processEvents()
+        assert abs(float(fft_mod.fft_gui_widget.max_freq_mhz.value) - 50.0) < 0.5
+
+        fft_mod.fft_gui_widget.use_mhz_band.value = True
+        app.processEvents()
+        assert fft_mod.fft_gui_widget.max_freq_mhz.enabled is True
+        assert fft_mod.fft_gui_widget.max_bin.enabled is False
+        fft_mod.fft_gui_widget.max_freq_mhz.value = 100.0  # -> ~21 bins
+        app.processEvents()
+        assert 20 <= int(fft_mod.fft_gui_widget.max_bin.value) <= 22
+
+        # --- 2. CWT toggle grey-out & bidirectional auto-population ---
+        cwt_mod.generate_cwt_features_widget.use_mhz_band.value = False
+        app.processEvents()
+        assert cwt_mod.generate_cwt_features_widget.min_scale.enabled is True
+        assert cwt_mod.generate_cwt_features_widget.max_scale.enabled is True
+        assert cwt_mod.generate_cwt_features_widget.min_freq_mhz.enabled is False
+        assert cwt_mod.generate_cwt_features_widget.max_freq_mhz.enabled is False
+        cwt_mod.generate_cwt_features_widget.min_scale.value = 40
+        cwt_mod.generate_cwt_features_widget.max_scale.value = 100
+        app.processEvents()
+        f_lo = float(cwt_mod.generate_cwt_features_widget.min_freq_mhz.value)
+        f_hi = float(cwt_mod.generate_cwt_features_widget.max_freq_mhz.value)
+        assert 0.5 < f_lo < f_hi <= 250.0
+
+        cwt_mod.generate_cwt_features_widget.use_mhz_band.value = True
+        app.processEvents()
+        assert cwt_mod.generate_cwt_features_widget.min_freq_mhz.enabled is True
+        assert cwt_mod.generate_cwt_features_widget.max_freq_mhz.enabled is True
+        assert cwt_mod.generate_cwt_features_widget.min_scale.enabled is False
+        assert cwt_mod.generate_cwt_features_widget.max_scale.enabled is False
+        cwt_mod.generate_cwt_features_widget.min_freq_mhz.value = 20.0
+        cwt_mod.generate_cwt_features_widget.max_freq_mhz.value = 60.0
+        app.processEvents()
+        assert int(cwt_mod.generate_cwt_features_widget.min_scale.value) < int(
+            cwt_mod.generate_cwt_features_widget.max_scale.value
+        )
+
+        # --- 3. STFT toggle grey-out & bidirectional auto-population ---
+        stft_mod.stft_gui_widget.n_fft.value = 100
+        stft_mod.stft_gui_widget.use_mhz_band.value = True
+        stft_mod.stft_gui_widget.min_freq_mhz.value = 20.0
+        stft_mod.stft_gui_widget.max_freq_mhz.value = 80.0
+        app.processEvents()
+        assert stft_mod.stft_gui_widget.min_freq_mhz.enabled is True
+        assert stft_mod.stft_gui_widget.min_bin.enabled is False
+        assert int(stft_mod.stft_gui_widget.min_bin.value) == 4
+        assert 16 <= int(stft_mod.stft_gui_widget.max_bin.value) <= 17
+
+        stft_mod.stft_gui_widget.use_mhz_band.value = False
+        app.processEvents()
+        assert stft_mod.stft_gui_widget.min_bin.enabled is True
+        assert stft_mod.stft_gui_widget.min_freq_mhz.enabled is False
+        stft_mod.stft_gui_widget.min_bin.value = 6
+        stft_mod.stft_gui_widget.max_bin.value = 21
+        app.processEvents()
+        assert abs(float(stft_mod.stft_gui_widget.min_freq_mhz.value) - 30.0) < 0.5
+        assert abs(float(stft_mod.stft_gui_widget.max_freq_mhz.value) - 100.0) < 0.5
+
+        # --- 4. Multi-stage QtLabeledProgressBar reset + remaining blocks + ETA ---
+        dummy_owner = type("_DummyOwner", (), {"_abort_flag": False})()
+        pbar, emitter, MockTqdm = tools_mod._setup_progress(
+            dummy_owner, description="Computing GPU STFT blocks"
+        )
+        qt_bar = QtLabeledProgressBar(prog=pbar)
+        pbar.events.value.connect(qt_bar._set_value)
+        pbar.events.description.connect(qt_bar._set_description)
+        pbar.events.eta.connect(qt_bar._set_eta)
+        pbar.events.total.connect(qt_bar._set_total)
+        try:
+            # Stage 1: reading 361 lazy frames
+            emitter.stage_signal.emit("Reading movie frames", 361)
+            emitter.update_signal.emit(361)
+            app.processEvents()
+            assert qt_bar.qt_progress_bar.maximum() == 361
+            assert qt_bar.qt_progress_bar.value() == 361
+
+            # Stage 2: STFT blocks must reset cleanly to 0/406 (never overflow to 767!)
+            mq = MockTqdm(range(406), desc="Computing GPU STFT blocks")
+            app.processEvents()
+            assert qt_bar.qt_progress_bar.maximum() == 406
+            assert qt_bar.qt_progress_bar.value() == 0
+            assert "406 left" in qt_bar.eta_label.text()
+
+            time.sleep(0.02)
+            mq.update(106)
+            app.processEvents()
+            assert qt_bar.qt_progress_bar.value() == 106
+            eta_txt = qt_bar.eta_label.text()
+            assert "106/406" in eta_txt
+            assert "300 left, 26%" in eta_txt
+            assert eta_txt.endswith("left")
+        finally:
+            qt_bar.close()
+            pbar.close()
+    finally:
+        sw.close()
+
+

@@ -1,27 +1,44 @@
 from magicgui import magicgui
-from napari.types import ImageData
+from magicgui.widgets import PushButton
 from napari.layers import Image
 from napari import current_viewer
-from qtpy.QtWidgets import QWidget
-import torch
+from napari.qt.threading import thread_worker
 import numpy as np
+import torch
 
+from cellstream.cwt import process_scales, scale_to_freq
 from cellstream.cwt.utils import generate_cwt_image_cellstreams
 from cellstream.metadata import freq_mhz_to_cwt_scales
 
-from napari.qt.threading import thread_worker
 
 @magicgui(
     call_button="Generate CWT Features",
-    use_mhz_band={"tooltip": "Specify physical frequency range in mHz instead of manual wavelet scales"},
-    min_freq_mhz={"step": 1.0, "min": 0.0, "max": 500.0},
-    max_freq_mhz={"step": 1.0, "min": 0.5, "max": 500.0},
+    use_mhz_band={
+        "label": "use frequency (mHz)",
+        "tooltip": "Toggle between physical frequency range in mHz and manual wavelet scale indices",
+    },
+    min_freq_mhz={"step": 1.0, "min": 0.0, "max": 5000.0},
+    max_freq_mhz={"step": 1.0, "min": 0.5, "max": 5000.0},
+    min_scale={"min": 0, "max": 2048},
+    max_scale={"min": 1, "max": 2048},
     blocks={"tooltip": "Enter 'auto' or a number of blocks"},
-    temporal_stride={"min": 1, "max": 64, "tooltip": "Temporal decimation stride before CWT (1 = full rate)"},
+    temporal_stride={
+        "min": 1,
+        "max": 64,
+        "tooltip": "Temporal decimation stride before CWT (1 = keep every frame; 2 = every 2nd frame)",
+    },
+    detrend_window={
+        "min": 0,
+        "max": 1023,
+        "tooltip": "Rolling-mean baseline subtraction width in frames (0 disables; >=3 removes slow drift/bleaching)",
+    },
     wavelet_choice={"visible": False},
     wavelet_parameters={"visible": False},
     nv={"visible": False},
-    downsample_by={"step": 0.000001},
+    downsample_by={
+        "step": 0.000001,
+        "tooltip": "Spatial XY scale factor before CWT (1.0 = full resolution, 0.5 = half XY)",
+    },
 )
 def generate_cwt_features_widget(
     use_mhz_band: bool = False,
@@ -31,10 +48,10 @@ def generate_cwt_features_widget(
     max_scale: int = 180,
     num_filter_banks: int = 1,
     carrier_channel: int = 0,
-    blocks: str = 'auto',
+    blocks: str = "auto",
     normalize_amplitudes: bool = False,
     use_gpu: bool = False,
-    bank_method: str = 'max_pool',
+    bank_method: str = "max_pool",
     downsample_by: float = 1.0,
     temporal_stride: int = 1,
     detrend_window: int = 0,
@@ -45,11 +62,10 @@ def generate_cwt_features_widget(
     return_scales: bool = True,
     return_phase: bool = False,
     return_z_score: bool = True,
-    wavelet_choice: str = 'gmw',
-    wavelet_parameters= None,
+    wavelet_choice: str = "gmw",
+    wavelet_parameters=None,
     nv: int = 32,
 ):
-    
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -59,13 +75,16 @@ def generate_cwt_features_widget(
         raise RuntimeError("No active image layer selected")
 
     img = layer.data
-
     if img.ndim != 4:
         print("Expected image shape (T, C, X, Y)")
-        return
+        return None
     T, C, X, Y = img.shape
 
-    from ._image_tools_widgets import materialize_layer_source, resolve_ram_budget_or_prompt
+    from ._image_tools_widgets import (
+        _setup_progress,
+        materialize_layer_source,
+        resolve_ram_budget_or_prompt,
+    )
 
     ds_scale = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else None
     scale_sq = (ds_scale * ds_scale) if ds_scale is not None else 1.0
@@ -76,8 +95,15 @@ def generate_cwt_features_widget(
     t_st = max(1, int(temporal_stride))
     in_bytes = float(T * C * X * Y) * (scale_sq * 4.0 if ds_scale is not None else float(src_itemsize))
     n_out_maps = sum(1 for k in (return_amplitude, return_scales, return_phase, return_z_score) if k)
-    out_bytes = float(max(1, (T + t_st - 1) // t_st) * C * max(1, int(num_filter_banks)) * X * Y) * scale_sq * 4.0 * max(1, n_out_maps)
-    proceed, ds_eff = resolve_ram_budget_or_prompt("CWT", in_bytes + out_bytes + 512 * 1024**2, ds_scale)
+    out_bytes = (
+        float(max(1, (T + t_st - 1) // t_st) * C * max(1, int(num_filter_banks)) * X * Y)
+        * scale_sq
+        * 4.0
+        * max(1, n_out_maps)
+    )
+    proceed, ds_eff = resolve_ram_budget_or_prompt(
+        "CWT", in_bytes + out_bytes + 512 * 1024**2, ds_scale
+    )
     if not proceed:
         return None
     if ds_eff != ds_scale and ds_eff is not None:
@@ -85,11 +111,7 @@ def generate_cwt_features_widget(
         downsample_by = float(ds_eff)
     ds_scale = ds_eff
 
-    #prepare wavelet parameters BEFORE scale conversion
-    if wavelet_parameters==None:
-        wavelet=wavelet_choice #pure string
-    else:
-        wavelet=(wavelet_choice,wavelet_parameters) # tuple
+    wavelet = wavelet_choice if wavelet_parameters is None else (wavelet_choice, wavelet_parameters)
 
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
@@ -97,7 +119,6 @@ def generate_cwt_features_widget(
     if fs_hz is None and acq.get("dt_s"):
         fs_hz = 1.0 / max(float(acq["dt_s"]), 1e-12)
 
-    t_st = max(1, int(temporal_stride))
     T_eff = max(2, (int(T) + t_st - 1) // t_st)
     fs_eff = float(fs_hz) / float(t_st) if fs_hz else None
 
@@ -117,93 +138,59 @@ def generate_cwt_features_widget(
             nv=int(nv),
         )
         min_scale_eff, max_scale_eff = int(s0), int(s1)
-        generate_cwt_features_widget.min_scale.value = min_scale_eff
-        generate_cwt_features_widget.max_scale.value = max_scale_eff
+        generate_cwt_features_widget._syncing_band = True
+        try:
+            generate_cwt_features_widget.min_scale.value = min_scale_eff
+            generate_cwt_features_widget.max_scale.value = max_scale_eff
+        finally:
+            generate_cwt_features_widget._syncing_band = False
         convert_mhz_eff = True
 
     sampling = {"fs": float(fs_hz), "N": int(T)} if (convert_mhz_eff and fs_hz) else None
-
     generate_cwt_features_widget._abort_flag = False
 
-    #prepare channel_outputs parameter
-    channel_outputs=dict()
+    channel_outputs = {}
     for c in range(C):
-        channel_returns=list()
-        if return_amplitude==True:
-            channel_returns.append('amp')
-        if return_scales==True:
-            channel_returns.append('freq')
-        if return_phase==True:
-            channel_returns.append('phase')
-        if return_z_score==True:
-            channel_returns.append('z_score')
-        channel_outputs[c]=channel_returns
-    
-    blocks_val = 'auto' if str(blocks).strip(" '\"").lower() == 'auto' else int(str(blocks).strip(" '\""))
+        channel_returns = []
+        if return_amplitude:
+            channel_returns.append("amp")
+        if return_scales:
+            channel_returns.append("freq")
+        if return_phase:
+            channel_returns.append("phase")
+        if return_z_score:
+            channel_returns.append("z_score")
+        channel_outputs[c] = channel_returns
 
-    from napari.utils import progress
-    from qtpy.QtCore import QObject, Signal
-    pbar = progress(total=0)
+    blocks_val = (
+        "auto"
+        if str(blocks).strip(" '\"").lower() == "auto"
+        else int(str(blocks).strip(" '\""))
+    )
 
-    class ProgressEmitter(QObject):
-        total_signal = Signal(int)
-        update_signal = Signal(int)
-        desc_signal = Signal(str)
-        
-    emitter = ProgressEmitter()
-
-    class MockTqdm:
-        def __init__(self, iterable=None, total=None, **kwargs):
-            if iterable is not None:
-                try:
-                    self.total = len(iterable)
-                except TypeError:
-                    self.total = 0
-                self.iterable = iterable
-            else:
-                self.total = total or 0
-                self.iterable = None
-            
-            self.n = 0
-            emitter.desc_signal.emit("Processing blocks")
-            emitter.total_signal.emit(self.total)
-            
-        def update(self, n=1):
-            if getattr(generate_cwt_features_widget, '_abort_flag', False):
-                raise RuntimeError("Job cancelled by user.")
-            emitter.update_signal.emit(n)
-            
-        def __iter__(self):
-            if self.iterable is not None:
-                for x in self.iterable:
-                    yield x
-                    self.update(1)
-        
-        def close(self):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            self.close()
+    pbar, emitter, MockTqdm = _setup_progress(
+        generate_cwt_features_widget, description="Computing CWT blocks"
+    )
 
     @thread_worker
     def _cwt_worker():
         import cellstream.cwt.utils as cwt_utils
 
-        original_tqdm = getattr(cwt_utils, 'tqdm', None)
-        cwt_utils.tqdm = MockTqdm
+        original_tqdm = getattr(cwt_utils, "tqdm", None)
+
+        def _cwt_tqdm(iterable=None, total=None, **kwargs):
+            return MockTqdm(iterable=iterable, total=total, desc="Computing CWT blocks")
+
+        cwt_utils.tqdm = _cwt_tqdm
         print(f"Running CWT blockwise feature generation with {wavelet} and {nv}...")
         try:
             read_state = {"init": False, "last": 0}
 
             def _read_prog(done, total):
-                if getattr(generate_cwt_features_widget, '_abort_flag', False):
+                if getattr(generate_cwt_features_widget, "_abort_flag", False):
                     raise RuntimeError("Job cancelled by user.")
                 if not read_state["init"]:
-                    emitter.desc_signal.emit("Reading movie frames...")
-                    emitter.total_signal.emit(max(1, int(total)))
+                    emitter.stage_signal.emit("Reading movie frames", max(1, int(total)))
                     read_state["init"] = True
                 delta = max(0, int(done) - read_state["last"])
                 read_state["last"] = int(done)
@@ -216,6 +203,7 @@ def generate_cwt_features_widget(
                 keep_compact=(ds_scale is None),
                 progress_cb=_read_prog,
             )
+            emitter.desc_signal.emit("Computing CWT blocks")
             results = generate_cwt_image_cellstreams(
                 img=img_tensor,
                 min_scale=min_scale_eff,
@@ -235,7 +223,7 @@ def generate_cwt_features_widget(
                 channel_outputs=channel_outputs,
                 sampling=sampling,
                 wavelet=wavelet,
-                nv=nv
+                nv=nv,
             )
             if isinstance(results, dict):
                 attrs = dict(results.get("_attrs") or {})
@@ -272,20 +260,10 @@ def generate_cwt_features_widget(
         finally:
             if original_tqdm is not None:
                 cwt_utils.tqdm = original_tqdm
-            if getattr(generate_cwt_features_widget, '_abort_flag', False):
-                if use_gpu:
-                    try:
-                        import torch
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                    except ImportError:
-                        pass
+            if getattr(generate_cwt_features_widget, "_abort_flag", False) and use_gpu and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     worker = _cwt_worker()
-
-    def set_total(val):
-        pbar.total = val
-        pbar.set_description("Processing blocks")
 
     def do_cancel():
         generate_cwt_features_widget._abort_flag = True
@@ -293,11 +271,9 @@ def generate_cwt_features_widget(
         cancel_cwt_button.enabled = False
         worker.quit()
 
-    # Show and connect the cancel button
     cancel_cwt_button.text = "Cancel Job"
     cancel_cwt_button.enabled = True
     cancel_cwt_button.show()
-    # connect the button (we use lambda to avoid unhashable issue if we need to disconnect later, or just store the connection)
     cancel_cwt_button.changed.connect(do_cancel)
 
     def cleanup():
@@ -308,14 +284,96 @@ def generate_cwt_features_widget(
         except Exception:
             pass
 
-    pbar.set_description("Pre-allocating arrays...")
-    emitter.total_signal.connect(set_total)
-    emitter.update_signal.connect(pbar.update)
-    emitter.desc_signal.connect(pbar.set_description)
     worker.finished.connect(cleanup)
     return worker
 
-from magicgui.widgets import PushButton
+
 cancel_cwt_button = PushButton(text="Cancel Job")
 cancel_cwt_button.hide()
 generate_cwt_features_widget.append(cancel_cwt_button)
+generate_cwt_features_widget._syncing_band = False
+
+
+def _sync_cwt_band_ui(source: str = "init") -> None:
+    w = generate_cwt_features_widget
+    if getattr(w, "_syncing_band", False):
+        return
+    from ._image_tools_widgets import get_active_layer_timing
+
+    w._syncing_band = True
+    try:
+        use_mhz = bool(w.use_mhz_band.value)
+        w.min_freq_mhz.enabled = use_mhz
+        w.max_freq_mhz.enabled = use_mhz
+        w.min_scale.enabled = not use_mhz
+        w.max_scale.enabled = not use_mhz
+        if source == "toggle" and use_mhz:
+            w.convert_to_mhz.value = True
+
+        T_len, fs_hz = get_active_layer_timing()
+        if T_len is None or T_len < 2 or fs_hz is None or fs_hz <= 0:
+            return
+
+        t_st = max(1, int(w.temporal_stride.value))
+        T_eff = max(2, (int(T_len) + t_st - 1) // t_st)
+        fs_eff = float(fs_hz) / float(t_st)
+        nyq_mhz = 500.0 * fs_eff
+        if getattr(w.max_freq_mhz, "max", 0.0) < nyq_mhz:
+            w.max_freq_mhz.max = round(nyq_mhz, 2)
+        if getattr(w.min_freq_mhz, "max", 0.0) < nyq_mhz:
+            w.min_freq_mhz.max = round(nyq_mhz, 2)
+
+        wspec = (
+            w.wavelet_choice.value
+            if w.wavelet_parameters.value is None
+            else (w.wavelet_choice.value, w.wavelet_parameters.value)
+        )
+        nv_val = max(1, int(w.nv.value))
+        scales = process_scales("log-piecewise", N=T_eff, wavelet=wspec, nv=nv_val)
+        n_sc = max(1, len(scales))
+        if getattr(w.max_scale, "max", 0) < n_sc:
+            w.max_scale.max = n_sc
+        if getattr(w.min_scale, "max", 0) < max(1, n_sc - 1):
+            w.min_scale.max = max(1, n_sc - 1)
+
+        if use_mhz:
+            lo_f = float(w.min_freq_mhz.value)
+            hi_f = max(lo_f + 0.1, float(w.max_freq_mhz.value))
+            s0, s1 = freq_mhz_to_cwt_scales(
+                min_freq_mhz=lo_f,
+                max_freq_mhz=hi_f,
+                fs_hz=fs_eff,
+                n_frames=T_eff,
+                wavelet=wspec,
+                nv=nv_val,
+            )
+            w.min_scale.value = int(s0)
+            w.max_scale.value = int(s1)
+        else:
+            i0 = max(0, min(int(w.min_scale.value), n_sc - 1))
+            i1 = max(i0, min(max(i0 + 1, int(w.max_scale.value)) - 1, n_sc - 1))
+            f_pair = (
+                scale_to_freq(
+                    np.array([scales[i0], scales[i1]], dtype=np.float32),
+                    wavelet=wspec,
+                    N=T_eff,
+                    fs=fs_eff,
+                )
+                * 1000.0
+            )
+            w.min_freq_mhz.value = round(float(min(f_pair[0], f_pair[1])), 2)
+            w.max_freq_mhz.value = round(float(max(f_pair[0], f_pair[1])), 2)
+    except Exception:
+        pass
+    finally:
+        w._syncing_band = False
+
+
+generate_cwt_features_widget.sync_band_ui = _sync_cwt_band_ui
+generate_cwt_features_widget.use_mhz_band.changed.connect(lambda *_: _sync_cwt_band_ui("toggle"))
+generate_cwt_features_widget.min_freq_mhz.changed.connect(lambda *_: _sync_cwt_band_ui("freq"))
+generate_cwt_features_widget.max_freq_mhz.changed.connect(lambda *_: _sync_cwt_band_ui("freq"))
+generate_cwt_features_widget.min_scale.changed.connect(lambda *_: _sync_cwt_band_ui("scale"))
+generate_cwt_features_widget.max_scale.changed.connect(lambda *_: _sync_cwt_band_ui("scale"))
+generate_cwt_features_widget.temporal_stride.changed.connect(lambda *_: _sync_cwt_band_ui("stride"))
+_sync_cwt_band_ui("init")

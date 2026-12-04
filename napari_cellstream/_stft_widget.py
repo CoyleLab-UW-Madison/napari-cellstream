@@ -3,8 +3,6 @@ from magicgui.widgets import PushButton
 from napari.layers import Image
 from napari import current_viewer
 from napari.qt.threading import thread_worker
-from napari.utils import progress
-from qtpy.QtCore import QObject, Signal
 import numpy as np
 import torch
 
@@ -14,17 +12,35 @@ from cellstream.stft.utils import generate_stft_image_cellstreams
 
 @magicgui(
     call_button="Generate STFT Features",
-    min_freq_mhz={"step": 1.0, "min": 0.0, "max": 250.0},
-    max_freq_mhz={"step": 1.0, "min": 1.0, "max": 250.0},
+    use_mhz_band={
+        "label": "use frequency (mHz)",
+        "tooltip": "Toggle between physical mHz frequency bounds and raw STFT bin indices",
+    },
+    min_freq_mhz={"step": 1.0, "min": 0.0, "max": 5000.0},
+    max_freq_mhz={"step": 1.0, "min": 0.5, "max": 5000.0},
+    min_bin={"min": 0, "max": 2048},
+    max_bin={"min": 1, "max": 2049},
     n_fft={"min": 16, "max": 2048, "step": 16},
     hop_length={"min": 1, "max": 128},
-    detrend_window={"min": 0, "max": 511, "tooltip": "Rolling-mean detrend width (frames); 0 disables"},
+    detrend_window={
+        "min": 0,
+        "max": 511,
+        "tooltip": "Rolling-mean baseline subtraction width in frames (0 disables; >=3 removes slow drift/bleaching)",
+    },
     blocks={"tooltip": "Enter 'auto' or a number of blocks"},
-    downsample_by={"step": 0.1, "min": 0.05, "max": 1.0},
+    downsample_by={
+        "step": 0.1,
+        "min": 0.05,
+        "max": 1.0,
+        "tooltip": "Spatial XY scale factor before STFT (1.0 = full resolution, 0.5 = half XY)",
+    },
 )
 def stft_gui_widget(
+    use_mhz_band: bool = True,
     min_freq_mhz: float = 8.0,
     max_freq_mhz: float = 65.0,
+    min_bin: int = 2,
+    max_bin: int = 34,
     n_fft: int = 256,
     hop_length: int = 4,
     detrend_window: int = 15,
@@ -49,11 +65,17 @@ def stft_gui_widget(
 
     raw_data = layer.data
     if raw_data.ndim == 5:
-        raise RuntimeError("Expected 4D (T, C, Y, X) or 3D (T, Y, X) layer for STFT; project or extract a 4D ROI first.")
+        raise RuntimeError(
+            "Expected 4D (T, C, Y, X) or 3D (T, Y, X) layer for STFT; project or extract a 4D ROI first."
+        )
     if raw_data.ndim not in (3, 4):
         raise RuntimeError(f"Expected 3D or 4D layer, got shape {raw_data.shape}")
 
-    from ._image_tools_widgets import materialize_layer_source, resolve_ram_budget_or_prompt
+    from ._image_tools_widgets import (
+        _setup_progress,
+        materialize_layer_source,
+        resolve_ram_budget_or_prompt,
+    )
 
     ds_check = float(downsample_by) if 0.0 < float(downsample_by) < 0.999 else None
     scale_sq = (ds_check * ds_check) if ds_check is not None else 1.0
@@ -61,13 +83,22 @@ def stft_gui_widget(
         src_itemsize = int(np.dtype(getattr(raw_data, "dtype", np.float32)).itemsize)
     except Exception:
         src_itemsize = 4
-    in_bytes = float(np.prod(raw_data.shape)) * (scale_sq * 4.0 if ds_check is not None else float(src_itemsize))
+    in_bytes = float(np.prod(raw_data.shape)) * (
+        scale_sq * 4.0 if ds_check is not None else float(src_itemsize)
+    )
     T = int(raw_data.shape[0])
     C = 1 if int(raw_data.ndim) == 3 else int(raw_data.shape[1])
     T_est = max(1, (T // max(1, int(hop_length))) + 1)
     n_out_maps = sum(1 for k in (return_amplitude, return_freq_mhz, return_phase, return_z_score) if k)
-    out_bytes = float(T_est * C * int(raw_data.shape[-2]) * int(raw_data.shape[-1])) * scale_sq * 4.0 * max(1, n_out_maps)
-    proceed, ds_eff = resolve_ram_budget_or_prompt("STFT", in_bytes + out_bytes + 512 * 1024**2, ds_check)
+    out_bytes = (
+        float(T_est * C * int(raw_data.shape[-2]) * int(raw_data.shape[-1]))
+        * scale_sq
+        * 4.0
+        * max(1, n_out_maps)
+    )
+    proceed, ds_eff = resolve_ram_budget_or_prompt(
+        "STFT", in_bytes + out_bytes + 512 * 1024**2, ds_check
+    )
     if not proceed:
         return None
     if ds_eff != ds_check and ds_eff is not None:
@@ -81,18 +112,25 @@ def stft_gui_widget(
         fs_hz = 1.0 / max(float(acq["dt_s"]), 1e-12)
     sampling = {"fs": float(fs_hz), "N": int(T)} if fs_hz else None
 
-    if sampling is not None:
+    max_nyq = int(n_fft) // 2 + 1
+    if bool(use_mhz_band) and sampling is not None:
         lo_bin, hi_bin = freq_mhz_to_fft_bins(
             min_freq_mhz=min_freq_mhz,
             max_freq_mhz=max_freq_mhz,
             fs_hz=sampling["fs"],
             n_frames=int(n_fft),
         )
-        max_nyq = int(n_fft) // 2 + 1
-        min_bin = int(lo_bin)
-        max_bin = max_nyq if hi_bin is None else min(max_nyq, max(min_bin + 1, int(hi_bin)))
+        min_bin_eff = int(lo_bin)
+        max_bin_eff = max_nyq if hi_bin is None else min(max_nyq, max(min_bin_eff + 1, int(hi_bin)))
+        stft_gui_widget._syncing_band = True
+        try:
+            stft_gui_widget.min_bin.value = min_bin_eff
+            stft_gui_widget.max_bin.value = max_bin_eff
+        finally:
+            stft_gui_widget._syncing_band = False
     else:
-        min_bin, max_bin = 0, min(int(n_fft) // 2 + 1, 100)
+        min_bin_eff = max(0, min(int(min_bin), max_nyq - 1))
+        max_bin_eff = max(min_bin_eff + 1, min(int(max_bin), max_nyq))
 
     car_ch = min(max(0, int(carrier_channel)), C - 1)
     ch_returns = []
@@ -108,61 +146,27 @@ def stft_gui_widget(
         ch_returns = ["amp", "freq"]
     channel_outputs = {c: list(ch_returns) for c in range(C)}
 
-    blocks_val = "auto" if str(blocks).strip(" '\"").lower() == "auto" else int(str(blocks).strip(" '\""))
-    ds_arg = float(downsample_by) if float(downsample_by) < 0.999 else None
+    blocks_val = (
+        "auto"
+        if str(blocks).strip(" '\"").lower() == "auto"
+        else int(str(blocks).strip(" '\""))
+    )
     det_arg = int(detrend_window) if int(detrend_window) >= 3 else None
 
     stft_gui_widget._abort_flag = False
-    pbar = progress(total=0)
-
-    class ProgressEmitter(QObject):
-        total_signal = Signal(int)
-        update_signal = Signal(int)
-        desc_signal = Signal(str)
-
-    emitter = ProgressEmitter()
-
-    class MockTqdm:
-        def __init__(self, iterable=None, total=None, **kwargs):
-            if iterable is not None:
-                try:
-                    self.total = len(iterable)
-                except TypeError:
-                    self.total = 0
-                self.iterable = iterable
-            else:
-                self.total = total or 0
-                self.iterable = None
-            self.n = 0
-            emitter.desc_signal.emit("Computing GPU STFT blocks")
-            emitter.total_signal.emit(self.total)
-
-        def update(self, n=1):
-            if getattr(stft_gui_widget, "_abort_flag", False):
-                raise RuntimeError("Job cancelled by user.")
-            emitter.update_signal.emit(n)
-
-        def __iter__(self):
-            if self.iterable is not None:
-                for x in self.iterable:
-                    yield x
-                    self.update(1)
-
-        def close(self):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            self.close()
+    stft_label = "Computing GPU STFT blocks" if use_gpu else "Computing STFT blocks"
+    pbar, emitter, MockTqdm = _setup_progress(stft_gui_widget, description=stft_label)
 
     @thread_worker
     def _stft_worker():
         import cellstream.stft.utils as stft_utils
 
         original_tqdm = getattr(stft_utils, "tqdm", None)
-        stft_utils.tqdm = MockTqdm
+
+        def _stft_tqdm(iterable=None, total=None, **kwargs):
+            return MockTqdm(iterable=iterable, total=total, desc=stft_label)
+
+        stft_utils.tqdm = _stft_tqdm
         try:
             read_state = {"init": False, "last": 0}
 
@@ -170,8 +174,7 @@ def stft_gui_widget(
                 if getattr(stft_gui_widget, "_abort_flag", False):
                     raise RuntimeError("Job cancelled by user.")
                 if not read_state["init"]:
-                    emitter.desc_signal.emit("Reading movie frames...")
-                    emitter.total_signal.emit(max(1, int(total)))
+                    emitter.stage_signal.emit("Reading movie frames", max(1, int(total)))
                     read_state["init"] = True
                 delta = max(0, int(done) - read_state["last"])
                 read_state["last"] = int(done)
@@ -188,14 +191,15 @@ def stft_gui_widget(
                 img_tensor = np.expand_dims(img_tensor, axis=1)
             elif isinstance(img_tensor, torch.Tensor) and img_tensor.ndim == 3:
                 img_tensor = img_tensor.unsqueeze(1)
+            emitter.desc_signal.emit(stft_label)
             res = generate_stft_image_cellstreams(
                 img=img_tensor,
                 n_fft=int(n_fft),
                 hop_length=int(hop_length),
                 detrend_window=det_arg,
                 freq_unit="mhz",
-                min_bin=min_bin,
-                max_bin=max_bin,
+                min_bin=min_bin_eff,
+                max_bin=max_bin_eff,
                 blocks=blocks_val,
                 use_gpu=bool(use_gpu),
                 downsample_by=None,
@@ -217,12 +221,15 @@ def stft_gui_widget(
                 attrs.update(
                     {
                         "job_type": "stft",
+                        "use_mhz_band": bool(use_mhz_band),
                         "carrier_channel": int(car_ch),
                         "n_fft": int(n_fft),
                         "hop_length": int(hop_length),
                         "detrend_window": int(detrend_window),
                         "min_freq_mhz": float(min_freq_mhz),
                         "max_freq_mhz": float(max_freq_mhz),
+                        "min_bin": int(min_bin_eff),
+                        "max_bin": int(max_bin_eff),
                         "normalize_histogram": bool(normalize_histogram),
                         "mean_center": bool(mean_center),
                         "downsample_by": float(downsample_by),
@@ -238,10 +245,6 @@ def stft_gui_widget(
                 torch.cuda.empty_cache()
 
     worker = _stft_worker()
-
-    def set_total(val):
-        pbar.total = max(1, int(val))
-        pbar.set_description("Computing GPU STFT blocks")
 
     def do_cancel():
         stft_gui_widget._abort_flag = True
@@ -262,10 +265,6 @@ def stft_gui_widget(
         except Exception:
             pass
 
-    pbar.set_description("Preparing STFT transform...")
-    emitter.total_signal.connect(set_total)
-    emitter.update_signal.connect(pbar.update)
-    emitter.desc_signal.connect(pbar.set_description)
     worker.finished.connect(cleanup)
     return worker
 
@@ -273,3 +272,67 @@ def stft_gui_widget(
 cancel_stft_button = PushButton(text="Cancel Job")
 cancel_stft_button.hide()
 stft_gui_widget.append(cancel_stft_button)
+stft_gui_widget._syncing_band = False
+
+
+def _sync_stft_band_ui(source: str = "init") -> None:
+    w = stft_gui_widget
+    if getattr(w, "_syncing_band", False):
+        return
+    from ._image_tools_widgets import get_active_layer_timing
+
+    w._syncing_band = True
+    try:
+        use_mhz = bool(w.use_mhz_band.value)
+        w.min_freq_mhz.enabled = use_mhz
+        w.max_freq_mhz.enabled = use_mhz
+        w.min_bin.enabled = not use_mhz
+        w.max_bin.enabled = not use_mhz
+
+        n_fft_val = max(16, int(w.n_fft.value))
+        max_nyq = n_fft_val // 2 + 1
+        if getattr(w.max_bin, "max", 0) < max_nyq:
+            w.max_bin.max = max_nyq
+        if getattr(w.min_bin, "max", 0) < max_nyq - 1:
+            w.min_bin.max = max_nyq - 1
+
+        _, fs_hz = get_active_layer_timing()
+        if fs_hz is None or fs_hz <= 0:
+            return
+
+        nyq_mhz = 500.0 * float(fs_hz)
+        if getattr(w.max_freq_mhz, "max", 0.0) < nyq_mhz:
+            w.max_freq_mhz.max = round(nyq_mhz, 2)
+        if getattr(w.min_freq_mhz, "max", 0.0) < nyq_mhz:
+            w.min_freq_mhz.max = round(nyq_mhz, 2)
+
+        if use_mhz:
+            lo_b, hi_b = freq_mhz_to_fft_bins(
+                min_freq_mhz=float(w.min_freq_mhz.value),
+                max_freq_mhz=float(w.max_freq_mhz.value),
+                fs_hz=fs_hz,
+                n_frames=n_fft_val,
+            )
+            b0 = int(lo_b)
+            b1 = max_nyq if hi_b is None else min(max_nyq, max(b0 + 1, int(hi_b)))
+            w.min_bin.value = int(b0)
+            w.max_bin.value = int(b1)
+        else:
+            b0 = max(0, min(int(w.min_bin.value), max_nyq - 1))
+            b1 = max(b0 + 1, min(int(w.max_bin.value), max_nyq))
+            f0 = round(b0 * fs_hz * 1000.0 / float(n_fft_val), 2)
+            f1 = round(min(nyq_mhz, (b1 - 1) * fs_hz * 1000.0 / float(n_fft_val)), 2)
+            w.min_freq_mhz.value = float(f0)
+            w.max_freq_mhz.value = float(max(round(f0 + 0.5, 2), f1))
+    finally:
+        w._syncing_band = False
+
+
+stft_gui_widget.sync_band_ui = _sync_stft_band_ui
+stft_gui_widget.use_mhz_band.changed.connect(lambda *_: _sync_stft_band_ui("toggle"))
+stft_gui_widget.min_freq_mhz.changed.connect(lambda *_: _sync_stft_band_ui("freq"))
+stft_gui_widget.max_freq_mhz.changed.connect(lambda *_: _sync_stft_band_ui("freq"))
+stft_gui_widget.min_bin.changed.connect(lambda *_: _sync_stft_band_ui("bin"))
+stft_gui_widget.max_bin.changed.connect(lambda *_: _sync_stft_band_ui("bin"))
+stft_gui_widget.n_fft.changed.connect(lambda *_: _sync_stft_band_ui("n_fft"))
+_sync_stft_band_ui("init")

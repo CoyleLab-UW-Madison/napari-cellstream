@@ -353,6 +353,8 @@ class SpectralWidget(QWidget):
         fft_group.setChecked(False)
         self.fft_gui.native.setVisible(False)
         fft_group.toggled.connect(self.fft_gui.native.setVisible)
+        fft_group.toggled.connect(lambda *_: self.fft_gui.sync_band_ui("group"))
+        self.fft_group = fft_group
         
         fft_layout = QVBoxLayout()
         fft_layout.addWidget(self.fft_gui.native)
@@ -375,6 +377,8 @@ class SpectralWidget(QWidget):
         cwt_group.setChecked(False)
         self.cwt_gui.native.setVisible(False)
         cwt_group.toggled.connect(self.cwt_gui.native.setVisible)
+        cwt_group.toggled.connect(lambda *_: self.cwt_gui.sync_band_ui("group"))
+        self.cwt_group = cwt_group
         
         cwt_layout = QVBoxLayout()
         cwt_layout.addWidget(self.cwt_gui.native)
@@ -396,6 +400,8 @@ class SpectralWidget(QWidget):
         stft_group.setChecked(False)
         self.stft_gui.native.setVisible(False)
         stft_group.toggled.connect(self.stft_gui.native.setVisible)
+        stft_group.toggled.connect(lambda *_: self.stft_gui.sync_band_ui("group"))
+        self.stft_group = stft_group
 
         stft_layout = QVBoxLayout()
         stft_layout.addWidget(self.stft_gui.native)
@@ -686,6 +692,14 @@ class SpectralWidget(QWidget):
         self.toggle_activation(True)
         self.propagate_wavelet_params_to_cwt_widget()
         self.fmax=self.fft_gui.max_bin.value
+        self._sync_all_transform_band_uis()
+
+    def _sync_all_transform_band_uis(self):
+        for w_attr in ("fft_gui", "cwt_gui", "stft_gui"):
+            w_obj = getattr(self, w_attr, None)
+            sync_fn = getattr(w_obj, "sync_band_ui", None)
+            if callable(sync_fn):
+                sync_fn("layer")
 
     def open_smart_dialog(self):
         mode = self.load_mode_combo.currentText() if hasattr(self, "load_mode_combo") else "Auto"
@@ -745,6 +759,7 @@ class SpectralWidget(QWidget):
                 self.dt_spin.blockSignals(True)
                 self.dt_spin.setValue(dt_f)
                 self.dt_spin.blockSignals(False)
+        self._sync_all_transform_band_uis()
 
     def _on_dt_spin_edited(self, value: float):
         dt_f = float(value)
@@ -765,6 +780,7 @@ class SpectralWidget(QWidget):
                 layer.data.metadata.fs_hz = 1.0 / dt_f
             except Exception:
                 pass
+        self._sync_all_transform_band_uis()
         if self.last_layer is layer and self.last_x is not None and self.last_y is not None:
             self.refresh_plots()
 
@@ -1133,6 +1149,8 @@ class SpectralWidget(QWidget):
         wavelet_params=wavelet_tuple[1]
         self.cwt_gui.wavelet_choice.value=wavelet_choice
         self.cwt_gui.wavelet_parameters.value=wavelet_params
+        if hasattr(self.cwt_gui, "sync_band_ui"):
+            self.cwt_gui.sync_band_ui("wavelet")
 
     def handle_cwt_result(self, results):
         if results is None:
@@ -1933,23 +1951,35 @@ class SpectralWidget(QWidget):
         lo_mhz = float(round(max(0.5, lo_mhz), 1))
         hi_mhz = float(round(min(nyq_mhz, max(lo_mhz + 2.0, hi_mhz)), 1))
 
-        # 1. Update STFT widget bounds
+        # 1. Update STFT widget bounds (enable frequency mode -> greys out & populates bins)
         if hasattr(self, "stft_gui"):
+            if hasattr(self.stft_gui, "use_mhz_band"):
+                self.stft_gui.use_mhz_band.value = True
             self.stft_gui.min_freq_mhz.value = lo_mhz
             self.stft_gui.max_freq_mhz.value = hi_mhz
+            if hasattr(self.stft_gui, "sync_band_ui"):
+                self.stft_gui.sync_band_ui("freq")
 
-        # 2. Update FFT max_freq_mhz + max_bin
+        # 2. Update FFT max_freq_mhz + max_bin (enable frequency mode -> greys out & populates max_bin)
         _, hi_bin = freq_mhz_to_fft_bins(lo_mhz, hi_mhz, fs_hz=fs_hz, n_frames=T)
         if hasattr(self, "fft_gui"):
+            if hasattr(self.fft_gui, "use_mhz_band"):
+                self.fft_gui.use_mhz_band.value = True
             if hasattr(self.fft_gui, "max_freq_mhz"):
                 self.fft_gui.max_freq_mhz.value = hi_mhz
             if hi_bin is not None:
                 if getattr(self.fft_gui.max_bin, "max", 0) < int(hi_bin):
                     self.fft_gui.max_bin.max = int(hi_bin)
-                self.fft_gui.max_bin.value = int(hi_bin)
+                self.fft_gui._syncing_band = True
+                try:
+                    self.fft_gui.max_bin.value = int(hi_bin)
+                finally:
+                    self.fft_gui._syncing_band = False
 
-        # 3. Update CWT mHz bounds + equivalent scales
+        # 3. Update CWT mHz bounds + equivalent scales (enable frequency mode -> greys out & populates scales)
         if hasattr(self, "cwt_gui"):
+            if hasattr(self.cwt_gui, "use_mhz_band"):
+                self.cwt_gui.use_mhz_band.value = True
             if hasattr(self.cwt_gui, "min_freq_mhz"):
                 self.cwt_gui.min_freq_mhz.value = lo_mhz
                 self.cwt_gui.max_freq_mhz.value = hi_mhz
@@ -1965,8 +1995,12 @@ class SpectralWidget(QWidget):
                     wavelet=self.get_wavelet_tuple(),
                     nv=int(self.nv),
                 )
-                self.cwt_gui.min_scale.value = int(s0)
-                self.cwt_gui.max_scale.value = int(s1)
+                self.cwt_gui._syncing_band = True
+                try:
+                    self.cwt_gui.min_scale.value = int(s0)
+                    self.cwt_gui.max_scale.value = int(s1)
+                finally:
+                    self.cwt_gui._syncing_band = False
             except Exception as exc:
                 logger.debug(f"Scale conversion skipped during Sync Band: {exc}")
 

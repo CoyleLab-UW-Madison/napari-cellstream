@@ -107,26 +107,109 @@ def materialize_layer_source(
         return data
     return layer_data_to_float_tensor(data, downsample_by=ds, max_lazy_elems=0, progress_cb=progress_cb)
 
+import time
 from napari.utils import progress
 from qtpy.QtCore import QObject, Signal
 
+
+def _format_eta_seconds(rem_s: float) -> str:
+    if not np.isfinite(rem_s) or rem_s < 0.0:
+        return "estimating..."
+    sec = int(round(rem_s))
+    if sec < 1:
+        return "<1s left"
+    if sec < 60:
+        return f"~{sec}s left"
+    mins, s = divmod(sec, 60)
+    if mins < 60:
+        return f"~{mins}m {s:02d}s left"
+    hrs, m = divmod(mins, 60)
+    return f"~{hrs}h {m:02d}m left"
+
+
+def get_active_layer_timing(viewer=None) -> tuple[int | None, float | None]:
+    """Return `(n_frames, fs_hz)` for the active Image layer if available."""
+    v = viewer if viewer is not None else current_viewer()
+    if v is None:
+        return None, None
+    layer = v.layers.selection.active
+    if layer is None or not isinstance(layer, Image):
+        return None, None
+    data = getattr(layer, "data", None)
+    if data is None or getattr(data, "ndim", 0) < 3:
+        return None, None
+    n_frames = int(data.shape[0])
+    lmeta = getattr(layer, "metadata", None) or {}
+    acq = lmeta.get("acquisition") or {}
+    fs_hz = acq.get("fs_hz")
+    if fs_hz is None and acq.get("dt_s"):
+        try:
+            dt_f = float(acq["dt_s"])
+            if dt_f > 0:
+                fs_hz = 1.0 / dt_f
+        except (TypeError, ValueError):
+            fs_hz = None
+    try:
+        fs_val = float(fs_hz) if fs_hz is not None and float(fs_hz) > 0 else None
+    except (TypeError, ValueError):
+        fs_val = None
+    return n_frames, fs_val
+
+
 class ProgressEmitter(QObject):
+    stage_signal = Signal(str, int)
     total_signal = Signal(int)
     update_signal = Signal(int)
+    desc_signal = Signal(str)
+
 
 def _setup_progress(widget_obj, description="Processing..."):
-    pbar = progress(total=0)
-    pbar.set_description(description)
+    pbar = progress(total=1)
     emitter = ProgressEmitter()
-    
-    def set_total(val):
-        pbar.total = val
+    state = {"desc": description, "total": 1, "done": 0, "t0": time.perf_counter()}
 
+    def _apply_stage(desc: str, total_val: int):
+        tot = max(1, int(total_val))
+        state["desc"] = str(desc)
+        state["total"] = tot
+        state["done"] = 0
+        state["t0"] = time.perf_counter()
+        pbar.n = 0
+        pbar._total = tot
+        pbar.events.description(value=state["desc"])
+        pbar.events.total(value=tot)
+        pbar.events.value(value=0)
+        pbar.events.eta(value=f"0/{tot} ({tot} left, 0%) • starting...")
+
+    def set_total(val: int):
+        _apply_stage(state["desc"], val)
+
+    def set_desc(desc: str):
+        state["desc"] = str(desc)
+        pbar.events.description(value=state["desc"])
+
+    def advance(delta: int):
+        tot = state["total"]
+        done = min(tot, state["done"] + max(0, int(delta)))
+        state["done"] = done
+        left = max(0, tot - done)
+        pct = int(round(100.0 * float(done) / float(tot)))
+        elapsed = max(1e-6, time.perf_counter() - state["t0"])
+        eta_str = "done" if left == 0 else (_format_eta_seconds((elapsed / done) * left) if done > 0 else "estimating...")
+        pbar.n = done
+        pbar.events.value(value=done)
+        pbar.events.eta(value=f"{done}/{tot} ({left} left, {pct}%) • {eta_str}")
+
+    pbar.events.description(value=description)
+    pbar.events.eta(value="preparing...")
+
+    emitter.stage_signal.connect(_apply_stage)
     emitter.total_signal.connect(set_total)
-    emitter.update_signal.connect(pbar.update)
-    
+    emitter.desc_signal.connect(set_desc)
+    emitter.update_signal.connect(advance)
+
     class MockTqdm:
-        def __init__(self, iterable=None, total=None, **kwargs):
+        def __init__(self, iterable=None, total=None, desc=None, **kwargs):
             if iterable is not None:
                 try:
                     self.total = len(iterable)
@@ -136,21 +219,23 @@ def _setup_progress(widget_obj, description="Processing..."):
             else:
                 self.total = total or 0
                 self.iterable = None
-            
+
             self.n = 0
-            emitter.total_signal.emit(self.total)
-            
+            stage_desc = str(desc) if desc else state["desc"]
+            emitter.stage_signal.emit(stage_desc, max(1, int(self.total)))
+
         def update(self, n=1):
             if getattr(widget_obj, '_abort_flag', False):
                 raise RuntimeError("Job cancelled by user.")
-            emitter.update_signal.emit(n)
-            
+            self.n += n
+            emitter.update_signal.emit(int(n))
+
         def __iter__(self):
             if self.iterable is not None:
                 for x in self.iterable:
                     yield x
                     self.update(1)
-        
+
         def close(self):
             pass
 
