@@ -4,7 +4,7 @@
 
 ## 1. Architecture & Entry Points (`napari_cellstream/`)
 
-- **`_plugin.py` (`make_spectral_widget`)**: npe2 widget factory (`napari.yaml` command `napari_cellstream.make_spectral_widget`). Prompts for GPU mode, displays `splash.png`, calls `cellstream.viz.patch_napari_for_torch()`, and instantiates `SpectralWidget(viewer, use_gpu=...)`.
+- **`_plugin.py` (`make_spectral_widget`)**: npe2 widget factory (`napari.yaml` command `napari_cellstream.make_spectral_widget`). Auto-detects CUDA / Apple Silicon (`mps`) GPU acceleration without blocking popups, displays `splash.png`, calls `cellstream.viz.patch_napari_for_torch()`, and instantiates `SpectralWidget(viewer, use_gpu=...)` with a live bottom hardware & memory telemetry footer bar.
 - **`spectral_analyzer.py` (`SpectralWidget`)**: Main dockable Qt coordinator hosting:
   - **Unified `Open Movie` & Zarr I/O**: Memory-safe loading via `cellstream.metadata.inspect_file_metadata`, `plan_memory_strategy`, and `load_image(..., return_metadata=True)` (`Auto | In-Memory | Lazy Stream | 3D / SPIM`), live editable `dt (s)` chip (`dt_spin`), and lazy Zarr-backed array wrappers for multi-hour datasets.
   - **Pixel Inspector (`process_pixel`) + `Sync Band -> Transforms`**: Shift+Click interactive pixel plots showing raw time series, frequency domain spectrum (plotted in **mHz** via `fs_hz` from `layer.metadata["acquisition"]`), and live `cellstream.cwt.cwt` scalogram, plus one-click syncing of inspected frequency bands to FFT (`max_freq_mhz`), CWT (`use_mhz_band`, `min_freq_mhz`–`max_freq_mhz`), and STFT widgets.

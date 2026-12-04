@@ -19,7 +19,7 @@ from qtpy.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QLabel,
                            QScrollArea, QSplitter, QTreeWidget, QTreeWidgetItem,
                            QFrame, QTabWidget, QInputDialog)
 
-from qtpy.QtCore import Qt, Signal
+from qtpy.QtCore import Qt, QTimer, Signal
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
@@ -274,10 +274,14 @@ def build_pipeline_toml_for_result(
 
 
 class SpectralWidget(QWidget):
-    def __init__(self, napari_viewer,use_gpu=False):
+    def __init__(self, napari_viewer, use_gpu: Optional[bool] = None):
         super().__init__()
+        from cellstream.utils import query_hardware_telemetry
+
         self.viewer = napari_viewer
-        self.use_gpu=use_gpu
+        init_hw = query_hardware_telemetry(use_gpu=True)
+        self._has_gpu_hardware = bool(init_hw.get("has_gpu", False))
+        self.use_gpu = bool(self._has_gpu_hardware if use_gpu is None else (bool(use_gpu) and self._has_gpu_hardware))
         self.cid = None
         self.canvas = None
         self.last_x = None
@@ -340,8 +344,7 @@ class SpectralWidget(QWidget):
         #fft widget 
         self.fft_gui = fft_gui_widget
         self.fft_gui.use_gpu.value = self.use_gpu
-        if not self.use_gpu:
-            self.fft_gui.use_gpu.enabled = False
+        self.fft_gui.use_gpu.enabled = self._has_gpu_hardware
         try:
             self.fft_gui.called.disconnect()
         except (ValueError, TypeError):
@@ -363,8 +366,7 @@ class SpectralWidget(QWidget):
         #cwt widget 
         self.cwt_gui = generate_cwt_features_widget
         self.cwt_gui.use_gpu.value = self.use_gpu
-        if not self.use_gpu:
-            self.cwt_gui.use_gpu.enabled = False
+        self.cwt_gui.use_gpu.enabled = self._has_gpu_hardware
 
         try:
             self.cwt_gui.called.disconnect()
@@ -387,8 +389,7 @@ class SpectralWidget(QWidget):
         #stft widget
         self.stft_gui = stft_gui_widget
         self.stft_gui.use_gpu.value = self.use_gpu
-        if not self.use_gpu:
-            self.stft_gui.use_gpu.enabled = False
+        self.stft_gui.use_gpu.enabled = self._has_gpu_hardware
         try:
             self.stft_gui.called.disconnect()
         except (ValueError, TypeError):
@@ -592,9 +593,10 @@ class SpectralWidget(QWidget):
             (temporal_convolution_widget, "Temporal Convolution"),
             (phase_features_widget, "Phase Features"),
         ]
-        if hasattr(image_registration_widget, "use_gpu") and not self.use_gpu:
-            image_registration_widget.use_gpu.value = False
-            image_registration_widget.use_gpu.enabled = False
+        if hasattr(image_registration_widget, "use_gpu"):
+            image_registration_widget.use_gpu.value = self.use_gpu
+            if not self._has_gpu_hardware:
+                image_registration_widget.use_gpu.enabled = False
         for widget, name in _tool_widgets:
             try:
                 widget.called.disconnect()
@@ -618,9 +620,9 @@ class SpectralWidget(QWidget):
         self.tools_3d_stack = QStackedWidget()
         for label, mg_widget, result_name in ALL_3D_TOOLS:
             self.tools_3d_combo.addItem(label)
-            if hasattr(mg_widget, "use_gpu") and not self.use_gpu:
-                mg_widget.use_gpu.value = False
-                mg_widget.use_gpu.enabled = False
+            if hasattr(mg_widget, "use_gpu"):
+                mg_widget.use_gpu.value = self.use_gpu
+                mg_widget.use_gpu.enabled = self._has_gpu_hardware
             c3d = QWidget()
             l3d = QVBoxLayout(c3d)
             l3d.setAlignment(Qt.AlignTop)
@@ -645,9 +647,9 @@ class SpectralWidget(QWidget):
         self.long_tools_stack = QStackedWidget()
         for label, mg_widget, result_name in ALL_LONG_MOVIE_TOOLS:
             self.long_tools_combo.addItem(label)
-            if hasattr(mg_widget, "use_gpu") and not self.use_gpu:
-                mg_widget.use_gpu.value = False
-                mg_widget.use_gpu.enabled = False
+            if hasattr(mg_widget, "use_gpu"):
+                mg_widget.use_gpu.value = self.use_gpu
+                mg_widget.use_gpu.enabled = self._has_gpu_hardware
             clm = QWidget()
             llm = QVBoxLayout(clm)
             llm.setAlignment(Qt.AlignTop)
@@ -682,8 +684,45 @@ class SpectralWidget(QWidget):
         splitter.addWidget(bottom_panel)
         splitter.setSizes([550, 250])  
         
+        # Compact 1-line hardware accelerator & memory telemetry footer strip
+        self.telemetry_bar = QFrame()
+        self.telemetry_bar.setFixedHeight(24)
+        self.telemetry_bar.setStyleSheet(
+            "QFrame { background-color: #1c2026; border-top: 1px solid #30363d; border-radius: 3px; }"
+        )
+        telemetry_layout = QHBoxLayout(self.telemetry_bar)
+        telemetry_layout.setContentsMargins(8, 1, 8, 1)
+        telemetry_layout.setSpacing(10)
+
+        self.accel_status_btn = QPushButton()
+        self.accel_status_btn.setFlat(True)
+        self.accel_status_btn.setCursor(
+            Qt.PointingHandCursor if self._has_gpu_hardware else Qt.ArrowCursor
+        )
+        self.accel_status_btn.clicked.connect(self.toggle_gpu_mode)
+
+        self.mem_status_label = QLabel()
+        self.mem_status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.free_cache_btn = QPushButton("Free Cache")
+        self.free_cache_btn.setFixedHeight(18)
+        self.free_cache_btn.setToolTip("Release cached PyTorch GPU allocator memory")
+        self.free_cache_btn.setStyleSheet(
+            "QPushButton { font-size: 10px; color: #9da7b3; background: #262c36; "
+            "border: 1px solid #3b434f; border-radius: 3px; padding: 0px 6px; }"
+            "QPushButton:hover { color: #ffffff; border-color: #58a6ff; }"
+        )
+        self.free_cache_btn.setVisible(self._has_gpu_hardware)
+        self.free_cache_btn.clicked.connect(self.free_gpu_cache)
+
+        telemetry_layout.addWidget(self.accel_status_btn, 0)
+        telemetry_layout.addStretch(1)
+        telemetry_layout.addWidget(self.mem_status_label, 0)
+        telemetry_layout.addWidget(self.free_cache_btn, 0)
+
         #finalize and display layout
-        main_layout.addWidget(splitter)
+        main_layout.addWidget(splitter, 1)
+        main_layout.addWidget(self.telemetry_bar, 0)
         self.setLayout(main_layout)
         self.setMinimumWidth(150)
 
@@ -693,6 +732,138 @@ class SpectralWidget(QWidget):
         self.propagate_wavelet_params_to_cwt_widget()
         self.fmax=self.fft_gui.max_bin.value
         self._sync_all_transform_band_uis()
+
+        self.refresh_hardware_telemetry()
+        self._telemetry_timer = QTimer(self)
+        self._telemetry_timer.setInterval(2000)
+        self._telemetry_timer.timeout.connect(self.refresh_hardware_telemetry)
+        self._telemetry_timer.start()
+
+    def set_gpu_enabled(self, enabled: bool) -> None:
+        """Enable or disable GPU acceleration (CUDA / Apple MPS) live across all plugin widgets."""
+        from cellstream.utils import query_hardware_telemetry
+
+        hw = query_hardware_telemetry(use_gpu=True)
+        self._has_gpu_hardware = bool(hw.get("has_gpu", False))
+        self.use_gpu = bool(enabled and self._has_gpu_hardware)
+
+        for w_obj in (self.fft_gui, self.cwt_gui, self.stft_gui):
+            if w_obj is not None and hasattr(w_obj, "use_gpu"):
+                w_obj.use_gpu.enabled = self._has_gpu_hardware
+                w_obj.use_gpu.value = self.use_gpu
+
+        if hasattr(image_registration_widget, "use_gpu"):
+            is_ws = str(image_registration_widget.registration_mode.value).upper() in (
+                "WAVE_SAFE",
+                "PHASE",
+                "PHASE_CORR",
+            )
+            image_registration_widget.use_gpu.enabled = bool(self._has_gpu_hardware and is_ws)
+            image_registration_widget.use_gpu.value = self.use_gpu
+
+        for _, mg_widget, _ in list(ALL_3D_TOOLS) + list(ALL_LONG_MOVIE_TOOLS):
+            if hasattr(mg_widget, "use_gpu"):
+                mg_widget.use_gpu.enabled = self._has_gpu_hardware
+                mg_widget.use_gpu.value = self.use_gpu
+
+        self.refresh_hardware_telemetry()
+
+    def toggle_gpu_mode(self) -> None:
+        if not self._has_gpu_hardware:
+            self.refresh_hardware_telemetry()
+            return
+        self.set_gpu_enabled(not self.use_gpu)
+
+    def free_gpu_cache(self) -> None:
+        import gc
+        from cellstream.utils import empty_device_cache
+
+        gc.collect()
+        empty_device_cache()
+        self.refresh_hardware_telemetry()
+
+    def refresh_hardware_telemetry(self) -> dict:
+        from cellstream.utils import query_hardware_telemetry
+
+        hw = query_hardware_telemetry(use_gpu=bool(self.use_gpu))
+        self._has_gpu_hardware = bool(hw.get("has_gpu", False))
+        cuda_ok = bool(hw.get("cuda_available", False))
+        mps_ok = bool(hw.get("mps_available", False))
+        active = str(hw.get("active_backend", "cpu"))
+
+        if active == "cuda":
+            raw_name = str(hw.get("cuda_device_name") or "CUDA GPU")
+            short_name = raw_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "").strip()
+            if len(short_name) > 22:
+                short_name = short_name[:20] + "…"
+            dot_color = "#3fb950"
+            pill_text = f"● CUDA • {short_name}"
+        elif active == "mps":
+            dot_color = "#3fb950"
+            pill_text = "● MPS • Apple Silicon"
+        elif self._has_gpu_hardware:
+            ready_tag = "CUDA" if cuda_ok else "MPS"
+            dot_color = "#d29922"
+            pill_text = f"● CPU Mode ({ready_tag} off)"
+        else:
+            dot_color = "#f85149"
+            pill_text = "● CPU Only"
+
+        self.accel_status_btn.setText(pill_text)
+        self.accel_status_btn.setStyleSheet(
+            f"QPushButton {{ font-size: 11px; font-weight: 600; color: {dot_color}; "
+            "background: transparent; border: none; padding: 0px 2px; text-align: left; }"
+            "QPushButton:hover { text-decoration: underline; }"
+        )
+
+        # Build compact availability + live memory readout
+        avail_chip = f"CUDA {'✓' if cuda_ok else '✗'}  MPS {'✓' if mps_ok else '✗'}"
+        mem_parts = [avail_chip]
+        high_pressure = False
+
+        v_used = hw.get("vram_used_bytes")
+        v_tot = hw.get("vram_total_bytes")
+        mps_alloc = hw.get("mps_allocated_bytes")
+        r_used = int(hw.get("ram_used_bytes") or 0)
+        r_tot = int(hw.get("ram_total_bytes") or 0)
+        r_pct = float(hw.get("ram_percent") or 0.0)
+
+        if cuda_ok and v_used is not None and v_tot:
+            vu_gb = float(v_used) / (1024.0**3)
+            vt_gb = float(v_tot) / (1024.0**3)
+            mem_parts.append(f"VRAM {vu_gb:.1f}/{vt_gb:.1f} GB")
+            if vt_gb > 0 and (vu_gb / vt_gb) >= 0.85:
+                high_pressure = True
+        elif mps_ok and mps_alloc is not None:
+            ma_gb = float(mps_alloc) / (1024.0**3)
+            mem_parts.append(f"MPS {ma_gb:.1f} GB")
+
+        if r_tot > 0:
+            ru_gb = float(r_used) / (1024.0**3)
+            rt_gb = float(r_tot) / (1024.0**3)
+            mem_parts.append(f"RAM {ru_gb:.1f}/{rt_gb:.1f} GB")
+            if r_pct >= 85.0:
+                high_pressure = True
+
+        mem_color = "#e3b341" if high_pressure else "#b1bac4"
+        self.mem_status_label.setText("   •   ".join(mem_parts))
+        self.mem_status_label.setStyleSheet(
+            f"QLabel {{ font-size: 11px; color: {mem_color}; background: transparent; border: none; }}"
+        )
+        self.free_cache_btn.setVisible(self._has_gpu_hardware)
+
+        tip_lines = [
+            f"Active compute backend: {active.upper()}",
+            f"PyTorch: {hw.get('torch_version', '')}",
+            f"CUDA available: {'Yes (' + str(hw.get('cuda_device_name')) + ')' if cuda_ok else 'No'}",
+            f"Apple MPS available: {'Yes' if mps_ok else 'No'}",
+        ]
+        if self._has_gpu_hardware:
+            tip_lines.append("Click indicator to toggle GPU acceleration ON / OFF across all widgets.")
+        tip_str = "\n".join(tip_lines)
+        self.accel_status_btn.setToolTip(tip_str)
+        self.mem_status_label.setToolTip(tip_str)
+        return hw
 
     def _sync_all_transform_band_uis(self):
         for w_attr in ("fft_gui", "cwt_gui", "stft_gui"):
@@ -2300,7 +2471,9 @@ class SpectralWidget(QWidget):
             else:
                 wavelet_tuple = self.get_wavelet_tuple()
                 logger.debug("Plotting cwt domain")
-                cwt_dev = "cuda" if (self.use_gpu and torch.cuda.is_available()) else None
+                from cellstream.utils import get_compute_device
+                resolved_cwt_dev = get_compute_device(use_gpu=bool(self.use_gpu))
+                cwt_dev = str(resolved_cwt_dev) if resolved_cwt_dev.type != "cpu" else None
                 Wx, _ = cwt(ts, wavelet=wavelet_tuple, nv=self.nv, device=cwt_dev)
                 if isinstance(Wx, torch.Tensor):
                     cwt_mag = Wx.abs().cpu().numpy()
@@ -2345,6 +2518,11 @@ class SpectralWidget(QWidget):
 
     def closeEvent(self, event):
         """Clean up when widget is closed"""
+        if hasattr(self, "_telemetry_timer") and self._telemetry_timer is not None:
+            try:
+                self._telemetry_timer.stop()
+            except Exception:
+                pass
         if self.cid is not None:
             try:
                 self.viewer.mouse_drag_callbacks.remove(self.cid)

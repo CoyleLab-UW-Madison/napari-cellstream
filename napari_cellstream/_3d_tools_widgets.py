@@ -120,12 +120,19 @@ def register_3d_widget(
 
         try:
             with torch.no_grad():
+                from cellstream.utils import empty_device_cache, get_compute_device
                 ch_np = np.ascontiguousarray(raw_data[:, :, car_ch : car_ch + 1], dtype=np.float32)
-                use_dev = torch.device("cuda") if (use_gpu and torch.cuda.is_available()) else torch.device("cpu")
+                use_dev = get_compute_device(use_gpu=bool(use_gpu))
                 try:
-                    # Compute block medians cleanly or move single channel if VRAM allows
-                    free_b = torch.cuda.mem_get_info(0)[0] if use_dev.type == "cuda" else 0
-                    if use_dev.type == "cuda" and ch_np.nbytes * 2.5 < free_b:
+                    # Compute block medians cleanly or move single channel if VRAM / unified memory allows
+                    if use_dev.type == "cuda":
+                        free_b = torch.cuda.mem_get_info(0)[0]
+                    elif use_dev.type == "mps":
+                        import psutil
+                        free_b = int(psutil.virtual_memory().available * 0.5)
+                    else:
+                        free_b = 0
+                    if use_dev.type in ("cuda", "mps") and ch_np.nbytes * 2.5 < free_b:
                         ch_t = torch.from_numpy(ch_np).to(use_dev)
                     else:
                         ch_t = torch.from_numpy(ch_np)
@@ -141,8 +148,8 @@ def register_3d_widget(
                     raw_shifts_zyx = raw_shifts_zyx.detach().cpu()
                     del ch_t
                 except RuntimeError as exc:
-                    if "out of memory" in str(exc).lower() and use_dev.type == "cuda":
-                        torch.cuda.empty_cache()
+                    if ("out of memory" in str(exc).lower() or use_dev.type == "mps") and use_dev.type != "cpu":
+                        empty_device_cache(use_dev)
                         ch_t = torch.from_numpy(ch_np)
                         shifts_zyx, raw_shifts_zyx = compute_wave_safe_shifts_3d(
                             ch_t,
@@ -155,8 +162,7 @@ def register_3d_widget(
                     else:
                         raise
                 del ch_np
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                empty_device_cache(use_dev)
                 emitter.update_signal.emit(1)
 
                 out_dtype = raw_data.dtype if np.issubdtype(raw_data.dtype, np.integer) else np.float32
@@ -293,7 +299,8 @@ def volumetric_vocoder_3d_widget(
         n_slabs = (Z + slab_z - 1) // slab_z
         emitter.total_signal.emit(n_slabs + 2)
 
-        dev_str = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
+        from cellstream.utils import get_compute_device
+        dev_str = str(get_compute_device(use_gpu=bool(use_gpu)))
         bz = "auto" if str(voxel_batch_size).strip().lower() == "auto" else int(voxel_batch_size)
 
         try:
@@ -719,7 +726,8 @@ def wave_cutaway_3d_widget(
     def _wave_cutaway_worker():
         from cellstream.viz3d import render_volumetric_wave_movie
 
-        dev_str = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
+        from cellstream.utils import get_compute_device
+        dev_str = str(get_compute_device(use_gpu=bool(use_gpu)))
         state = {"init_total": False}
 
         def _on_progress(step_i: int, total_n: int):

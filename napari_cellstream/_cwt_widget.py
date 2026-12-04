@@ -260,8 +260,9 @@ def generate_cwt_features_widget(
         finally:
             if original_tqdm is not None:
                 cwt_utils.tqdm = original_tqdm
-            if getattr(generate_cwt_features_widget, "_abort_flag", False) and use_gpu and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if getattr(generate_cwt_features_widget, "_abort_flag", False) and use_gpu:
+                from cellstream.utils import empty_device_cache
+                empty_device_cache()
 
     worker = _cwt_worker()
 

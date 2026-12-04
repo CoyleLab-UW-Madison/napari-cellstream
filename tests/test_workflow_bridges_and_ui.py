@@ -500,3 +500,80 @@ def test_bidirectional_freq_toggle_greyout_and_multistage_eta_progress(tmp_path)
         sw.close()
 
 
+def test_hardware_telemetry_footer_cuda_mps_cpu_and_no_popup():
+    from unittest.mock import patch
+    from napari._qt.qt_event_loop import get_qapp
+    import napari_cellstream._plugin as plugin_mod
+
+    app = get_qapp()
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+
+    # 1. make_spectral_widget launches without blocking QMessageBox popup
+    plugin_mod._USE_GPU = None
+    sw = plugin_mod.make_spectral_widget(vm)
+    try:
+        assert hasattr(sw, "telemetry_bar")
+        assert hasattr(sw, "accel_status_btn")
+        assert hasattr(sw, "mem_status_label")
+        assert "RAM" in sw.mem_status_label.text()
+
+        # 2. Simulate Apple Silicon (MPS) active -> toggle off -> toggle back on
+        fake_mps_on = {
+            "cuda_available": False,
+            "cuda_device_name": None,
+            "mps_available": True,
+            "mps_device_name": "Apple Silicon GPU",
+            "has_gpu": True,
+            "active_backend": "mps",
+            "vram_used_bytes": None,
+            "vram_total_bytes": None,
+            "mps_allocated_bytes": int(1.25 * (1024**3)),
+            "ram_used_bytes": int(10.0 * (1024**3)),
+            "ram_total_bytes": int(24.0 * (1024**3)),
+            "ram_avail_bytes": int(14.0 * (1024**3)),
+            "ram_percent": 41.7,
+            "torch_version": "2.x",
+        }
+        fake_mps_off = dict(fake_mps_on, active_backend="cpu")
+
+        with patch(
+            "cellstream.utils.query_hardware_telemetry",
+            side_effect=lambda use_gpu=True: fake_mps_on if use_gpu else fake_mps_off,
+        ):
+            sw.set_gpu_enabled(True)
+            app.processEvents()
+            assert "MPS" in sw.accel_status_btn.text()
+            assert "CUDA ✗  MPS ✓" in sw.mem_status_label.text()
+            assert "MPS 1.2 GB" in sw.mem_status_label.text()
+            assert sw.fft_gui.use_gpu.value is True
+            assert sw.cwt_gui.use_gpu.value is True
+            assert sw.stft_gui.use_gpu.value is True
+
+            # Click pill -> toggles GPU off across all widgets
+            sw.toggle_gpu_mode()
+            app.processEvents()
+            assert "CPU Mode (MPS off)" in sw.accel_status_btn.text()
+            assert sw.fft_gui.use_gpu.value is False
+            assert sw.cwt_gui.use_gpu.value is False
+            assert sw.stft_gui.use_gpu.value is False
+
+        # 3. Simulate CPU-only machine -> red CPU Only indicator & Free Cache hidden
+        fake_cpu_only = dict(
+            fake_mps_off,
+            mps_available=False,
+            has_gpu=False,
+            mps_allocated_bytes=None,
+        )
+        with patch("cellstream.utils.query_hardware_telemetry", return_value=fake_cpu_only):
+            sw.set_gpu_enabled(True)
+            app.processEvents()
+            assert sw.use_gpu is False
+            assert sw.accel_status_btn.text() == "● CPU Only"
+            assert sw.free_cache_btn.isVisible() is False
+    finally:
+        sw.close()
+
+
+

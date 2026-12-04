@@ -241,8 +241,9 @@ def stft_gui_widget(
         finally:
             if original_tqdm is not None:
                 stft_utils.tqdm = original_tqdm
-            if getattr(stft_gui_widget, "_abort_flag", False) and use_gpu and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if getattr(stft_gui_widget, "_abort_flag", False) and use_gpu:
+                from cellstream.utils import empty_device_cache
+                empty_device_cache()
 
     worker = _stft_worker()
 

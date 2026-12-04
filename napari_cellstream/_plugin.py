@@ -1,6 +1,5 @@
 # napari_cellstream/_plugin.py
 
-from qtpy.QtWidgets import QMessageBox
 from napari import current_viewer
 import os
 import logging
@@ -12,26 +11,24 @@ _USE_GPU = None
 def make_spectral_widget(viewer=None):
     global _USE_GPU
 
-    #handle viewer injection
+    # Handle viewer injection
     logger.info("make_spectral_widget called. viewer passed? %s", viewer is not None)
     if viewer is None:
         viewer = current_viewer()
         if viewer is None:
             raise RuntimeError("No active viewer found via napari.current_viewer()")
 
-    # Prompt for GPU preference once per session
+    # Auto-enable GPU acceleration whenever CUDA or Apple Silicon MPS is available
     if _USE_GPU is None:
-        msg = QMessageBox()
-        msg.setWindowTitle("Enable GPU Support?")
-        msg.setText("Would you like to enable GPU acceleration (if available)?")
-        msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        msg.setDefaultButton(QMessageBox.Yes)
-        ret = msg.exec_()
-
-        if ret == QMessageBox.Yes:
-            _USE_GPU = True
-        else:
-            _USE_GPU = False
+        try:
+            from cellstream.utils import get_compute_device
+            _USE_GPU = get_compute_device(use_gpu=True).type != "cpu"
+        except Exception:
+            import torch
+            _USE_GPU = bool(
+                torch.cuda.is_available()
+                or (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+            )
 
     # Show splash screen while loading the heavy imports
     from qtpy.QtWidgets import QSplashScreen, QApplication

@@ -61,16 +61,11 @@ def fft_gui_widget(
     if return_z_score:
         fft_features_to_process.append("z_score")
 
-    if use_gpu:
-        if torch.cuda.is_available():
-            device = torch.device("cuda")
-        elif torch.backends.mps.is_available():
-            device = torch.device("mps")
-        else:
-            device = torch.device("cpu")
-            print("No GPU detected; switching to CPU mode...")
-    else:
-        device = torch.device("cpu")
+    from cellstream.utils import empty_device_cache, get_compute_device
+
+    device = get_compute_device(use_gpu=bool(use_gpu))
+    if use_gpu and device.type == "cpu":
+        print("No GPU (CUDA/MPS) detected; switching to CPU mode...")
 
     fft_gui_widget._abort_flag = False
     print(f"Performing blocked FFT processing using device: {device}")
@@ -206,8 +201,8 @@ def fft_gui_widget(
         finally:
             if original_tqdm is not None:
                 fft_utils.tqdm = original_tqdm
-            if getattr(fft_gui_widget, "_abort_flag", False) and use_gpu and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if getattr(fft_gui_widget, "_abort_flag", False) and use_gpu:
+                empty_device_cache(device)
 
     worker = _fft_worker()
 

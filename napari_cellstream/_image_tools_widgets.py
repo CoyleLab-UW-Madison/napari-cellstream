@@ -12,6 +12,7 @@ from napari.qt.threading import thread_worker
 from cellstream.image import downsample
 from cellstream.hilbert import hilbert_transform
 from cellstream.filters import create_ir_filter, apply_fir_filter, create_bandpass_filter
+from cellstream.utils import empty_device_cache, get_compute_device
 from cellstream.viz import color_by_axis
 
 _logger = logging.getLogger(__name__)
@@ -523,18 +524,14 @@ def image_registration_widget(
     if not proceed:
         return None
 
-    dev_str = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
+    dev_str = str(get_compute_device(use_gpu=bool(use_gpu)))
     layer_name = str(layer.name)
     layer_scale = tuple(float(v) for v in layer.scale) if hasattr(layer, "scale") else None
     layer_translate = tuple(float(v) for v in layer.translate) if hasattr(layer, "translate") else None
     clims = tuple(float(c) for c in layer.contrast_limits) if hasattr(layer, "contrast_limits") else None
 
     image_registration_widget._abort_flag = False
-    pbar = progress(total=0)
-    pbar.set_description("Preparing registration...")
-    emitter = ProgressEmitter()
-    emitter.total_signal.connect(lambda val: setattr(pbar, "total", max(1, int(val))))
-    emitter.update_signal.connect(pbar.update)
+    pbar, emitter, _ = _setup_progress(image_registration_widget, "Registering frames")
 
     @thread_worker
     def _registration_worker():
@@ -604,8 +601,8 @@ def image_registration_widget(
                 out_dict["contrast_limits"] = clims
             return out_dict
         finally:
-            if getattr(image_registration_widget, "_abort_flag", False) and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if getattr(image_registration_widget, "_abort_flag", False):
+                empty_device_cache()
 
     worker = _registration_worker()
     _add_cancel_button(image_registration_widget, worker, pbar)
@@ -656,7 +653,7 @@ def pixel_profile_widget(
         fft_utils.tqdm = MockTqdm
         try:
             img = layer_data_to_float_tensor(raw_data)
-            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            device = str(get_compute_device(use_gpu=True))
             bz = 'auto' if str(fft_batch_size).lower() == 'auto' else int(fft_batch_size)
             df = profile_image_pixels(
                 img=img,
@@ -873,7 +870,7 @@ def phase_features_widget(
         if img.ndim != 3:
             raise ValueError(f"Expected a 3D phase image (T, Y, X). Got shape {raw_shape}.")
         
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        device = str(get_compute_device(use_gpu=True))
         
         mask_tensor = None
         if mask_data is not None:

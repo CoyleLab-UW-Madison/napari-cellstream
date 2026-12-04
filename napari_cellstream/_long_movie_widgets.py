@@ -83,9 +83,9 @@ def wave_navigator_scout_widget(
     @thread_worker
     def _scout_worker():
         from cellstream.metadata import freq_mhz_to_fft_bins
-        from cellstream.utils import downsample as ds_fn
+        from cellstream.utils import downsample as ds_fn, get_compute_device
 
-        dev = torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
+        dev = get_compute_device(use_gpu=bool(use_gpu))
         fs_hz = 1.0 / max(dt_s, 1e-12)
         lo_bin, hi_bin = freq_mhz_to_fft_bins(
             min_freq_mhz=min_freq_mhz,
@@ -569,7 +569,8 @@ def fm_ridge_tracker_widget(
         amp_scale = max(float(np.percentile(amp_pos, 98.5)) if amp_pos.size > 0 else 1.0, 1e-6)
         up = max(1, int(upscale))
         sig_val = float(smooth_sigma)
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        from cellstream.utils import get_compute_device
+        dev = get_compute_device(use_gpu=True)
 
         # Lookup table (256, 3) for instant RGB mapping
         lut_np = cmap(np.linspace(0.0, 1.0, 256))[..., :3].astype(np.float32)
