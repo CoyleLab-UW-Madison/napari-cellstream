@@ -1,6 +1,8 @@
-*.egg-info/
 __pycache__/
-*.pyc
-*.tif
+*.py[cod]
+build/
+dist/
+*.egg-info/
+*.zarr/
 .*
 !.gitignore

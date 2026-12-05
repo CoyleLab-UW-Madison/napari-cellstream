@@ -1,6 +1,14 @@
-# -*- coding: utf-8 -*-
 """
-@author: coylelab @ UW-Madison
+napari_cellstream.spectral_analyzer
+
+Main dockable Qt coordinator (`SpectralWidget`) integrating:
+  1. Unified movie/Zarr/SPIM loading (`Open Movie`) and physical `dt (s)` calibration
+  2. Interactive `Shift + Click` Pixel Inspector (time trace, FFT spectrum in `mHz`,
+     and CWT/STFT time-frequency spectrogram) with one-click `Sync Band -> Transforms`
+  3. Non-blocking `@thread_worker` FFT, CWT, and STFT feature generators
+  4. Tabbed Image Toolbox, 3D Volumetric Tools, and Long-Movie Streaming panels
+  5. Hierarchical Results History tree (Zarr v2/v3 I/O and reproducible `.toml` export)
+  6. Live bottom hardware acceleration (`CUDA` / `MPS` / `CPU`) & memory telemetry bar
 """
 
 import os
@@ -52,26 +60,19 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# Define wavelet parameter options with default values and ranges
+# Wavelet family defaults and GUI parameter bounds `(default, min, max, step)`:
+#   - 'gmw' (Generalized Morse Wavelet): `gamma` controls envelope symmetry (3 = Airy);
+#     `beta` controls time-frequency trade-off (lower ~ 6-15 resolves sharp pulses/flashes,
+#     higher ~ 30-60 resolves steady oscillatory frequencies).
+#   - 'morlet': Gaussian-windowed complex sinusoid (`mu` carrier frequency).
+#   - 'bump' / 'cmhat' / 'hhhat': Bandpass Bump, Complex Mexican Hat, and Hilbert-Hermite wavelets.
 WAVELET_PARAMS = {
-    'gmw': { "gamma": (3,0,1000,1),
-             "beta": (60 ,0,1000,1)
-            },
-    'morlet': { "mu": (13.4,0,1000,1)
-            },
-    
-    
-    'bump': { "mu": (5,0,1000,1),
-             "s": (1 ,0,1000,1),
-             "om": (0,0,1000,1)
-            },
-    
-    'cmhat': { "mu": (1,0,1000,1),
-             "s": (1 ,0,1000,1)
-             },
-    
-    'hhhat': { "mu": (5,0,1000,1)
-            }}
+    "gmw": {"gamma": (3, 0, 1000, 1), "beta": (60, 0, 1000, 1)},
+    "morlet": {"mu": (13.4, 0, 1000, 1)},
+    "bump": {"mu": (5, 0, 1000, 1), "s": (1, 0, 1000, 1), "om": (0, 0, 1000, 1)},
+    "cmhat": {"mu": (1, 0, 1000, 1), "s": (1, 0, 1000, 1)},
+    "hhhat": {"mu": (5, 0, 1000, 1)},
+}
 
 
 def _toml_quote(val: str) -> str:
@@ -2404,25 +2405,16 @@ class SpectralWidget(QWidget):
             if getattr(self, 'show_nyquist', False):
                 x_vals = np.linspace(0, 1.0, len(fft))[:self.fmax]
                 ax.set_xlabel("Frequency (Fraction of Nyquist)")
-                cursor_idx = min(self.current_time_index, self.fmax - 1)
-                cursor_x = x_vals[cursor_idx] if cursor_idx >= 0 else 0
             elif fs_hz is not None and float(fs_hz) > 0:
                 freqs_mhz = np.fft.rfftfreq(T, d=1.0 / float(fs_hz)) * 1000.0
                 x_vals = freqs_mhz[:self.fmax]
                 ax.set_xlabel("Frequency (mHz)")
-                cursor_idx = min(max(0, self.current_time_index), max(0, len(x_vals) - 1))
-                cursor_x = float(x_vals[cursor_idx]) if len(x_vals) > 0 else 0.0
             else:
                 x_vals = np.arange(self.fmax)
                 ax.set_xlabel("FFT bin number")
-                cursor_x = min(self.current_time_index, self.fmax)
-            
+
             ax.plot(x_vals, fft[:self.fmax], color='#FF91A4')
             ax.set_title("Frequency Domain")
-            
-            cursor = ax.axvline(cursor_x, color='red', linestyle='dotted')
-            self.time_cursor_lines.append(cursor)
-            self._time_cursor_specs.append((cursor, None))
 
             # Spectrogram plot (CWT or STFT mHz)
             ax = axes[2, c] if C > 1 else axes[2, 0]
@@ -2443,7 +2435,13 @@ class SpectralWidget(QWidget):
                 ).abs().numpy()
                 if dt_s is not None and float(dt_s) > 0:
                     stft_freqs = np.fft.rfftfreq(n_fft_eff, d=float(dt_s)) * 1000.0
-                    keep = (stft_freqs >= 0.0) & (stft_freqs <= min(65.0, float(stft_freqs[-1])))
+                    # Match the FFT subplot's displayed upper frequency bound when constrained,
+                    # otherwise display up to the full STFT Nyquist frequency.
+                    if self.fmax < (T // 2 + 1) and len(x_vals) > 0 and fs_hz is not None and float(fs_hz) > 0 and not getattr(self, "show_nyquist", False):
+                        f_hi_cap = float(x_vals[-1])
+                    else:
+                        f_hi_cap = float(stft_freqs[-1])
+                    keep = (stft_freqs >= 0.0) & (stft_freqs <= min(max(f_hi_cap, 1.0), float(stft_freqs[-1])))
                     if np.any(keep):
                         stft_c = stft_c[keep]
                         y_lo, y_hi = float(stft_freqs[keep][0]), float(stft_freqs[keep][-1])

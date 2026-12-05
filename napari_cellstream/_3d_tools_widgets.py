@@ -128,8 +128,11 @@ def register_3d_widget(
                     if use_dev.type == "cuda":
                         free_b = torch.cuda.mem_get_info(0)[0]
                     elif use_dev.type == "mps":
-                        import psutil
-                        free_b = int(psutil.virtual_memory().available * 0.5)
+                        try:
+                            import psutil
+                            free_b = int(psutil.virtual_memory().available * 0.5)
+                        except ImportError:
+                            free_b = 2 * (1024 ** 3)
                     else:
                         free_b = 0
                     if use_dev.type in ("cuda", "mps") and ch_np.nbytes * 2.5 < free_b:
@@ -246,8 +249,8 @@ def register_3d_widget(
                     "contrast_limits": clims,
                 }
         finally:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            from cellstream.utils import empty_device_cache
+            empty_device_cache()
             gc.collect()
 
     worker = _reg3d_worker()
@@ -435,8 +438,8 @@ def volumetric_vocoder_3d_widget(
                     "acq_meta": acq_meta,
                 }
         finally:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            from cellstream.utils import empty_device_cache
+            empty_device_cache()
             gc.collect()
 
     worker = _vocoder3d_worker()
@@ -608,8 +611,8 @@ def raycast_3d_widget(
                     "rgb": True,
                 }
         finally:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            from cellstream.utils import empty_device_cache
+            empty_device_cache()
             gc.collect()
 
     worker = _raycast_worker()
@@ -772,8 +775,8 @@ def wave_cutaway_3d_widget(
             lyr_name = "3D_Cutaway_FM_MinD_Waves" if str(wave_mode).lower() == "fm_wave_cutaway" else "3D_Cutaway_ERK_Waves"
             return {"action": "add_image", "name": lyr_name, "data": movie_rgb, "rgb": True}
         finally:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            from cellstream.utils import empty_device_cache
+            empty_device_cache()
             gc.collect()
 
     worker = _wave_cutaway_worker()

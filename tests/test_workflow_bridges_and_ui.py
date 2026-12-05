@@ -1,4 +1,4 @@
-"""Tests for the five zero-bloat workflow bridges in napari-cellstream."""
+"""UI and integration tests for `SpectralWidget` loading, band syncing, progress ETA, and telemetry."""
 
 from __future__ import annotations
 

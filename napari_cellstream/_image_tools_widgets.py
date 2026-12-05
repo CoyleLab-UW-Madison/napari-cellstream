@@ -1,3 +1,13 @@
+"""
+napari_cellstream._image_tools_widgets
+
+Shared background-worker progress/ETA infrastructure and `@magicgui` tools for
+the **Image Toolbox** tab (downsampling, false-color spectral projections,
+Hilbert analytic phase, windowed-sinc FIR filters, wave-safe registration,
+unsegmented pixel profiling, stoichiometry landscapes, Hann tapering, temporal
+convolution, and phase-field velocity / defect / FTLE analysis).
+"""
+
 import logging
 import os
 from magicgui import magicgui
@@ -308,8 +318,8 @@ def downsample_gui_widget(
             emitter.update_signal.emit(1)
             return ds.detach().cpu().numpy()
         finally:
-            if getattr(downsample_gui_widget, '_abort_flag', False) and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if getattr(downsample_gui_widget, '_abort_flag', False):
+                empty_device_cache()
 
     worker = _downsample_worker()
     _add_cancel_button(downsample_gui_widget, worker, pbar)

@@ -1,4 +1,10 @@
-# napari_cellstream/_plugin.py
+"""
+napari_cellstream._plugin
+
+npe2 widget entry point (`napari.yaml` -> `make_spectral_widget`).
+Auto-detects CUDA or Apple Silicon (`mps`) acceleration, applies the PyTorch-to-NumPy
+napari layer adapter (`patch_napari_for_torch`), and mounts `SpectralWidget`.
+"""
 
 from napari import current_viewer
 import os
@@ -8,7 +14,9 @@ logger = logging.getLogger(__name__)
 
 _USE_GPU = None
 
+
 def make_spectral_widget(viewer=None):
+    """Instantiate and return the dockable `SpectralWidget` for the active napari viewer."""
     global _USE_GPU
 
     # Handle viewer injection

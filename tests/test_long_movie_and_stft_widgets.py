@@ -1,3 +1,5 @@
+"""Integration tests for lazy long-movie streaming, Wave Navigator Scout, ROI extraction, and STFT widgets."""
+
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -6,7 +8,6 @@ from pathlib import Path
 import time
 import numpy as np
 import tifffile
-import pytest
 
 import napari
 import napari.viewer

@@ -1,3 +1,12 @@
+"""
+napari_cellstream._stft_widget
+
+Non-blocking `@magicgui` + `@thread_worker` Short-Time Fourier Transform (STFT) panel.
+Slides a Hann window of `n_fft` frames every `hop_length` frames across each pixel
+(optionally subtracting a rolling `detrend_window` baseline first) to track slow
+frequency modulation across multi-hour recordings.
+"""
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
 from napari.layers import Image
@@ -55,6 +64,7 @@ def stft_gui_widget(
     return_phase: bool = False,
     return_z_score: bool = True,
 ):
+    """Launch a background `@thread_worker` running `generate_stft_image_cellstreams`."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")

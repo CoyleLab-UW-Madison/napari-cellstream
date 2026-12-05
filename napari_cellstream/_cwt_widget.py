@@ -1,3 +1,13 @@
+"""
+napari_cellstream._cwt_widget
+
+Non-blocking `@magicgui` + `@thread_worker` Continuous Wavelet Transform (CWT) panel.
+Extracts carrier-locked time-frequency amplitude, instantaneous frequency/scale,
+phase, phase difference, and Z-score movies across scales or physical `mHz` bounds.
+Note that wavelet scale is inversely related to frequency: smaller scales probe
+faster oscillations (higher `mHz`) and larger scales probe slower oscillations.
+"""
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
 from napari.layers import Image
@@ -66,6 +76,7 @@ def generate_cwt_features_widget(
     wavelet_parameters=None,
     nv: int = 32,
 ):
+    """Launch a background `@thread_worker` running `generate_cwt_image_cellstreams`."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")

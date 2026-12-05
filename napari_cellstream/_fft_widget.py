@@ -1,3 +1,12 @@
+"""
+napari_cellstream._fft_widget
+
+Non-blocking `@magicgui` + `@thread_worker` Fast Fourier Transform (FFT) panel.
+Computes per-pixel amplitude, normalized amplitude, phase, and spectral Z-score
+maps across the active `(T, C, Y, X)` movie layer, with bidirectional syncing
+between raw FFT bin index (`max_bin`) and physical frequency (`max_freq_mhz`).
+"""
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
 import numpy as np
@@ -43,6 +52,7 @@ def fft_gui_widget(
     return_phase: bool = False,
     return_z_score: bool = True,
 ):
+    """Launch a background `@thread_worker` running `cellstream.fft.generate_fft_features`."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")

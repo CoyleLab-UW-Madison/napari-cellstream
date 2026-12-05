@@ -1,3 +1,15 @@
+"""
+napari_cellstream._long_movie_widgets
+
+Streaming tools for multi-hour recordings in the **Long Movie** tab:
+  1. `wave_navigator_scout_widget`: Scans rolling temporal windows across a lazy
+     stream to map when and where cells oscillate.
+  2. `extract_stream_roi_widget`: Materializes a spatial/temporal ROI into RAM
+     (with one-click `Grab Bounds from Shapes / View`).
+  3. `fm_ridge_tracker_widget`: Cleans STFT/CWT ridges via bimodal Otsu gating
+     and classifies 5-state frequency-modulation trajectories.
+"""
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
 from napari import current_viewer
@@ -505,7 +517,6 @@ def fm_ridge_tracker_widget(
     @thread_worker
     def _tracker_worker():
         import matplotlib
-        from scipy.ndimage import gaussian_filter, zoom
         from cellstream.manifolds import clean_frequency_series_otsu, classify_fm_states_and_slow_mod
 
         emitter.total_signal.emit(3)

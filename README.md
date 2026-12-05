@@ -14,14 +14,19 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 - **Customizable Wavelets:** Supports GMW (`gamma`, `beta`), Morlet (`mu`), Bump, and additional wavelet families with interactive parameter controls.
 
 ### 2. Spectral Feature Generation (FFT, CWT & STFT)
-- **FFT Features:** Non-blocking GPU/CPU full-image amplitude, normalized amplitude, phase, dominant frequency, and Z-score maps constrained by frequency bin or physical `max_freq_mhz`.
-- **CWT Features:** Block-wise continuous wavelet decomposition across scales or physical `mHz` bands; automatically emits clean 4D `(T, C, Y, X)` napari layers when `num_filter_banks == 1` while preserving canonical shapes in Results History.
-- **STFT Features:** Rolling short-time spectral & FM-frequency maps (`Generate STFT features`) tuned for long, non-stationary recordings.
+- **Choosing a Transform:**
+  - **FFT** — Best when oscillation frequency and amplitude remain roughly stationary across the movie (fast whole-movie period/SNR barcoding).
+  - **CWT** — Best for transient pulses, agonist-triggered bursts, or sharp time-localized wave packets across scales.
+  - **STFT** — Best for multi-hour recordings where cellular oscillation frequencies drift slowly across cell-cycle stages or treatments.
+- **FFT Features:** Non-blocking GPU/CPU full-image amplitude, normalized amplitude, phase, dominant frequency, and Z-score maps constrained by frequency bin or physical `max_freq_mhz` (with automatic grey-out & bidirectional synchronization).
+- **CWT Features:** Pure-PyTorch continuous wavelet decomposition across scales or physical `mHz` bands; emits 4D `(T, C, Y, X)` napari layers when `num_filter_banks == 1` while preserving canonical shapes in Results History.
+- **STFT Features:** Rolling short-time spectral & FM-frequency maps (`Generate STFT Features`) with rolling baseline detrending (`detrend_window`) for long, non-stationary recordings.
+- **Live Hardware & Memory Telemetry Footer:** Compact bottom status bar indicating active compute acceleration (`CUDA`, Apple Silicon `MPS`, or `CPU`), live `VRAM`/`MPS`/`RAM` usage, one-click GPU/CPU mode switching, and `Free Cache`.
 
 ### 3. Image Toolbox, 3D Tools & Long Movie Tabs
-- **Image Toolbox:** GPU-accelerated **Phase Features** (analytical phase, topological defects), **Phase Velocity & Flow Topology** (**Transport Highways**, **Static Streamlines**, vector overlays, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR / Bandpass Filter**, **Image Registration** (`WAVE_SAFE` GPU/CPU DoG phase correlation & `StackReg` modes), **Hann Window**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
-- **3D Tools:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode** (`seg3d`), **3D Raycast & Turntable** (`cutaway_turntable`, `smoked_glass`), and **3D Cutaway Wave Playback** inside a live volume cutout.
-- **Long Movie:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **STFT / FM Ridge Tracker**.
+- **Image Toolbox:** GPU/MPS/CPU-accelerated **Phase Features** (analytical phase, topological defects, velocity vectors, streamlines, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR Filter**, **Image Registration** (`WAVE_SAFE` DoG phase correlation & `StackReg` modes), **Hann Filter**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
+- **3D Tools:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode**, **3D Raycast & Turntable** (`cutaway_turntable`, `smoked_glass`), and **3D Cutaway Wave Playback** inside a live volume cutout.
+- **Long Movie:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **FM Ridge & Flash Tracker**.
 
 ### 4. Zarr v2/v3 Results History & CLI `.toml` Export
 - **Unified Results Tree:** Browse raw stacks, spectral maps, Zarr crops, DataFrames, and 3D feature volumes from the **Results History** panel.
@@ -54,7 +59,7 @@ pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cel
 3. **Open Movie & Calibrate:**
    Use **Open Movie** (`Auto | In-Memory | Lazy Stream | 3D / SPIM`) to load `.nd2`, `.tif`/`.tiff`, `.zarr`, or SPIM folders cleanly, and verify/override frame spacing with the **`dt (s)`** chip.
 4. **Pixel Inspector & `Sync Band -> Transforms`:**
-   - Enable **Activate Pixel Inspector**, select a time-series or 5D layer, and `Shift + Click` a pixel to inspect time-domain traces, `mHz` FFT spectra, and CWT scalograms.
+   - Select a time-series or 5D layer and `Shift + Click` any pixel on the canvas to inspect its time-domain trace, `mHz` FFT spectrum, and CWT/STFT spectrogram.
    - Click **`Sync Band -> Transforms`** to propagate the inspected frequency window directly to FFT, CWT, and STFT widgets.
 5. **Generate Features & Explore Tools:**
    - Run **Generate FFT features**, **Generate CWT features**, **Generate STFT features**, or switch across **Image Toolbox**, **3D Tools**, and **Long Movie** tabs.
