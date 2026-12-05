@@ -49,6 +49,28 @@ from cellstream.metadata import freq_mhz_to_cwt_scales
         "step": 0.000001,
         "tooltip": "Spatial XY scale factor before CWT (1.0 = full resolution, 0.5 = half XY)",
     },
+    return_lock_in={
+        "label": "return lock-in",
+        "tooltip": "Carrier-locked phase-sensitive demodulation (rejects out-of-phase shot noise for subtle reporters)",
+    },
+    lock_in_phase_mode={
+        "label": "lock-in mode",
+        "choices": ["dual_phase", "in_phase", "anti_phase"],
+        "tooltip": "dual_phase (recommended): 0-180 deg lag-invariant R_tau; in_phase: +X synchronous; anti_phase: -X inverse",
+        "visible": False,
+    },
+    lock_in_smooth_frames={
+        "label": "lock-in smooth (frames)",
+        "min": 1,
+        "max": 65,
+        "tooltip": "Temporal smoothing window (frames) applied to (X, Y) before lock-in magnitude (1 = instantaneous)",
+        "visible": False,
+    },
+    return_lock_in_phase={
+        "label": "return lock-in phase",
+        "tooltip": "Also output companion lock-in phase lag movie theta_tau in (-pi, pi] radians",
+        "visible": False,
+    },
 )
 def generate_cwt_features_widget(
     use_mhz_band: bool = False,
@@ -72,6 +94,10 @@ def generate_cwt_features_widget(
     return_scales: bool = True,
     return_phase: bool = False,
     return_z_score: bool = True,
+    return_lock_in: bool = False,
+    lock_in_phase_mode: str = "dual_phase",
+    lock_in_smooth_frames: int = 5,
+    return_lock_in_phase: bool = False,
     wavelet_choice: str = "gmw",
     wavelet_parameters=None,
     nv: int = 32,
@@ -105,7 +131,18 @@ def generate_cwt_features_widget(
         src_itemsize = 4
     t_st = max(1, int(temporal_stride))
     in_bytes = float(T * C * X * Y) * (scale_sq * 4.0 if ds_scale is not None else float(src_itemsize))
-    n_out_maps = sum(1 for k in (return_amplitude, return_scales, return_phase, return_z_score) if k)
+    n_out_maps = sum(
+        1
+        for k in (
+            return_amplitude,
+            return_scales,
+            return_phase,
+            return_z_score,
+            return_lock_in,
+            bool(return_lock_in and return_lock_in_phase),
+        )
+        if k
+    )
     out_bytes = (
         float(max(1, (T + t_st - 1) // t_st) * C * max(1, int(num_filter_banks)) * X * Y)
         * scale_sq
@@ -171,6 +208,12 @@ def generate_cwt_features_widget(
             channel_returns.append("phase")
         if return_z_score:
             channel_returns.append("z_score")
+        if return_lock_in:
+            channel_returns.append("lock_in")
+            if return_lock_in_phase:
+                channel_returns.append("lock_in_phase")
+        if not channel_returns:
+            channel_returns.append("amp")
         channel_outputs[c] = channel_returns
 
     blocks_val = (
@@ -235,6 +278,8 @@ def generate_cwt_features_widget(
                 sampling=sampling,
                 wavelet=wavelet,
                 nv=nv,
+                phase_mode=str(lock_in_phase_mode),
+                lock_in_smooth_frames=int(lock_in_smooth_frames),
             )
             if isinstance(results, dict):
                 attrs = dict(results.get("_attrs") or {})
@@ -381,6 +426,14 @@ def _sync_cwt_band_ui(source: str = "init") -> None:
         w._syncing_band = False
 
 
+def _sync_cwt_lock_in_ui(*_) -> None:
+    w = generate_cwt_features_widget
+    show_li = bool(w.return_lock_in.value)
+    for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):
+        sub.visible = show_li
+        sub.enabled = show_li
+
+
 generate_cwt_features_widget.sync_band_ui = _sync_cwt_band_ui
 generate_cwt_features_widget.use_mhz_band.changed.connect(lambda *_: _sync_cwt_band_ui("toggle"))
 generate_cwt_features_widget.min_freq_mhz.changed.connect(lambda *_: _sync_cwt_band_ui("freq"))
@@ -388,4 +441,6 @@ generate_cwt_features_widget.max_freq_mhz.changed.connect(lambda *_: _sync_cwt_b
 generate_cwt_features_widget.min_scale.changed.connect(lambda *_: _sync_cwt_band_ui("scale"))
 generate_cwt_features_widget.max_scale.changed.connect(lambda *_: _sync_cwt_band_ui("scale"))
 generate_cwt_features_widget.temporal_stride.changed.connect(lambda *_: _sync_cwt_band_ui("stride"))
+generate_cwt_features_widget.return_lock_in.changed.connect(_sync_cwt_lock_in_ui)
 _sync_cwt_band_ui("init")
+_sync_cwt_lock_in_ui()

@@ -43,6 +43,28 @@ from cellstream.stft.utils import generate_stft_image_cellstreams
         "max": 1.0,
         "tooltip": "Spatial XY scale factor before STFT (1.0 = full resolution, 0.5 = half XY)",
     },
+    return_lock_in={
+        "label": "return lock-in",
+        "tooltip": "Carrier-locked phase-sensitive demodulation (rejects out-of-phase shot noise for subtle reporters)",
+    },
+    lock_in_phase_mode={
+        "label": "lock-in mode",
+        "choices": ["dual_phase", "in_phase", "anti_phase"],
+        "tooltip": "dual_phase (recommended): 0-180 deg lag-invariant R_tau; in_phase: +X synchronous; anti_phase: -X inverse",
+        "visible": False,
+    },
+    lock_in_smooth_frames={
+        "label": "lock-in smooth (frames)",
+        "min": 1,
+        "max": 65,
+        "tooltip": "Temporal smoothing window (STFT frames) applied to (X, Y) before lock-in magnitude (1 = instantaneous)",
+        "visible": False,
+    },
+    return_lock_in_phase={
+        "label": "return lock-in phase",
+        "tooltip": "Also output companion lock-in phase lag movie theta_tau in (-pi, pi] radians",
+        "visible": False,
+    },
 )
 def stft_gui_widget(
     use_mhz_band: bool = True,
@@ -63,6 +85,10 @@ def stft_gui_widget(
     return_freq_mhz: bool = True,
     return_phase: bool = False,
     return_z_score: bool = True,
+    return_lock_in: bool = False,
+    lock_in_phase_mode: str = "dual_phase",
+    lock_in_smooth_frames: int = 3,
+    return_lock_in_phase: bool = False,
 ):
     """Launch a background `@thread_worker` running `generate_stft_image_cellstreams`."""
     viewer = current_viewer()
@@ -99,7 +125,18 @@ def stft_gui_widget(
     T = int(raw_data.shape[0])
     C = 1 if int(raw_data.ndim) == 3 else int(raw_data.shape[1])
     T_est = max(1, (T // max(1, int(hop_length))) + 1)
-    n_out_maps = sum(1 for k in (return_amplitude, return_freq_mhz, return_phase, return_z_score) if k)
+    n_out_maps = sum(
+        1
+        for k in (
+            return_amplitude,
+            return_freq_mhz,
+            return_phase,
+            return_z_score,
+            return_lock_in,
+            bool(return_lock_in and return_lock_in_phase),
+        )
+        if k
+    )
     out_bytes = (
         float(T_est * C * int(raw_data.shape[-2]) * int(raw_data.shape[-1]))
         * scale_sq
@@ -152,6 +189,10 @@ def stft_gui_widget(
         ch_returns.append("phase")
     if return_z_score:
         ch_returns.append("z_score")
+    if return_lock_in:
+        ch_returns.append("lock_in")
+        if return_lock_in_phase:
+            ch_returns.append("lock_in_phase")
     if not ch_returns:
         ch_returns = ["amp", "freq"]
     channel_outputs = {c: list(ch_returns) for c in range(C)}
@@ -218,6 +259,8 @@ def stft_gui_widget(
                 carrier_channel=car_ch,
                 channel_outputs=channel_outputs,
                 sampling=sampling,
+                phase_mode=str(lock_in_phase_mode),
+                lock_in_smooth_frames=int(lock_in_smooth_frames),
             )
             if isinstance(res, dict):
                 attrs = dict(res.get("_attrs") or {})
@@ -339,6 +382,14 @@ def _sync_stft_band_ui(source: str = "init") -> None:
         w._syncing_band = False
 
 
+def _sync_stft_lock_in_ui(*_) -> None:
+    w = stft_gui_widget
+    show_li = bool(w.return_lock_in.value)
+    for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):
+        sub.visible = show_li
+        sub.enabled = show_li
+
+
 stft_gui_widget.sync_band_ui = _sync_stft_band_ui
 stft_gui_widget.use_mhz_band.changed.connect(lambda *_: _sync_stft_band_ui("toggle"))
 stft_gui_widget.min_freq_mhz.changed.connect(lambda *_: _sync_stft_band_ui("freq"))
@@ -346,4 +397,6 @@ stft_gui_widget.max_freq_mhz.changed.connect(lambda *_: _sync_stft_band_ui("freq
 stft_gui_widget.min_bin.changed.connect(lambda *_: _sync_stft_band_ui("bin"))
 stft_gui_widget.max_bin.changed.connect(lambda *_: _sync_stft_band_ui("bin"))
 stft_gui_widget.n_fft.changed.connect(lambda *_: _sync_stft_band_ui("n_fft"))
+stft_gui_widget.return_lock_in.changed.connect(_sync_stft_lock_in_ui)
 _sync_stft_band_ui("init")
+_sync_stft_lock_in_ui()

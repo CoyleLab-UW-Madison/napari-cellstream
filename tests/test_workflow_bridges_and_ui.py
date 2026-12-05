@@ -576,4 +576,63 @@ def test_hardware_telemetry_footer_cuda_mps_cpu_and_no_popup():
         sw.close()
 
 
+def test_cwt_and_stft_progressive_disclosure_lock_in_ui():
+    from napari._qt.qt_event_loop import get_qapp
+    import napari_cellstream._plugin as plugin_mod
+    from cellstream.cwt.utils import generate_cwt_image_cellstreams
+
+    app = get_qapp()
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+
+    sw = plugin_mod.make_spectral_widget(vm)
+    try:
+        sw.show()
+        sw.cwt_group.setChecked(True)
+        sw.stft_group.setChecked(True)
+        for w in (sw.cwt_gui, sw.stft_gui):
+            w.return_lock_in.value = False
+            app.processEvents()
+            assert w.lock_in_phase_mode.visible is False
+            assert w.lock_in_smooth_frames.visible is False
+            assert w.return_lock_in_phase.visible is False
+            assert w.lock_in_phase_mode.enabled is False
+
+            w.return_lock_in.value = True
+            app.processEvents()
+            assert w.lock_in_phase_mode.visible is True
+            assert w.lock_in_smooth_frames.visible is True
+            assert w.return_lock_in_phase.visible is True
+            assert w.lock_in_phase_mode.enabled is True
+
+            w.return_lock_in.value = False
+            app.processEvents()
+            assert w.lock_in_phase_mode.visible is False
+            assert w.lock_in_phase_mode.enabled is False
+
+        # Verify _process_cwt_result adds lock_in & twilight lock_in_phase layers cleanly
+        t_ax = np.linspace(0, 2 * np.pi * 4, 48, dtype=np.float32)
+        ch0 = np.broadcast_to(np.cos(t_ax)[:, None, None], (48, 8, 8)).copy()
+        ch1 = np.broadcast_to(np.cos(t_ax + 0.6)[:, None, None], (48, 8, 8)).copy()
+        mov = np.stack([ch0, ch1], axis=1)
+        res = generate_cwt_image_cellstreams(
+            mov,
+            min_scale=10,
+            max_scale=90,
+            blocks=1,
+            normalize_histogram=False,
+            carrier_channel=0,
+            channel_outputs={0: ["amp", "lock_in", "lock_in_phase"], 1: ["amp", "lock_in", "lock_in_phase"]},
+        )
+        sw._process_cwt_result(res)
+        layer_names = [lyr.name for lyr in vm.layers]
+        assert "lock_in" in layer_names
+        assert "lock_in_phase" in layer_names
+        assert vm.layers["lock_in_phase"].colormap.name == "twilight"
+    finally:
+        sw.close()
+
+
+
 

@@ -1378,12 +1378,14 @@ class SpectralWidget(QWidget):
                 scale_arg = [t_stride, 1.0, 1.0, 1.0]
             else:
                 scale_arg = [t_stride, 1.0, 1.0, 1.0, 1.0]
-            self.viewer.add_image(
-                stacked,
-                name=f"{feature}",
-                scale=scale_arg,
-                metadata={"source": "cwt", "feature": feature, "acquisition": cwt_acq},
-            )
+            add_cwt_kw = {
+                "name": f"{feature}",
+                "scale": scale_arg,
+                "metadata": {"source": "cwt", "feature": feature, "acquisition": cwt_acq},
+            }
+            if feature in ("phase", "lock_in_phase", "phase_difference"):
+                add_cwt_kw["colormap"] = "twilight"
+            self.viewer.add_image(stacked, **add_cwt_kw)
 
     def handle_stft_result(self, results):
         if results is None:
@@ -1439,6 +1441,8 @@ class SpectralWidget(QWidget):
             }
             if feature == "freq":
                 add_kw["colormap"] = "turbo"
+            elif feature in ("phase", "lock_in_phase", "phase_difference"):
+                add_kw["colormap"] = "twilight"
             self.viewer.add_image(stacked, **add_kw)
 
     ### Image Tools unified handler
