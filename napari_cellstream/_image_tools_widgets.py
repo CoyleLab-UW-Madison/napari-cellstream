@@ -1070,3 +1070,243 @@ def phase_features_widget(
     worker = _flow_worker()
     _add_cancel_button(phase_features_widget, worker, pbar)
     return worker
+
+
+def _parse_auto_float(val: str, default: str = "auto"):
+    s = str(val).strip().lower()
+    if not s or s == "auto":
+        return default
+    return float(s)
+
+
+def _parse_auto_int(val: str, default: str = "auto"):
+    s = str(val).strip().lower()
+    if not s or s == "auto":
+        return default
+    return int(round(float(s)))
+
+
+# 12. 2D FM-Barcode Auto-Segmentation & Single-Cell Extraction Tool
+@magicgui(
+    call_button="Auto-Segment FM Barcodes",
+    carrier_channel={
+        "min": 0,
+        "max": 16,
+        "tooltip": "Oscillatory carrier channel index (e.g., MinD) used to compute FM barcodes",
+    },
+    min_freq_mhz={
+        "min": 0.0,
+        "max": 5000.0,
+        "step": 1.0,
+        "tooltip": "Lower frequency bound in mHz (0 = auto; synced via 'Sync Band -> Transforms')",
+    },
+    max_freq_mhz={
+        "min": 0.0,
+        "max": 5000.0,
+        "step": 1.0,
+        "tooltip": "Upper frequency bound in mHz (0 = auto up to Nyquist; synced via 'Sync Band -> Transforms')",
+    },
+    z_thresh={
+        "tooltip": "Spectral SNR gate ('auto' uses Rayleigh CFAR, or enter a number like 4.5)",
+    },
+    freq_cliff_mhz={
+        "tooltip": "Intercellular frequency cliff in mHz ('auto' scales with dt & T, or enter e.g. 2.0)",
+    },
+    min_area_px={
+        "tooltip": "Minimum segmented cell area in px ('auto' adapts to object scale, or enter e.g. 20)",
+    },
+    min_object_radius_px={
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.5,
+        "tooltip": "Optional minimum inscribed radius in px (>0 suppresses thin neurites/speckles, e.g. 3.0)",
+    },
+    fill_holes={
+        "tooltip": "Fill enclosed non-oscillating hollow nuclei inside segmented cells",
+    },
+    extract_cell_stats={
+        "tooltip": "Compute per-cell FM frequency, SNR, amplitude, and mean intensity table in Results History",
+    },
+)
+def fm_segment_2d_widget(
+    carrier_channel: int = 0,
+    min_freq_mhz: float = 0.0,
+    max_freq_mhz: float = 0.0,
+    z_thresh: str = "auto",
+    freq_cliff_mhz: str = "auto",
+    min_area_px: str = "auto",
+    min_object_radius_px: float = 0.0,
+    fill_holes: bool = True,
+    extract_cell_stats: bool = True,
+    use_gpu: bool = True,
+):
+    """Automatically segment oscillating cells in 2D from FM barcodes without Cellpose."""
+    viewer = current_viewer()
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
+    layer = viewer.layers.selection.active
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
+
+    raw_data = layer.data
+    layer_name = str(layer.name)
+    layer_meta = dict(getattr(layer, "metadata", None) or {})
+    acq = dict(layer_meta.get("acquisition") or {})
+    dt_s = float(acq.get("dt_s") or 1.0)
+    vx = acq.get("voxel_um") if isinstance(acq.get("voxel_um"), dict) else {}
+    px_um = float(vx["x"]) if vx.get("x") else None
+    scale_2d = tuple(float(v) for v in layer.scale[-2:]) if getattr(layer, "scale", None) is not None else None
+    translate_2d = tuple(float(v) for v in layer.translate[-2:]) if getattr(layer, "translate", None) is not None else None
+
+    fm_segment_2d_widget._abort_flag = False
+    pbar, emitter, MockTqdm = _setup_progress(fm_segment_2d_widget, "Auto-Segmenting FM Barcodes...")
+
+    @thread_worker
+    def _fm_seg_worker():
+        import matplotlib.pyplot as plt
+        import pandas as pd
+        import cellstream.spectral as cs_spec
+        from cellstream.compartments import segment_fm_barcodes
+        from cellstream.utils import normalize_dims
+
+        orig_tqdm = getattr(cs_spec, "tqdm", None)
+        cs_spec.tqdm = MockTqdm
+        try:
+            img = layer_data_to_float_tensor(raw_data)
+            img4 = normalize_dims(img, 1, z_policy="max")
+            T_len, C_len, H, W = img4.shape
+            car_ch = min(max(0, int(carrier_channel)), C_len - 1)
+            dev_str = str(get_compute_device(use_gpu=bool(use_gpu)))
+
+            f_lo = float(min_freq_mhz) if float(min_freq_mhz) > 0.0 else None
+            f_hi = float(max_freq_mhz) if float(max_freq_mhz) > 0.0 else None
+            z_arg = _parse_auto_float(z_thresh, "auto")
+            cliff_arg = _parse_auto_float(freq_cliff_mhz, "auto")
+            area_arg = _parse_auto_int(min_area_px, "auto")
+
+            masks, feat = segment_fm_barcodes(
+                img4,
+                carrier_channel=car_ch,
+                dt_s=dt_s,
+                min_freq_mhz=f_lo,
+                max_freq_mhz=f_hi,
+                pixel_um=px_um,
+                z_thresh=z_arg,
+                freq_cliff_mhz=cliff_arg,
+                min_area_px=area_arg,
+                min_object_radius_px=float(min_object_radius_px),
+                fill_holes=bool(fill_holes),
+                acquisition_metadata=acq,
+                device=dev_str,
+                return_features=True,
+            )
+
+            f_map = np.asarray(feat["freq_mhz"], dtype=np.float32)
+            z_map = np.asarray(feat["z_score"], dtype=np.float32)
+            a_map = np.asarray(feat["amp_phys"], dtype=np.float32)
+            info = dict(feat.get("info") or {})
+            z_thr_eff = float(info.get("z_thresh") or 4.5)
+
+            # Render vivid RGB FM barcode preview (turbo hue = freq_mhz, brightness = spectral SNR)
+            active_px = np.isfinite(f_map) & np.isfinite(z_map) & (z_map >= z_thr_eff)
+            if np.any(active_px):
+                vmin = float(np.percentile(f_map[active_px], 5.0))
+                vmax = float(np.percentile(f_map[active_px], 95.0))
+                if vmax <= vmin + 1.0:
+                    vmin = float(info.get("min_freq_mhz") or 5.0)
+                    vmax = float(info.get("max_freq_mhz") or max(vmin + 10.0, 65.0))
+                z_hi = max(z_thr_eff + 2.0, float(np.percentile(z_map[active_px], 95.0)))
+            else:
+                vmin = float(info.get("min_freq_mhz") or 5.0)
+                vmax = float(info.get("max_freq_mhz") or 65.0)
+                z_hi = z_thr_eff + 3.0
+            z_lo = max(1.0, z_thr_eff - 1.5)
+            f_norm = np.clip((f_map - vmin) / max(vmax - vmin, 1e-6), 0.0, 1.0)
+            alpha = np.clip((z_map - z_lo) / max(z_hi - z_lo, 1e-6), 0.0, 1.0)[..., None]
+            fm_rgb = np.clip(plt.cm.turbo(f_norm)[..., :3] * alpha * 255.0, 0, 255).astype(np.uint8)
+
+            cells_df = None
+            if extract_cell_stats:
+                mean_c = img4.float().mean(dim=0).detach().cpu().numpy()  # (C, H, W)
+                dphi_all = None
+                if C_len > 1 and int(masks.max()) > 0:
+                    voc_all = cs_spec.generate_vocoder_features(
+                        img4,
+                        dt_s=dt_s,
+                        min_freq_mhz=float(info.get("min_freq_mhz") or 5.0),
+                        max_freq_mhz=float(info.get("max_freq_mhz") or (0.48 * 1000.0 / dt_s)),
+                        carrier_channel=car_ch,
+                        device=dev_str,
+                    )
+                    dphi_all = voc_all["dphi_deg"].detach().cpu().numpy()
+
+                rows = []
+                for cid in sorted(int(x) for x in np.unique(masks) if int(x) > 0):
+                    m = masks == cid
+                    ys, xs = np.where(m)
+                    osc_m = m & (z_map >= z_thr_eff) & np.isfinite(f_map)
+                    if not np.any(osc_m):
+                        osc_m = m & np.isfinite(f_map)
+                    row = {
+                        "cell_id": cid,
+                        "area_px": int(m.sum()),
+                        "centroid_y": float(ys.mean()),
+                        "centroid_x": float(xs.mean()),
+                        "freq_mhz_mean": float(np.nanmedian(f_map[osc_m])) if np.any(osc_m) else np.nan,
+                        "z_score_mean": float(np.nanmedian(z_map[m])),
+                        "amp_phys_mean": float(np.nanmedian(a_map[osc_m])) if np.any(osc_m) else np.nan,
+                    }
+                    for ci in range(C_len):
+                        row[f"ch{ci}_mean"] = float(np.nanmean(mean_c[ci][m]))
+                        if dphi_all is not None and ci != car_ch:
+                            row[f"ch{ci}_dphi_deg"] = float(np.nanmedian(dphi_all[ci][osc_m])) if np.any(osc_m) else np.nan
+                    rows.append(row)
+                cells_df = pd.DataFrame(rows)
+
+            attrs = {
+                "job_type": "fm_segment",
+                "acquisition": acq,
+                "carrier_channel": car_ch,
+                "min_freq_mhz": info.get("min_freq_mhz"),
+                "max_freq_mhz": info.get("max_freq_mhz"),
+                "z_thresh": z_arg,
+                "freq_cliff_mhz": cliff_arg,
+                "min_area_px": area_arg,
+                "min_object_radius_px": float(min_object_radius_px),
+                "fill_holes": bool(fill_holes),
+                "use_gpu": bool(use_gpu),
+                "resolved_info": info,
+            }
+            result_dict = {
+                "masks": masks,
+                "freq_mhz": f_map,
+                "z_score": z_map,
+                "amp_phys": a_map,
+                "_attrs": attrs,
+            }
+            if cells_df is not None:
+                result_dict["cells_df"] = cells_df
+
+            return {
+                "action": "add_fm_segment_result",
+                "layer_name": layer_name,
+                "masks": masks,
+                "fm_rgb": fm_rgb,
+                "freq_mhz": f_map,
+                "z_score": z_map,
+                "cells_df": cells_df,
+                "info": info,
+                "acq_meta": acq,
+                "scale": scale_2d,
+                "translate": translate_2d,
+                "result_dict": result_dict,
+            }
+        finally:
+            if orig_tqdm is not None:
+                cs_spec.tqdm = orig_tqdm
+            if getattr(fm_segment_2d_widget, "_abort_flag", False):
+                empty_device_cache()
+
+    worker = _fm_seg_worker()
+    _add_cancel_button(fm_segment_2d_widget, worker, pbar)
+    return worker

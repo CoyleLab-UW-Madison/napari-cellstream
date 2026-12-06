@@ -44,6 +44,7 @@ from ._3d_tools_widgets import ALL_3D_TOOLS, set_viewer_5d_cache, set_viewer_voc
 from ._image_tools_widgets import (
     downsample_gui_widget,
     false_color_widget,
+    fm_segment_2d_widget,
     hilbert_transform_widget,
     fir_filter_widget,
     image_registration_widget,
@@ -101,6 +102,8 @@ def build_pipeline_toml_for_result(
             job_type = "cwt"
         elif rn_low.startswith("fft_result"):
             job_type = "fft"
+        elif rn_low.startswith("fm_auto_segment"):
+            job_type = "fm_segment"
         elif rn_low.startswith("scout_result"):
             job_type = "windowed_vocoder"
         elif rn_low.startswith("vocoder_3d") or rn_low.startswith("reg3d"):
@@ -131,6 +134,36 @@ def build_pipeline_toml_for_result(
             "",
         ]
     )
+
+    if job_type == "fm_segment":
+        f_min = attrs.get("min_freq_mhz")
+        f_max = attrs.get("max_freq_mhz")
+        z_t = attrs.get("z_thresh", "auto")
+        f_cl = attrs.get("freq_cliff_mhz", "auto")
+        min_a = attrs.get("min_area_px", "auto")
+        min_r = float(attrs.get("min_object_radius_px", 0.0) or 0.0)
+        fill_h = bool(attrs.get("fill_holes", True))
+        lines.extend(
+            [
+                "[[jobs]]",
+                'name = "fm_auto_segment_fft"',
+                'type = "fft"',
+                'auto_segment = "isofreq"',
+                "save_auto_masks = true",
+                f"z_thresh = {_toml_quote(z_t) if isinstance(z_t, str) else z_t}",
+                f"freq_cliff_mhz = {_toml_quote(f_cl) if isinstance(f_cl, str) else f_cl}",
+                f"min_area_px = {_toml_quote(min_a) if isinstance(min_a, str) else min_a}",
+                f"fill_holes = {'true' if fill_h else 'false'}",
+            ]
+        )
+        if f_min is not None and float(f_min) > 0:
+            lines.append(f"min_freq_mhz = {float(f_min)}")
+        if f_max is not None and float(f_max) > 0:
+            lines.append(f"max_freq_mhz = {float(f_max)}")
+        if min_r > 0:
+            lines.append(f"min_object_radius_px = {min_r}")
+        lines.append("")
+        return "\n".join(lines)
 
     if job_type == "volumetric_3d":
         f_min = float(attrs.get("min_freq_mhz", 15.0))
@@ -309,6 +342,7 @@ class SpectralWidget(QWidget):
         self.cwt_count = 0
         self.stft_count = 0
         self.fft_count = 0
+        self.fm_seg_count = 0
         self.reg3d_count = 0
         self.vocoder3d_count = 0
         self.results_dict = {}
@@ -538,6 +572,7 @@ class SpectralWidget(QWidget):
         self.image_tools_combo.addItems([
             "Downsample Image", 
             "False-Color Spectra", 
+            "FM Auto-Segment (2D)",
             "Hilbert Transform",
             "FIR Filter",
             "Image Registration",
@@ -553,6 +588,7 @@ class SpectralWidget(QWidget):
         for w in [
             downsample_gui_widget.native,
             false_color_widget.native,
+            fm_segment_2d_widget.native,
             hilbert_transform_widget.native,
             fir_filter_widget.native,
             image_registration_widget.native,
@@ -582,9 +618,11 @@ class SpectralWidget(QWidget):
             else:
                 self.handle_image_tool_result(result, tool_name)
                 
+        self.fm_segment_gui = fm_segment_2d_widget
         _tool_widgets = [
             (downsample_gui_widget, "Downsampled"),
             (false_color_widget, "False Colored"),
+            (fm_segment_2d_widget, "FM Auto-Segment"),
             (hilbert_transform_widget, "Hilbert Transform"),
             (fir_filter_widget, "FIR Filter"),
             (image_registration_widget, "Registered Image"),
@@ -594,10 +632,11 @@ class SpectralWidget(QWidget):
             (temporal_convolution_widget, "Temporal Convolution"),
             (phase_features_widget, "Phase Features"),
         ]
-        if hasattr(image_registration_widget, "use_gpu"):
-            image_registration_widget.use_gpu.value = self.use_gpu
-            if not self._has_gpu_hardware:
-                image_registration_widget.use_gpu.enabled = False
+        for _gpu_w in (image_registration_widget, fm_segment_2d_widget):
+            if hasattr(_gpu_w, "use_gpu"):
+                _gpu_w.use_gpu.value = self.use_gpu
+                if not self._has_gpu_hardware:
+                    _gpu_w.use_gpu.enabled = False
         for widget, name in _tool_widgets:
             try:
                 widget.called.disconnect()
@@ -1552,6 +1591,49 @@ class SpectralWidget(QWidget):
             self.results_tree.setCurrentItem(reg_item)
             return
 
+        if isinstance(result, dict) and result.get('action') == 'add_fm_segment_result':
+            self.fm_seg_count += 1
+            rdict = result['result_dict']
+            info = result.get('info') or {}
+            n_obj = int(info.get('n_objects', int(np.max(result['masks'])))) if result.get('masks') is not None else 0
+            root_name = f"FM_Auto_Segment_{self.fm_seg_count} ({n_obj} cells)"
+            root_item = QTreeWidgetItem(self.results_tree)
+            root_item.setText(0, root_name)
+            root_item.setText(1, f"Dict ({sum(1 for k in rdict if k != '_attrs')} items)")
+            self.populate_tree(root_item, rdict)
+            self.results_dict[id(root_item)] = rdict
+            root_item.setExpanded(True)
+            self.results_tree.setCurrentItem(root_item)
+
+            base_meta = {
+                'acquisition': result.get('acq_meta') or {},
+                'source': 'fm_auto_segment_2d',
+                'fm_info': info,
+            }
+            lyr_kw = {'metadata': dict(base_meta)}
+            if result.get('scale') is not None:
+                lyr_kw['scale'] = result['scale']
+            if result.get('translate') is not None:
+                lyr_kw['translate'] = result['translate']
+
+            if result.get('fm_rgb') is not None:
+                self.viewer.add_image(
+                    result['fm_rgb'],
+                    name=f"FM_Barcode_RGB_{self.fm_seg_count}",
+                    rgb=True,
+                    **lyr_kw,
+                )
+            if result.get('masks') is not None:
+                self.viewer.add_labels(
+                    result['masks'],
+                    name=f"FM_Auto_Masks_{self.fm_seg_count}",
+                    **lyr_kw,
+                )
+            self.status_label.setText(
+                f"FM Auto-Segment: {n_obj} cells (z>={info.get('z_thresh', 'auto')}, cliff={info.get('freq_cliff_mhz', 'auto')} mHz)"
+            )
+            return
+
         if isinstance(result, dict) and result.get('action') == 'add_vocoder3d_result':
             vdict = result['vocoder_dict']
             self.vocoder3d_count += 1
@@ -2180,7 +2262,14 @@ class SpectralWidget(QWidget):
             except Exception as exc:
                 logger.debug(f"Scale conversion skipped during Sync Band: {exc}")
 
-        self.status_label.setText(f"Synced band {lo_mhz:.1f}–{hi_mhz:.1f} mHz -> FFT / CWT / STFT")
+        # 4. Update 2D FM Auto-Segment frequency bounds
+        if hasattr(self, "fm_segment_gui"):
+            if hasattr(self.fm_segment_gui, "min_freq_mhz"):
+                self.fm_segment_gui.min_freq_mhz.value = lo_mhz
+            if hasattr(self.fm_segment_gui, "max_freq_mhz"):
+                self.fm_segment_gui.max_freq_mhz.value = hi_mhz
+
+        self.status_label.setText(f"Synced band {lo_mhz:.1f}–{hi_mhz:.1f} mHz -> FFT / CWT / STFT / FM Segment")
         return (lo_mhz, hi_mhz)
 
     def refresh_plots(self):

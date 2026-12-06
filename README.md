@@ -10,7 +10,7 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 - **Unified `Open Movie` Bar (`Auto | In-Memory | Lazy Stream | 3D / SPIM`) + `dt (s)` chip:** Load Nikon `.nd2`, `.tif`/`.tiff`, Zarr v2/v3 `.zarr` stores, multi-hour OME-TIFF streams, and 3D Flamingo SPIM timepoint folders from one loader bar, and adjust frame interval `dt (s)` live when acquisition metadata is missing or overridden.
 - **Z-Stack Policies & Memory Budgeting:** Configurable Z-stack handling (`max`, `mean`, `focus_weighted`, `keep`), memory strategy planning (`cellstream.metadata.plan_memory_strategy`), and automatic spatial/temporal downsampling prompts before loading oversized stacks.
 - **Physical Voxel Scaling & `mHz` Axes:** Automatically propagates `AcquisitionMetadata` (`dt_s`, `fs_hz`, `voxel_um`) onto 3D, 4D, and 5D napari layers so **Pixel Inspector** (`Shift + Click`) reports Time Domain, FFT (`mHz`), and Wavelet Scalograms in physical units.
-- **`Sync Band -> Transforms`:** Pushes an inspected pixel's frequency band directly into FFT (`max_freq_mhz`), CWT (`use_mhz_band`, `min_freq_mhz`–`max_freq_mhz`), and STFT parameters without manual bin/scale arithmetic.
+- **`Sync Band -> Transforms`:** Pushes an inspected pixel's frequency band directly into FFT (`max_freq_mhz`), CWT (`use_mhz_band`, `min_freq_mhz`–`max_freq_mhz`), STFT, and **FM Auto-Segment (2D)** parameters without manual bin/scale arithmetic.
 - **Customizable Wavelets:** Supports GMW (`gamma`, `beta`), Morlet (`mu`), Bump, and additional wavelet families with interactive parameter controls.
 
 ### 2. Spectral Feature Generation (FFT, CWT & STFT)
@@ -24,7 +24,7 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 - **Live Hardware & Memory Telemetry Footer:** Compact bottom status bar indicating active compute acceleration (`CUDA`, Apple Silicon `MPS`, or `CPU`), live `VRAM`/`MPS`/`RAM` usage, one-click GPU/CPU mode switching, and `Free Cache`.
 
 ### 3. Image Toolbox, 3D Tools & Long Movie Tabs
-- **Image Toolbox:** GPU/MPS/CPU-accelerated **Phase Features** (analytical phase, topological defects, velocity vectors, streamlines, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR Filter**, **Image Registration** (`WAVE_SAFE` DoG phase correlation & `StackReg` modes), **Hann Filter**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
+- **Image Toolbox:** GPU/MPS/CPU-accelerated **FM Auto-Segment (2D)** (mask-free oscillating-cell auto-segmentation into editable `FM_Auto_Masks` `Labels` + `FM_Barcode_RGB` + per-cell summary tables & `.toml` export), **Phase Features** (analytical phase, topological defects, velocity vectors, streamlines, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR Filter**, **Image Registration** (`WAVE_SAFE` DoG phase correlation & `StackReg` modes), **Hann Filter**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
 - **3D Tools:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode**, **3D Raycast & Turntable** (`cutaway_turntable`, `smoked_glass`), and **3D Cutaway Wave Playback** inside a live volume cutout.
 - **Long Movie:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **FM Ridge & Flash Tracker**.
 

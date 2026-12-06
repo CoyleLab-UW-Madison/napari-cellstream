@@ -634,5 +634,136 @@ def test_cwt_and_stft_progressive_disclosure_lock_in_ui():
         sw.close()
 
 
+def test_fm_auto_segment_2d_widget_sync_layers_and_toml_execution(tmp_path):
+    from napari._qt.qt_event_loop import get_qapp
+    from napari.layers import Labels
+    from cellstream.runner import load_job_config, resolve_job_params, run_job
+
+    app = get_qapp()
+
+    # Build a synthetic 2-channel 4D movie with two touching cells at distinct FM frequencies (25 vs 45 mHz)
+    T, H, W, dt_s = 120, 40, 40, 2.0
+    t = np.arange(T, dtype=np.float32) * dt_s
+    yy, xx = np.meshgrid(np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="ij")
+    c1 = ((yy - 20.0) ** 2 + (xx - 13.0) ** 2) <= 6.5**2
+    c2 = ((yy - 20.0) ** 2 + (xx - 26.0) ** 2) <= 6.5**2
+    rng = np.random.default_rng(7)
+    ch0 = np.full((T, H, W), 200.0, dtype=np.float32) + rng.normal(0.0, 2.0, size=(T, H, W)).astype(np.float32)
+    ch1 = np.full((T, H, W), 180.0, dtype=np.float32) + rng.normal(0.0, 2.0, size=(T, H, W)).astype(np.float32)
+    ch0[:, c1] += 55.0 * np.sin(2.0 * np.pi * 0.025 * t)[:, None]
+    ch1[:, c1] += 40.0 * np.cos(2.0 * np.pi * 0.025 * t)[:, None]
+    ch0[:, c2] += 55.0 * np.sin(2.0 * np.pi * 0.045 * t)[:, None]
+    ch1[:, c2] += 40.0 * np.sin(2.0 * np.pi * 0.045 * t)[:, None]
+    arr = np.clip(np.stack([ch0, ch1], axis=1), 0, 65535).astype(np.uint16)
+
+    tif_fm = tmp_path / "two_touching_fm.ome.tif"
+    tifffile.imwrite(
+        str(tif_fm),
+        arr,
+        ome=True,
+        metadata={
+            "axes": "TCYX",
+            "TimeIncrement": float(dt_s),
+            "TimeIncrementUnit": "s",
+            "PhysicalSizeX": 1.0,
+            "PhysicalSizeXUnit": "um",
+            "PhysicalSizeY": 1.0,
+            "PhysicalSizeYUnit": "um",
+        },
+    )
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+    tools_mod.current_viewer = lambda: vm
+    fft_mod.current_viewer = lambda: vm
+    cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        assert "FM Auto-Segment (2D)" in [
+            sw.image_tools_combo.itemText(i) for i in range(sw.image_tools_combo.count())
+        ]
+        lyr = sw.open_smart_movie(str(tif_fm), mode="Auto")
+        vm.layers.selection.active = lyr
+
+        # Sync Band -> Transforms populates fm_segment_gui band bounds
+        sw.last_layer = lyr
+        sw.last_x = 13
+        sw.last_y = 20
+        sw.process_pixel(lyr, 13, 20)
+        sw._axes[1, 0].set_xlim(15.0, 60.0)
+        band = sw.sync_band_to_widgets()
+        assert band is not None
+        assert abs(float(sw.fm_segment_gui.min_freq_mhz.value) - band[0]) < 0.2
+        assert abs(float(sw.fm_segment_gui.max_freq_mhz.value) - band[1]) < 0.2
+
+        # Run 2D FM Auto-Segment widget
+        vm.layers.selection.active = lyr
+        sw.fm_segment_gui.carrier_channel.value = 0
+        sw.fm_segment_gui.z_thresh.value = "auto"
+        sw.fm_segment_gui.freq_cliff_mhz.value = "auto"
+        sw.fm_segment_gui.min_area_px.value = "auto"
+        sw.fm_segment_gui.extract_cell_stats.value = True
+        sw.fm_segment_gui.use_gpu.value = False
+        sw.fm_segment_gui()
+
+        _await_condition(
+            app,
+            lambda: any(l.name.startswith("FM_Auto_Masks") for l in vm.layers)
+            and any(l.name.startswith("FM_Barcode_RGB") for l in vm.layers),
+        )
+
+        mask_lyr = next(l for l in vm.layers if l.name.startswith("FM_Auto_Masks"))
+        rgb_lyr = next(l for l in vm.layers if l.name.startswith("FM_Barcode_RGB"))
+        assert isinstance(mask_lyr, Labels)
+        assert mask_lyr.data.shape == (H, W)
+        assert rgb_lyr.data.shape == (H, W, 3) and rgb_lyr.data.dtype == np.uint8
+
+        # Two touching cells must get distinct labels
+        lbl1 = int(mask_lyr.data[20, 13])
+        lbl2 = int(mask_lyr.data[20, 26])
+        assert lbl1 > 0 and lbl2 > 0 and lbl1 != lbl2
+        assert len(np.unique(mask_lyr.data)) - 1 == 2
+
+        # Results tree contains FM_Auto_Segment entry with cells_df
+        fm_item = None
+        for ti in range(sw.results_tree.topLevelItemCount()):
+            it = sw.results_tree.topLevelItem(ti)
+            if it.text(0).startswith("FM_Auto_Segment"):
+                fm_item = it
+                break
+        assert fm_item is not None
+        fm_rdata = sw.results_dict[id(fm_item)]
+        assert "cells_df" in fm_rdata
+        cells_df = fm_rdata["cells_df"]
+        assert len(cells_df) == 2
+        freqs_sorted = sorted(float(x) for x in cells_df["freq_mhz_mean"].values)
+        assert abs(freqs_sorted[0] - 25.0) < 2.0
+        assert abs(freqs_sorted[1] - 45.0) < 2.0
+        assert "ch1_dphi_deg" in cells_df.columns
+
+        # Export TOML and execute end-to-end via cellstream.runner (not just dry-run!)
+        toml_str = build_pipeline_toml_for_result(fm_item.text(0), fm_rdata, fallback_source_path=str(tif_fm))
+        out_dir = tmp_path / "fm_toml_out"
+        toml_str = toml_str.replace("./outputs/cellstream_pipeline", str(out_dir))
+        toml_path = tmp_path / "fm_export.toml"
+        toml_path.write_text(toml_str, encoding="utf-8")
+
+        cfg = load_job_config(toml_path)
+        defaults = cfg.get("defaults", {})
+        prev_out = None
+        for job in cfg["jobs"]:
+            jt, jm, rp = resolve_job_params(job, defaults, previous_output=prev_out)
+            prev_out = run_job(jt, jm, rp, dry_run=False)
+
+        assert (out_dir / "auto_masks" / f"{tif_fm.stem}_fm_masks.tif").exists()
+        assert any(out_dir.glob("fft_summary.*"))
+    finally:
+        sw.close()
+
+
+
 
 
