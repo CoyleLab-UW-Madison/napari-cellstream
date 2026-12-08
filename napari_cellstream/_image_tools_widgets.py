@@ -1124,8 +1124,62 @@ def _parse_auto_int(val: str, default: str = "auto"):
     fill_holes={
         "tooltip": "Fill enclosed non-oscillating hollow nuclei inside segmented cells",
     },
+    time_resolved={
+        "label": "Time-Resolved Masks (T, Y, X)",
+        "tooltip": "Run sliding-window FM segmentation across time and overlay masks directly on the active movie",
+    },
+    window_frames={
+        "label": "Window (frames, 0=auto)",
+        "min": 0,
+        "max": 10000,
+        "step": 10,
+        "tooltip": "Sliding spectral window length in frames (0 = auto ~T/4, min 24)",
+    },
+    step_frames={
+        "label": "Step (frames, 0=auto)",
+        "min": 0,
+        "max": 10000,
+        "step": 5,
+        "tooltip": "Hop size between consecutive windows in frames (0 = auto window/2)",
+    },
+    track_lap={
+        "label": "Track FM Barcodes (LAP)",
+        "tooltip": "Link per-window FM masks across time via Hungarian LAP (mask IoU + displacement + EMA Δf)",
+    },
+    max_disp_px={
+        "label": "LAP Max Disp (px)",
+        "min": 1.0,
+        "max": 500.0,
+        "step": 1.0,
+        "tooltip": "Maximum centroid displacement in pixels between adjacent windows",
+    },
+    max_df_mhz={
+        "label": "LAP Max Δf (mHz)",
+        "min": 0.2,
+        "max": 50.0,
+        "step": 0.5,
+        "tooltip": "Maximum carrier frequency jump in mHz allowed when linking a cell across windows",
+    },
+    max_gap_windows={
+        "label": "LAP Max Gap (win)",
+        "min": 0,
+        "max": 20,
+        "step": 1,
+        "tooltip": "Maximum number of consecutive missing windows bridged by gap closing",
+    },
+    min_track_windows={
+        "label": "LAP Min Windows",
+        "min": 1,
+        "max": 200,
+        "step": 1,
+        "tooltip": "Discard transient tracks appearing in fewer than this many windows",
+    },
+    coalesce_nodal_splits={
+        "label": "Coalesce Nodal Splits",
+        "tooltip": "Merge adjacent same-frequency fragments transiently split across a standing-wave nodal waist",
+    },
     extract_cell_stats={
-        "tooltip": "Compute per-cell FM frequency, SNR, amplitude, and mean intensity table in Results History",
+        "tooltip": "Compute per-cell (or per-track) summary table in Results History",
     },
 )
 def fm_segment_2d_widget(
@@ -1137,10 +1191,19 @@ def fm_segment_2d_widget(
     min_area_px: str = "auto",
     min_object_radius_px: float = 0.0,
     fill_holes: bool = True,
+    time_resolved: bool = False,
+    window_frames: int = 0,
+    step_frames: int = 0,
+    track_lap: bool = True,
+    max_disp_px: float = 25.0,
+    max_df_mhz: float = 3.5,
+    max_gap_windows: int = 2,
+    min_track_windows: int = 2,
+    coalesce_nodal_splits: bool = True,
     extract_cell_stats: bool = True,
     use_gpu: bool = True,
 ):
-    """Automatically segment oscillating cells in 2D from FM barcodes without Cellpose."""
+    """Automatically segment oscillating cells in 2D (static or time-resolved with optional LAP tracking) from FM barcodes."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -1149,24 +1212,43 @@ def fm_segment_2d_widget(
         raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
+    src_ndim = int(getattr(raw_data, "ndim", np.ndim(raw_data)))
     layer_name = str(layer.name)
     layer_meta = dict(getattr(layer, "metadata", None) or {})
     acq = dict(layer_meta.get("acquisition") or {})
     dt_s = float(acq.get("dt_s") or 1.0)
     vx = acq.get("voxel_um") if isinstance(acq.get("voxel_um"), dict) else {}
     px_um = float(vx["x"]) if vx.get("x") else None
-    scale_2d = tuple(float(v) for v in layer.scale[-2:]) if getattr(layer, "scale", None) is not None else None
-    translate_2d = tuple(float(v) for v in layer.translate[-2:]) if getattr(layer, "translate", None) is not None else None
+    full_scale = tuple(float(v) for v in layer.scale) if getattr(layer, "scale", None) is not None else None
+    full_translate = tuple(float(v) for v in layer.translate) if getattr(layer, "translate", None) is not None else None
+    scale_2d = tuple(float(v) for v in layer.scale[-2:]) if full_scale is not None else None
+    translate_2d = tuple(float(v) for v in layer.translate[-2:]) if full_translate is not None else None
 
     fm_segment_2d_widget._abort_flag = False
-    pbar, emitter, MockTqdm = _setup_progress(fm_segment_2d_widget, "Auto-Segmenting FM Barcodes...")
+    mode_lbl = (
+        "Segmenting & Tracking FM Timeseries..."
+        if (time_resolved and track_lap)
+        else ("Segmenting FM Timeseries..." if time_resolved else "Auto-Segmenting FM Barcodes...")
+    )
+    pbar, emitter, MockTqdm = _setup_progress(fm_segment_2d_widget, mode_lbl)
+
+    def _render_fm_rgb_frame(f_arr, z_arr, z_thr_val, vmin_val, vmax_val, z_hi_val):
+        import matplotlib.pyplot as plt
+
+        z_lo_val = max(1.0, z_thr_val - 1.5)
+        f_norm = np.clip((f_arr - vmin_val) / max(vmax_val - vmin_val, 1e-6), 0.0, 1.0)
+        alpha = np.clip((z_arr - z_lo_val) / max(z_hi_val - z_lo_val, 1e-6), 0.0, 1.0)[..., None]
+        return np.clip(plt.cm.turbo(f_norm)[..., :3] * alpha * 255.0, 0, 255).astype(np.uint8)
 
     @thread_worker
     def _fm_seg_worker():
-        import matplotlib.pyplot as plt
         import pandas as pd
         import cellstream.spectral as cs_spec
-        from cellstream.compartments import segment_fm_barcodes
+        from cellstream.compartments import (
+            segment_fm_barcodes,
+            segment_fm_barcodes_timeseries,
+            track_fm_barcodes,
+        )
         from cellstream.utils import normalize_dims
 
         orig_tqdm = getattr(cs_spec, "tqdm", None)
@@ -1184,6 +1266,207 @@ def fm_segment_2d_widget(
             cliff_arg = _parse_auto_float(freq_cliff_mhz, "auto")
             area_arg = _parse_auto_int(min_area_px, "auto")
 
+            # --- Branch A: Time-Resolved FM Masks (+ Optional LAP Tracker) ---
+            if bool(time_resolved):
+                w_f_arg = int(window_frames) if int(window_frames) > 0 else None
+                s_f_arg = int(step_frames) if int(step_frames) > 0 else None
+                win_masks, win_info = segment_fm_barcodes_timeseries(
+                    img4,
+                    window_frames=w_f_arg,
+                    step_frames=s_f_arg,
+                    carrier_channel=car_ch,
+                    dt_s=dt_s,
+                    min_freq_mhz=f_lo,
+                    max_freq_mhz=f_hi,
+                    pixel_um=px_um,
+                    z_thresh=z_arg,
+                    freq_cliff_mhz=cliff_arg,
+                    min_area_px=area_arg,
+                    min_object_radius_px=float(min_object_radius_px),
+                    fill_holes=bool(fill_holes),
+                    device=dev_str,
+                    return_maps=True,
+                )
+                n_win = int(win_masks.shape[0])
+                bounds = list(win_info.get("window_bounds") or [])
+                f_maps = np.asarray(win_info["freq_maps"], dtype=np.float32)  # (N_win, H, W)
+                z_maps = np.asarray(win_info["z_maps"], dtype=np.float32)
+                a_maps = np.asarray(win_info["amp_maps"], dtype=np.float32)
+
+                if len(bounds) == n_win and n_win > 0:
+                    mids = np.array([0.5 * (float(a) + float(b) - 1.0) for a, b in bounds], dtype=np.float64)
+                else:
+                    mids = np.linspace(0.0, float(max(T_len - 1, 0)), max(n_win, 1), dtype=np.float64)
+                nearest_win = np.argmin(np.abs(np.arange(T_len, dtype=np.float64)[:, None] - mids[None, :]), axis=1)
+
+                tracks_df = None
+                tracks_napari = None
+                if bool(track_lap):
+                    tracked_win, tracks_df = track_fm_barcodes(
+                        win_masks,
+                        win_info,
+                        pixel_um=px_um,
+                        max_disp_px=float(max_disp_px),
+                        max_df_mhz=float(max_df_mhz),
+                        max_gap_windows=int(max_gap_windows),
+                        min_track_windows=int(min_track_windows),
+                        coalesce_nodal_splits=bool(coalesce_nodal_splits),
+                    )
+                    tracked_win_np = tracked_win.detach().cpu().numpy().astype(np.int32, copy=False)
+                    masks_tyx = tracked_win_np[nearest_win]
+                    n_obj = int(len(tracks_df)) if tracks_df is not None else int(masks_tyx.max())
+
+                    # Build per-window centroid coordinates for an optional napari Tracks overlay
+                    trk_rows = []
+                    for wi in range(n_win):
+                        lbl_w = tracked_win_np[wi]
+                        t_mid_f = float(mids[wi])
+                        for tid in [int(x) for x in np.unique(lbl_w) if int(x) > 0]:
+                            ys, xs = np.where(lbl_w == tid)
+                            if len(ys) > 0:
+                                if src_ndim == 4:
+                                    trk_rows.append([tid, t_mid_f, 0.0, float(ys.mean()), float(xs.mean())])
+                                else:
+                                    trk_rows.append([tid, t_mid_f, float(ys.mean()), float(xs.mean())])
+                    if trk_rows:
+                        trk_arr = np.asarray(trk_rows, dtype=np.float32)
+                        # Sort by (track_id, t) as required by napari.Viewer.add_tracks
+                        order_t = np.lexsort((trk_arr[:, 1], trk_arr[:, 0]))
+                        tracks_napari = trk_arr[order_t]
+                else:
+                    win_masks_np = win_masks.detach().cpu().numpy().astype(np.int32, copy=False)
+                    masks_tyx = win_masks_np[nearest_win]
+                    tracked_win_np = win_masks_np
+                    n_obj = int(masks_tyx.max())
+
+                # Render per-window RGB FM barcode frames and expand to T if under ~250 MB RAM
+                z_thr_eff = float(z_arg) if not isinstance(z_arg, str) else 3.5
+                active_all = np.isfinite(f_maps) & np.isfinite(z_maps) & (z_maps >= z_thr_eff)
+                if np.any(active_all):
+                    vmin = float(np.percentile(f_maps[active_all], 5.0))
+                    vmax = float(np.percentile(f_maps[active_all], 95.0))
+                    if vmax <= vmin + 1.0:
+                        vmin = float(f_lo or 5.0)
+                        vmax = float(f_hi or max(vmin + 10.0, 65.0))
+                    z_hi = max(z_thr_eff + 2.0, float(np.percentile(z_maps[active_all], 95.0)))
+                else:
+                    vmin = float(f_lo or 5.0)
+                    vmax = float(f_hi or 65.0)
+                    z_hi = z_thr_eff + 3.0
+
+                win_rgb = np.stack(
+                    [_render_fm_rgb_frame(f_maps[wi], z_maps[wi], z_thr_eff, vmin, vmax, z_hi) for wi in range(n_win)],
+                    axis=0,
+                )
+                rgb_bytes_est = int(T_len) * int(H) * int(W) * 3
+                if rgb_bytes_est <= 250_000_000:
+                    fm_rgb_out = win_rgb[nearest_win]  # (T, H, W, 3)
+                    rgb_is_timeseries = True
+                else:
+                    fm_rgb_out = win_rgb[n_win // 2]  # (H, W, 3) fallback for giant movies
+                    rgb_is_timeseries = False
+
+                # Compact mask dtype for napari display
+                mask_dtype = np.uint16 if int(masks_tyx.max()) < 65535 else np.int32
+                masks_tyx_compact = masks_tyx.astype(mask_dtype, copy=False)
+
+                # Align axes with active napari layer:
+                # 4D (T, C, Y, X) movie -> (T, 1, Y, X) labels so T aligns with axis 0 & broadcasts across C!
+                if src_ndim == 4:
+                    masks_display = masks_tyx_compact[:, np.newaxis, :, :]
+                    fm_rgb_display = fm_rgb_out[:, np.newaxis, :, :, :] if rgb_is_timeseries else fm_rgb_out
+                    ts_scale = (
+                        (full_scale[0], 1.0, full_scale[-2], full_scale[-1])
+                        if (full_scale is not None and len(full_scale) >= 4)
+                        else None
+                    )
+                    ts_translate = (
+                        (full_translate[0], 0.0, full_translate[-2], full_translate[-1])
+                        if (full_translate is not None and len(full_translate) >= 4)
+                        else None
+                    )
+                else:
+                    masks_display = masks_tyx_compact
+                    fm_rgb_display = fm_rgb_out
+                    ts_scale = (
+                        (full_scale[0], full_scale[-2], full_scale[-1])
+                        if (full_scale is not None and len(full_scale) >= 3)
+                        else None
+                    )
+                    ts_translate = (
+                        (full_translate[0], full_translate[-2], full_translate[-1])
+                        if (full_translate is not None and len(full_translate) >= 3)
+                        else None
+                    )
+
+                info = {
+                    "time_resolved": True,
+                    "tracked": bool(track_lap),
+                    "n_windows": n_win,
+                    "n_frames": int(T_len),
+                    "n_objects": n_obj,
+                    "z_thresh": z_arg,
+                    "freq_cliff_mhz": cliff_arg,
+                    "min_freq_mhz": f_lo,
+                    "max_freq_mhz": f_hi,
+                    "dt_s": dt_s,
+                    "window_bounds": bounds,
+                    "window_times_s": list(win_info.get("window_times_s") or []),
+                }
+                attrs = {
+                    "job_type": "fm_segment",
+                    "acquisition": acq,
+                    "carrier_channel": car_ch,
+                    "min_freq_mhz": f_lo,
+                    "max_freq_mhz": f_hi,
+                    "z_thresh": z_arg,
+                    "freq_cliff_mhz": cliff_arg,
+                    "min_area_px": area_arg,
+                    "min_object_radius_px": float(min_object_radius_px),
+                    "fill_holes": bool(fill_holes),
+                    "time_resolved": True,
+                    "window_frames": w_f_arg,
+                    "step_frames": s_f_arg,
+                    "track_lap": bool(track_lap),
+                    "max_disp_px": float(max_disp_px),
+                    "max_df_mhz": float(max_df_mhz),
+                    "max_gap_windows": int(max_gap_windows),
+                    "min_track_windows": int(min_track_windows),
+                    "coalesce_nodal_splits": bool(coalesce_nodal_splits),
+                    "use_gpu": bool(use_gpu),
+                    "resolved_info": info,
+                }
+                result_dict = {
+                    "masks": masks_tyx_compact,
+                    "window_masks": tracked_win_np,
+                    "freq_maps": f_maps,
+                    "z_maps": z_maps,
+                    "amp_maps": a_maps,
+                    "_attrs": attrs,
+                }
+                if extract_cell_stats and tracks_df is not None:
+                    result_dict["tracks_df"] = tracks_df
+
+                return {
+                    "action": "add_fm_segment_result",
+                    "layer_name": layer_name,
+                    "time_resolved": True,
+                    "tracked": bool(track_lap),
+                    "masks": masks_display,
+                    "fm_rgb": fm_rgb_display,
+                    "rgb_is_timeseries": rgb_is_timeseries,
+                    "tracks_napari": tracks_napari,
+                    "cells_df": tracks_df,
+                    "info": info,
+                    "acq_meta": acq,
+                    "scale": ts_scale,
+                    "translate": ts_translate,
+                    "scale_2d": scale_2d,
+                    "translate_2d": translate_2d,
+                    "result_dict": result_dict,
+                }
+
+            # --- Branch B: Classic Static 2D FM-Barcode Segmentation ---
             masks, feat = segment_fm_barcodes(
                 img4,
                 carrier_channel=car_ch,
@@ -1207,7 +1490,6 @@ def fm_segment_2d_widget(
             info = dict(feat.get("info") or {})
             z_thr_eff = float(info.get("z_thresh") or 4.5)
 
-            # Render vivid RGB FM barcode preview (turbo hue = freq_mhz, brightness = spectral SNR)
             active_px = np.isfinite(f_map) & np.isfinite(z_map) & (z_map >= z_thr_eff)
             if np.any(active_px):
                 vmin = float(np.percentile(f_map[active_px], 5.0))
@@ -1220,10 +1502,7 @@ def fm_segment_2d_widget(
                 vmin = float(info.get("min_freq_mhz") or 5.0)
                 vmax = float(info.get("max_freq_mhz") or 65.0)
                 z_hi = z_thr_eff + 3.0
-            z_lo = max(1.0, z_thr_eff - 1.5)
-            f_norm = np.clip((f_map - vmin) / max(vmax - vmin, 1e-6), 0.0, 1.0)
-            alpha = np.clip((z_map - z_lo) / max(z_hi - z_lo, 1e-6), 0.0, 1.0)[..., None]
-            fm_rgb = np.clip(plt.cm.turbo(f_norm)[..., :3] * alpha * 255.0, 0, 255).astype(np.uint8)
+            fm_rgb = _render_fm_rgb_frame(f_map, z_map, z_thr_eff, vmin, vmax, z_hi)
 
             cells_df = None
             if extract_cell_stats:
@@ -1274,6 +1553,7 @@ def fm_segment_2d_widget(
                 "min_area_px": area_arg,
                 "min_object_radius_px": float(min_object_radius_px),
                 "fill_holes": bool(fill_holes),
+                "time_resolved": False,
                 "use_gpu": bool(use_gpu),
                 "resolved_info": info,
             }
@@ -1290,8 +1570,11 @@ def fm_segment_2d_widget(
             return {
                 "action": "add_fm_segment_result",
                 "layer_name": layer_name,
+                "time_resolved": False,
+                "tracked": False,
                 "masks": masks,
                 "fm_rgb": fm_rgb,
+                "rgb_is_timeseries": False,
                 "freq_mhz": f_map,
                 "z_score": z_map,
                 "cells_df": cells_df,
@@ -1310,3 +1593,24 @@ def fm_segment_2d_widget(
     worker = _fm_seg_worker()
     _add_cancel_button(fm_segment_2d_widget, worker, pbar)
     return worker
+
+
+def _sync_fm_segment_2d_ui(*_):
+    """Show sliding-window controls when Time-Resolved is checked, and LAP controls when Tracking is checked."""
+    show_ts = bool(fm_segment_2d_widget.time_resolved.value)
+    show_lap = show_ts and bool(fm_segment_2d_widget.track_lap.value)
+    for name in ("window_frames", "step_frames", "track_lap"):
+        sub = getattr(fm_segment_2d_widget, name, None)
+        if sub is not None:
+            sub.visible = show_ts
+            sub.enabled = show_ts
+    for name in ("max_disp_px", "max_df_mhz", "max_gap_windows", "min_track_windows", "coalesce_nodal_splits"):
+        sub = getattr(fm_segment_2d_widget, name, None)
+        if sub is not None:
+            sub.visible = show_lap
+            sub.enabled = show_lap
+
+
+fm_segment_2d_widget.time_resolved.changed.connect(_sync_fm_segment_2d_ui)
+fm_segment_2d_widget.track_lap.changed.connect(_sync_fm_segment_2d_ui)
+_sync_fm_segment_2d_ui()

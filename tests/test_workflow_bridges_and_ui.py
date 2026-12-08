@@ -764,6 +764,153 @@ def test_fm_auto_segment_2d_widget_sync_layers_and_toml_execution(tmp_path):
         sw.close()
 
 
+def test_fm_auto_segment_timeseries_and_lap_tracker_ui(tmp_path):
+    """Test progressive-disclosure Time-Resolved FM Masks + LAP Tracker controls and 4D (T, 1, Y, X) overlay."""
+    from napari._qt.qt_event_loop import get_qapp
+    from napari.layers import Labels, Tracks
+
+    app = get_qapp()
+    T, C, H, W = 160, 2, 40, 40
+    dt_s = 2.0
+    t = np.arange(T, dtype=np.float32) * dt_s
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    rng = np.random.default_rng(19)
+    arr = rng.normal(200.0, 2.5, size=(T, C, H, W)).astype(np.float32)
+
+    for ti in range(T):
+        frac = ti / float(max(1, T - 1))
+        ma = ((yy - 12.0) ** 2 + (xx - (10.0 + 8.0 * frac)) ** 2) <= 4.2**2
+        mb = ((yy - 28.0) ** 2 + (xx - (30.0 - 8.0 * frac)) ** 2) <= 4.2**2
+        va = 60.0 * np.sin(2.0 * np.pi * 0.022 * float(t[ti]))
+        vb = 60.0 * np.sin(2.0 * np.pi * 0.044 * float(t[ti]))
+        arr[ti, 0, ma] += va
+        arr[ti, 1, ma] += 0.7 * va
+        arr[ti, 0, mb] += vb
+        arr[ti, 1, mb] += 0.7 * vb
+
+    tif_ts = tmp_path / "migrating_fm_4d.ome.tif"
+    tifffile.imwrite(
+        str(tif_ts),
+        np.clip(arr, 0, 65535).astype(np.uint16),
+        ome=True,
+        metadata={
+            "axes": "TCYX",
+            "TimeIncrement": float(dt_s),
+            "TimeIncrementUnit": "s",
+            "PhysicalSizeX": 1.0,
+            "PhysicalSizeXUnit": "um",
+            "PhysicalSizeY": 1.0,
+            "PhysicalSizeYUnit": "um",
+        },
+    )
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+    tools_mod.current_viewer = lambda: vm
+    fft_mod.current_viewer = lambda: vm
+    cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        # 1. Verify progressive-disclosure visibility toggling inside the active FM Auto-Segment panel
+        sw.show()
+        sw.image_tools_combo.setCurrentText("FM Auto-Segment (2D)")
+        app.processEvents()
+
+        gui = sw.fm_segment_gui
+        gui.time_resolved.value = False
+        app.processEvents()
+        assert gui.window_frames.visible is False
+        assert gui.step_frames.visible is False
+        assert gui.track_lap.visible is False
+        assert gui.max_disp_px.visible is False
+        assert gui.max_df_mhz.visible is False
+
+        gui.time_resolved.value = True
+        gui.track_lap.value = False
+        app.processEvents()
+        assert gui.window_frames.visible is True
+        assert gui.step_frames.visible is True
+        assert gui.track_lap.visible is True
+        assert gui.max_disp_px.visible is False
+        assert gui.coalesce_nodal_splits.visible is False
+
+        gui.track_lap.value = True
+        app.processEvents()
+        assert gui.max_disp_px.visible is True
+        assert gui.max_df_mhz.visible is True
+        assert gui.max_gap_windows.visible is True
+        assert gui.min_track_windows.visible is True
+        assert gui.coalesce_nodal_splits.visible is True
+
+        # 2. Load 4D movie and run untracked timeseries FM masks
+        lyr = sw.open_smart_movie(str(tif_ts), mode="Auto")
+        vm.layers.selection.active = lyr
+
+        gui.carrier_channel.value = 0
+        gui.min_freq_mhz.value = 10.0
+        gui.max_freq_mhz.value = 75.0
+        gui.z_thresh.value = "4.0"
+        gui.min_area_px.value = "12"
+        gui.window_frames.value = 64
+        gui.step_frames.value = 32
+        gui.track_lap.value = False
+        gui.use_gpu.value = False
+        gui()
+
+        _await_condition(
+            app,
+            lambda: any(l.name.startswith("FM_Timeseries_Masks") for l in vm.layers),
+        )
+        untracked_lyr = next(l for l in vm.layers if l.name.startswith("FM_Timeseries_Masks"))
+        assert isinstance(untracked_lyr, Labels)
+        # 4D (T, C, Y, X) movie -> (T, 1, Y, X) Labels layer aligned with T axis
+        assert untracked_lyr.data.shape == (T, 1, H, W)
+
+        # 3. Re-select active movie, enable LAP tracking, and run tracked timeseries FM masks
+        vm.layers.selection.active = lyr
+        gui.track_lap.value = True
+        gui.max_disp_px.value = 15.0
+        gui.max_df_mhz.value = 4.5
+        gui.max_gap_windows.value = 2
+        gui.min_track_windows.value = 2
+        gui.extract_cell_stats.value = True
+        gui()
+
+        _await_condition(
+            app,
+            lambda: any(l.name.startswith("FM_Tracked_Masks") for l in vm.layers),
+        )
+        tracked_lyr = next(l for l in vm.layers if l.name.startswith("FM_Tracked_Masks"))
+        assert isinstance(tracked_lyr, Labels)
+        assert tracked_lyr.data.shape == (T, 1, H, W)
+        assert int(tracked_lyr.data.max()) == 2
+
+        tracks_overlay = [l for l in vm.layers if l.name.startswith("FM_Tracks")]
+        assert len(tracks_overlay) == 1 and isinstance(tracks_overlay[0], Tracks)
+
+        # Verify tracks_df landed in Results History
+        trk_item = None
+        for ti in range(sw.results_tree.topLevelItemCount()):
+            it = sw.results_tree.topLevelItem(ti)
+            if it.text(0).startswith("FM_Tracked_Timeseries"):
+                trk_item = it
+                break
+        assert trk_item is not None
+        rdata = sw.results_dict[id(trk_item)]
+        assert "tracks_df" in rdata and len(rdata["tracks_df"]) == 2
+        freqs_sorted = sorted(float(x) for x in rdata["tracks_df"]["freq_med_mhz"].values)
+        assert abs(freqs_sorted[0] - 22.0) < 2.0
+        assert abs(freqs_sorted[1] - 44.0) < 2.0
+    finally:
+        # Reset widget back to default static mode for subsequent tests
+        sw.fm_segment_gui.time_resolved.value = False
+        sw.close()
+
+
+
 
 
 

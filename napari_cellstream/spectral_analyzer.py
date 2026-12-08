@@ -1595,8 +1595,15 @@ class SpectralWidget(QWidget):
             self.fm_seg_count += 1
             rdict = result['result_dict']
             info = result.get('info') or {}
+            is_ts = bool(result.get('time_resolved', False))
+            is_trk = bool(result.get('tracked', False))
             n_obj = int(info.get('n_objects', int(np.max(result['masks'])))) if result.get('masks') is not None else 0
-            root_name = f"FM_Auto_Segment_{self.fm_seg_count} ({n_obj} cells)"
+            if is_ts and is_trk:
+                root_name = f"FM_Tracked_Timeseries_{self.fm_seg_count} ({n_obj} tracks, {info.get('n_windows', '?')} win)"
+            elif is_ts:
+                root_name = f"FM_Timeseries_Masks_{self.fm_seg_count} ({info.get('n_windows', '?')} win)"
+            else:
+                root_name = f"FM_Auto_Segment_{self.fm_seg_count} ({n_obj} cells)"
             root_item = QTreeWidgetItem(self.results_tree)
             root_item.setText(0, root_name)
             root_item.setText(1, f"Dict ({sum(1 for k in rdict if k != '_attrs')} items)")
@@ -1607,7 +1614,7 @@ class SpectralWidget(QWidget):
 
             base_meta = {
                 'acquisition': result.get('acq_meta') or {},
-                'source': 'fm_auto_segment_2d',
+                'source': 'fm_auto_segment_timeseries' if is_ts else 'fm_auto_segment_2d',
                 'fm_info': info,
             }
             lyr_kw = {'metadata': dict(base_meta)}
@@ -1617,21 +1624,58 @@ class SpectralWidget(QWidget):
                 lyr_kw['translate'] = result['translate']
 
             if result.get('fm_rgb') is not None:
+                rgb_kw = {'metadata': dict(base_meta)}
+                if is_ts and not result.get('rgb_is_timeseries', False):
+                    if result.get('scale_2d') is not None:
+                        rgb_kw['scale'] = result['scale_2d']
+                    if result.get('translate_2d') is not None:
+                        rgb_kw['translate'] = result['translate_2d']
+                else:
+                    if result.get('scale') is not None:
+                        rgb_kw['scale'] = result['scale']
+                    if result.get('translate') is not None:
+                        rgb_kw['translate'] = result['translate']
+                rgb_name = f"FM_Timeseries_RGB_{self.fm_seg_count}" if is_ts else f"FM_Barcode_RGB_{self.fm_seg_count}"
                 self.viewer.add_image(
                     result['fm_rgb'],
-                    name=f"FM_Barcode_RGB_{self.fm_seg_count}",
+                    name=rgb_name,
                     rgb=True,
-                    **lyr_kw,
+                    **rgb_kw,
                 )
             if result.get('masks') is not None:
+                mask_name = (
+                    f"FM_Tracked_Masks_{self.fm_seg_count}"
+                    if (is_ts and is_trk)
+                    else (f"FM_Timeseries_Masks_{self.fm_seg_count}" if is_ts else f"FM_Auto_Masks_{self.fm_seg_count}")
+                )
                 self.viewer.add_labels(
                     result['masks'],
-                    name=f"FM_Auto_Masks_{self.fm_seg_count}",
+                    name=mask_name,
                     **lyr_kw,
                 )
-            self.status_label.setText(
-                f"FM Auto-Segment: {n_obj} cells (z>={info.get('z_thresh', 'auto')}, cliff={info.get('freq_cliff_mhz', 'auto')} mHz)"
-            )
+            if is_ts and is_trk and result.get('tracks_napari') is not None and len(result['tracks_napari']) > 0:
+                try:
+                    trk_kw = {'metadata': dict(base_meta), 'name': f"FM_Tracks_{self.fm_seg_count}"}
+                    if result.get('scale') is not None:
+                        trk_kw['scale'] = result['scale']
+                    if result.get('translate') is not None:
+                        trk_kw['translate'] = result['translate']
+                    self.viewer.add_tracks(result['tracks_napari'], **trk_kw)
+                except Exception as exc:
+                    logger.debug(f"Skipping optional napari Tracks overlay: {exc}")
+
+            if is_ts and is_trk:
+                self.status_label.setText(
+                    f"FM Timeseries + LAP: {n_obj} tracks across {info.get('n_windows', '?')} windows ({info.get('n_frames', '?')} frames)"
+                )
+            elif is_ts:
+                self.status_label.setText(
+                    f"FM Timeseries Masks: {info.get('n_windows', '?')} windows ({info.get('n_frames', '?')} frames, untracked)"
+                )
+            else:
+                self.status_label.setText(
+                    f"FM Auto-Segment: {n_obj} cells (z>={info.get('z_thresh', 'auto')}, cliff={info.get('freq_cliff_mhz', 'auto')} mHz)"
+                )
             return
 
         if isinstance(result, dict) and result.get('action') == 'add_vocoder3d_result':
