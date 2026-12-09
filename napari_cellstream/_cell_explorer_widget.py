@@ -77,6 +77,13 @@ COLORMAPS: List[str] = [
     "cividis",
 ]
 
+INSPECTOR_SYNC_MODES: Tuple[str, ...] = (
+    "Peak Carrier px",
+    "Phase-Aligned (Continuous)",
+    "Pole A-B (Carrier-Aligned)",
+    "Cell Mean",
+)
+
 MASK_KEY_CANDIDATES: Tuple[str, ...] = (
     "masks",
     "mask",
@@ -534,6 +541,178 @@ def compute_cell_contour_polygons_yx(mask_2d: np.ndarray, cell_id: int, pad_px: 
     return [rect]
 
 
+def compute_cell_inspector_traces(
+    movie_data: Any,
+    mask_2d: np.ndarray,
+    cell_id: int,
+    mode: str = "Phase-Aligned (Continuous)",
+    carrier_channel: int = 0,
+    z_index: Optional[int] = None,
+    dt_s: Optional[float] = None,
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Extract a multi-channel `(T, C)` single-cell time trace for the Pixel Inspector.
+
+    Supported modes:
+      - `"Phase-Aligned (Continuous)"`: carrier-derived complex spatial phase alignment
+        via the analytic (Hilbert) signal with zero-sum common-mode rejection on waves.
+      - `"Pole A-B (Carrier-Aligned)"`: carrier-defined bipolar `(Pole A - Pole B) / 2`
+        trace using pure real spatial weights along the principal standing-wave axis.
+      - `"Cell Mean"`: plain unweighted spatial average across all mask pixels.
+    """
+    from scipy.signal import hilbert
+
+    ys, xs = np.nonzero(mask_2d == int(cell_id))
+    if len(ys) == 0:
+        return None
+
+    is_lazy = bool(getattr(movie_data, "is_lazy", False))
+    if is_lazy:
+        if hasattr(movie_data, "extract_roi"):
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            roi = np.asarray(movie_data.extract_roi(y0, y1, x0, x1), dtype=np.float64)
+            if roi.ndim == 3:
+                roi = roi[:, None, :, :]
+            elif roi.ndim == 5:
+                zi = int(np.clip(z_index if z_index is not None else (roi.shape[1] // 2), 0, roi.shape[1] - 1))
+                roi = roi[:, zi]
+            pix = roi[:, :, ys - y0, xs - x0]
+        else:
+            return None
+    else:
+        ndim = int(getattr(movie_data, "ndim", np.ndim(movie_data)))
+        if ndim == 5:
+            Z = int(movie_data.shape[1])
+            zi = int(np.clip(z_index if z_index is not None else (Z // 2), 0, Z - 1))
+            pix = np.asarray(movie_data[:, zi, :, ys, xs], dtype=np.float64)
+        elif ndim == 4:
+            pix = np.asarray(movie_data[:, :, ys, xs], dtype=np.float64)
+        elif ndim == 3:
+            pix = np.asarray(movie_data[:, ys, xs], dtype=np.float64)[:, None, :]
+        else:
+            return None
+
+    if pix.ndim != 3:
+        return None
+    T, C, N = pix.shape
+    if T < 4 or C < 1 or N < 1:
+        return None
+
+    mode_low = str(mode).strip().lower()
+    if mode_low.startswith("cell mean"):
+        traces_tc = np.nanmean(pix, axis=-1)
+        return {
+            "traces_tc": traces_tc,
+            "mode_short": "Cell Mean",
+            "save_slug": "cell_mean",
+            "n_pixels": int(N),
+        }
+
+    # Linearly detrend each pixel along time before carrier phase estimation & Hilbert alignment
+    pix_clean = np.nan_to_num(pix, nan=0.0)
+    pix_c = pix_clean - np.mean(pix_clean, axis=0, keepdims=True)
+    t_lin = np.linspace(-1.0, 1.0, T, dtype=np.float64)
+    denom_t = max(float(np.sum(t_lin ** 2)), 1e-12)
+    slope = np.sum(pix_c * t_lin[:, None, None], axis=0, keepdims=True) / denom_t
+    pix_det = pix_c - slope * t_lin[:, None, None]
+
+    # Estimate shared cell carrier frequency bin k0 & complex pixel phases strictly from carrier channel
+    car_ch = int(np.clip(int(carrier_channel), 0, C - 1))
+    win = np.hanning(T) if T >= 4 else np.ones(T, dtype=np.float64)
+    f_car = np.fft.rfft(pix_det[:, car_ch, :] * win[:, None], axis=0)  # (n_f, N)
+    n_f = int(f_car.shape[0])
+
+    k_lo, k_hi = min(2, max(1, n_f - 1)), max(1, n_f - 1)
+    if dt_s is not None and float(dt_s) > 0:
+        freqs_mhz = np.fft.rfftfreq(T, d=float(dt_s)) * 1000.0
+        if min_freq_mhz is not None and float(min_freq_mhz) > 0:
+            cand_lo = np.where(freqs_mhz >= float(min_freq_mhz))[0]
+            if len(cand_lo) > 0:
+                k_lo = max(1, int(cand_lo[0]))
+        if max_freq_mhz is not None and float(max_freq_mhz) > 0:
+            cand_hi = np.where(freqs_mhz <= float(max_freq_mhz))[0]
+            if len(cand_hi) > 0:
+                k_hi = max(1, int(cand_hi[-1]))
+        if k_hi < k_lo:
+            k_lo, k_hi = 1, max(1, n_f - 1)
+    else:
+        freqs_mhz = None
+
+    pow_bins = np.sum(np.abs(f_car[k_lo : k_hi + 1, :]) ** 2, axis=1)
+    k0 = k_lo + int(np.argmax(pow_bins))
+    z_car = f_car[k0, :]  # (N,) complex128
+    freq0_mhz = float(freqs_mhz[k0]) if freqs_mhz is not None else None
+
+    amp_sum = float(np.sum(np.abs(z_car)))
+    if amp_sum < 1e-12:
+        traces_tc = np.mean(pix_det, axis=-1)
+        return {
+            "traces_tc": traces_tc,
+            "mode_short": "Cell Mean",
+            "save_slug": "cell_mean",
+            "n_pixels": int(N),
+            "carrier_freq_mhz": freq0_mhz,
+        }
+
+    u = np.conj(z_car)  # |u_i| = A_car(i), arg(u_i) = -phi_car(i)
+    coherence_r = float(np.abs(np.sum(u)) / amp_sum)
+
+    if mode_low.startswith("pole"):
+        # Remove uniform common-mode leakage from spatial wave vector before finding standing-wave axis
+        z_pole = (z_car - np.mean(z_car)) if (coherence_r <= 0.85 and N >= 2) else z_car
+        sq_sum = np.sum(z_pole ** 2)
+        sq_scale = float(np.sum(np.abs(z_pole) ** 2))
+        theta0 = (
+            0.5 * float(np.angle(sq_sum))
+            if abs(sq_sum) > 1e-6 * max(sq_scale, 1e-18)
+            else float(np.angle(z_pole[int(np.argmax(np.abs(z_pole)))]))
+        )
+        proj = np.real(z_pole * np.exp(-1j * theta0))
+        pos_m = proj > 0
+        neg_m = proj < 0
+        if np.any(pos_m) and np.any(neg_m):
+            wa = proj[pos_m] / np.sum(proj[pos_m])
+            wb = (-proj[neg_m]) / np.sum(-proj[neg_m])
+            mean_a = np.tensordot(pix_det[:, :, pos_m], wa, axes=([-1], [0]))
+            mean_b = np.tensordot(pix_det[:, :, neg_m], wb, axes=([-1], [0]))
+            traces_tc = 0.5 * (mean_a - mean_b)
+        else:
+            w_abs = np.abs(z_car) / amp_sum
+            traces_tc = np.tensordot(pix_det, w_abs, axes=([-1], [0]))
+        return {
+            "traces_tc": traces_tc,
+            "mode_short": "Pole A-B",
+            "save_slug": "pole_ab",
+            "n_pixels": int(N),
+            "carrier_freq_mhz": freq0_mhz,
+        }
+
+    # Default: Continuous carrier-phase Hilbert alignment with exact common-mode rejection on waves
+    if coherence_r <= 0.85 and N >= 2:
+        w_cpx = u - np.mean(u)
+    else:
+        w_cpx = u
+    w_norm = float(np.sum(np.abs(w_cpx)))
+    if w_norm < 1e-12:
+        w_cpx = u / amp_sum
+    else:
+        w_cpx = w_cpx / w_norm
+
+    analytic = hilbert(pix_det, axis=0)  # (T, C, N) complex128
+    traces_tc = np.real(np.tensordot(analytic, w_cpx, axes=([-1], [0])))
+    return {
+        "traces_tc": traces_tc,
+        "mode_short": "Phase-Aligned",
+        "save_slug": "phase_aligned",
+        "n_pixels": int(N),
+        "carrier_freq_mhz": freq0_mhz,
+        "coherence_r": coherence_r,
+    }
+
+
 class CellExplorerWidget(QWidget):
     """
     Interactive Single-Cell Scatter, Bidirectional Full-FOV Cell Inspector,
@@ -820,12 +999,24 @@ class CellExplorerWidget(QWidget):
         self.zoom_to_cell_check.setToolTip("Center the Napari camera on the clicked cell")
         chk_grid.addWidget(self.zoom_to_cell_check, 1, 1)
 
-        self.sync_inspector_check = QCheckBox("Sync Pixel Inspector")
+        self.sync_inspector_check = QCheckBox("Inspector:")
         self.sync_inspector_check.setChecked(True)
         self.sync_inspector_check.setToolTip(
-            "Plot the clicked cell's time trace & mHz spectrum in Spectral Analyzer"
+            "Sync the clicked cell into Spectral Analyzer's 3-row Time / mHz FFT / Spectrogram Inspector"
         )
-        chk_grid.addWidget(self.sync_inspector_check, 2, 0, 1, 2)
+        self.sync_inspector_check.toggled.connect(self._on_inspector_mode_changed)
+        chk_grid.addWidget(self.sync_inspector_check, 2, 0)
+
+        self.inspector_mode_combo = self._make_shrinkable_combo(min_chars=6)
+        self.inspector_mode_combo.addItems(list(INSPECTOR_SYNC_MODES))
+        self.inspector_mode_combo.setToolTip(
+            "Peak Carrier px: single highest carrier-Z pixel inside the mask\n"
+            "Phase-Aligned (Continuous): carrier-phase Hilbert alignment across all cell pixels\n"
+            "Pole A-B (Carrier-Aligned): carrier-defined bipolar (Pole A - Pole B)/2 cell trace\n"
+            "Cell Mean: unweighted spatial average across the cell mask"
+        )
+        self.inspector_mode_combo.currentIndexChanged.connect(self._on_inspector_mode_changed)
+        chk_grid.addWidget(self.inspector_mode_combo, 2, 1)
 
         ctrl_grid.addLayout(chk_grid, 5, 0, 1, 3)
         side_layout.addWidget(ctrl_group)
@@ -1545,26 +1736,134 @@ class CellExplorerWidget(QWidget):
             if not from_fov and self.zoom_to_cell_check.isChecked() and interior_yx is not None:
                 self._center_camera_on_cell(mask_2d, int(cell_id), interior_yx)
 
-        # 3. Sync SpectralWidget Pixel Inspector to an actual interior pixel of the selected cell
+        # 3. Sync SpectralWidget Inspector (Peak Carrier px / Phase-Aligned / Pole A-B / Cell Mean)
         if self.sync_inspector_check.isChecked() and self.spectral_widget is not None:
-            ts_layer = self._resolve_timeseries_layer()
-            if ts_layer is not None:
-                if interior_yx is None and "centroid_y" in row and "centroid_x" in row:
-                    interior_yx = (int(round(float(row["centroid_y"]))), int(round(float(row["centroid_x"]))))
-                if interior_yx is not None:
-                    ry, cx = interior_yx
-                    try:
-                        # Note: SpectralWidget.process_pixel(layer, x, y) indexes data[:, c, x, y] -> (row_y, col_x)
-                        self.spectral_widget.last_layer = ts_layer
-                        self.spectral_widget.last_x = int(ry)
-                        self.spectral_widget.last_y = int(cx)
-                        self.spectral_widget.process_pixel(ts_layer, int(ry), int(cx))
-                    except Exception as exc:
-                        logger.debug(f"Could not sync Pixel Inspector for cell {cell_id}: {exc}")
+            self._sync_pixel_inspector_for_cell(
+                int(cell_id),
+                mask_2d=collapse_mask_to_2d(np.asarray(self._masks_layer.data)) if self._masks_layer is not None else None,
+                interior_yx=interior_yx,
+                row=row,
+            )
 
         self.update_plot()
         self.cell_selected.emit(int(cell_id))
         return True
+
+    def _on_inspector_mode_changed(self, *_: Any) -> None:
+        if self._updating_controls:
+            return
+        if self.selected_cell_id is not None and self.sync_inspector_check.isChecked():
+            self._sync_pixel_inspector_for_cell(int(self.selected_cell_id))
+
+    def _resolve_carrier_channel(self, n_channels: int) -> int:
+        car_ch = 0
+        if isinstance(self.root_data, dict):
+            attrs = self.root_data.get("_attrs") if isinstance(self.root_data.get("_attrs"), dict) else {}
+            if attrs and attrs.get("carrier_channel") is not None:
+                try:
+                    car_ch = int(attrs["carrier_channel"])
+                except (TypeError, ValueError):
+                    car_ch = 0
+        return int(np.clip(car_ch, 0, max(0, int(n_channels) - 1)))
+
+    def _sync_pixel_inspector_for_cell(
+        self,
+        cell_id: int,
+        mask_2d: Optional[np.ndarray] = None,
+        interior_yx: Optional[Tuple[int, int]] = None,
+        row: Optional[pd.Series] = None,
+    ) -> None:
+        """Populate `SpectralWidget`'s Inspector according to the active cell trace sync mode."""
+        if self.spectral_widget is None:
+            return
+        ts_layer = self._resolve_timeseries_layer()
+        if ts_layer is None:
+            return
+
+        if mask_2d is None and self._masks_layer is not None:
+            mask_2d = collapse_mask_to_2d(np.asarray(self._masks_layer.data))
+
+        mode = self.inspector_mode_combo.currentText() if hasattr(self, "inspector_mode_combo") else "Peak Carrier px"
+        use_cell_trace = (mode != "Peak Carrier px") and (mask_2d is not None) and hasattr(self.spectral_widget, "plot_timeseries_traces")
+
+        if use_cell_trace:
+            layer_meta = getattr(ts_layer, "metadata", None) or {}
+            acq_meta = dict(layer_meta.get("acquisition") or {}) if isinstance(layer_meta, dict) else {}
+            root_attrs = (
+                self.root_data.get("_attrs")
+                if (isinstance(self.root_data, dict) and isinstance(self.root_data.get("_attrs"), dict))
+                else {}
+            )
+            if not acq_meta and isinstance(root_attrs.get("acquisition"), dict):
+                acq_meta = dict(root_attrs["acquisition"])
+
+            dt_s = acq_meta.get("dt_s")
+            if dt_s is None and acq_meta.get("fs_hz"):
+                try:
+                    dt_s = 1.0 / float(acq_meta["fs_hz"])
+                except (TypeError, ValueError, ZeroDivisionError):
+                    dt_s = None
+            min_f = root_attrs.get("min_freq_mhz")
+            max_f = root_attrs.get("max_freq_mhz")
+
+            raw_d = ts_layer.data
+            n_ch = int(raw_d.shape[2]) if raw_d.ndim == 5 else (int(raw_d.shape[1]) if raw_d.ndim == 4 else 1)
+            car_ch = self._resolve_carrier_channel(n_ch)
+            z_idx = None
+            if raw_d.ndim == 5 and self.viewer is not None and len(self.viewer.dims.current_step) > 1:
+                z_idx = int(self.viewer.dims.current_step[1])
+
+            try:
+                res = compute_cell_inspector_traces(
+                    raw_d,
+                    mask_2d=mask_2d,
+                    cell_id=int(cell_id),
+                    mode=mode,
+                    carrier_channel=car_ch,
+                    z_index=z_idx,
+                    dt_s=dt_s,
+                    min_freq_mhz=min_f,
+                    max_freq_mhz=max_f,
+                )
+                if res is not None:
+                    traces_tc = res["traces_tc"]
+                    C_out = int(traces_tc.shape[1])
+                    ch_names = list(acq_meta.get("channel_names") or [])
+                    mode_short = str(res["mode_short"])
+                    titles = []
+                    clean_names = []
+                    for ci in range(C_out):
+                        cn = str(ch_names[ci]).strip() if (ci < len(ch_names) and str(ch_names[ci]).strip()) else f"Ch {ci}"
+                        clean_names.append(cn)
+                        titles.append(f"{cn} • Cell {int(cell_id)} ({mode_short})")
+                    self.spectral_widget.plot_timeseries_traces(
+                        traces_tc,
+                        acq_meta=acq_meta,
+                        channel_titles=titles,
+                        save_stem=f"cell_{int(cell_id)}_{res['save_slug']}",
+                        channel_names=clean_names,
+                        layer=ts_layer,
+                        is_custom_trace=True,
+                    )
+                    return
+            except Exception as exc:
+                logger.debug(f"Cell-level trace extraction failed for cell {cell_id} ({mode}); falling back to peak px: {exc}")
+
+        # Single-pixel path (`Peak Carrier px` or fallback)
+        if interior_yx is None and mask_2d is not None:
+            interior_yx = self._pick_representative_cell_pixel_yx(mask_2d, int(cell_id))
+        if interior_yx is None and row is not None and "centroid_y" in row and "centroid_x" in row:
+            interior_yx = (int(round(float(row["centroid_y"]))), int(round(float(row["centroid_x"]))))
+        if interior_yx is not None:
+            ry, cx = interior_yx
+            try:
+                # Note: SpectralWidget.process_pixel(layer, x, y) indexes data[:, c, x, y] -> (row_y, col_x)
+                self.spectral_widget.last_layer = ts_layer
+                self.spectral_widget.last_x = int(ry)
+                self.spectral_widget.last_y = int(cx)
+                self.spectral_widget.process_pixel(ts_layer, int(ry), int(cx))
+            except Exception as exc:
+                logger.debug(f"Could not sync Pixel Inspector for cell {cell_id}: {exc}")
 
     def _pick_representative_cell_pixel_yx(self, mask_2d: np.ndarray, cell_id: int) -> Optional[Tuple[int, int]]:
         """Pick the highest-carrier-SNR (or closest-to-centroid) interior pixel `(row_y, col_x)` inside `cell_id`."""
@@ -1583,6 +1882,11 @@ class CellExplorerWidget(QWidget):
                         z_cand = _to_numpy(sub["queried_z_score"])
                         break
             if z_cand is not None:
+                if z_cand.ndim == 4 and z_cand.shape[0] == 1:
+                    z_cand = z_cand[0]
+                if z_cand.ndim == 3:
+                    car_ch = self._resolve_carrier_channel(int(z_cand.shape[0]))
+                    z_cand = z_cand[car_ch]
                 while z_cand.ndim > 2:
                     z_cand = z_cand[0]
                 if z_cand.shape == mask_2d.shape:

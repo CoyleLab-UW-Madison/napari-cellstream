@@ -331,6 +331,8 @@ class SpectralWidget(QWidget):
         self.last_y = None
         self.last_z = None
         self.last_layer = None
+        self._last_custom_traces = None
+        self._last_custom_trace_meta = None
         
         #timelines
         self.current_time_index = 0
@@ -1271,6 +1273,33 @@ class SpectralWidget(QWidget):
         return layer
     
     def save_timeseries(self):
+        if getattr(self, "_last_custom_traces", None) is not None:
+            ts_array = np.asarray(self._last_custom_traces, dtype=np.float64)
+            if ts_array.ndim == 1:
+                ts_array = ts_array[:, None]
+            C = int(ts_array.shape[1])
+            meta_c = getattr(self, "_last_custom_trace_meta", None) or {}
+            stem = str(meta_c.get("save_stem") or "cell_trace")
+            default_name = f"{stem}.csv"
+            ch_names = meta_c.get("channel_names")
+            file_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Save Timeseries",
+                default_name,
+                "CSV Files (*.csv);;Numpy Files (*.npy);;All Files (*)",
+            )
+            if file_path:
+                if file_path.endswith(".npy"):
+                    np.save(file_path, ts_array)
+                else:
+                    if isinstance(ch_names, (list, tuple)) and len(ch_names) == C:
+                        header = ",".join(str(c) for c in ch_names)
+                    else:
+                        header = ",".join([f"Channel_{c}" for c in range(C)])
+                    np.savetxt(file_path, ts_array, delimiter=",", header=header, comments="")
+                logger.info(f"Timeseries saved to: {file_path}")
+            return
+
         if self.last_layer is None or self.last_x is None or self.last_y is None:
             logger.warning("No pixel selected to save.")
             return
@@ -2336,6 +2365,21 @@ class SpectralWidget(QWidget):
 
     def refresh_plots(self):
         """Refresh plots with current settings"""
+        if getattr(self, "_last_custom_traces", None) is not None:
+            meta_c = getattr(self, "_last_custom_trace_meta", None) or {}
+            lyr_c = meta_c.get("layer") or self.last_layer
+            acq_live = ((getattr(lyr_c, "metadata", None) or {}).get("acquisition") if lyr_c is not None else None) or meta_c.get("acq_meta")
+            self.plot_timeseries_traces(
+                self._last_custom_traces,
+                acq_meta=acq_live,
+                channel_titles=meta_c.get("channel_titles"),
+                save_stem=meta_c.get("save_stem"),
+                channel_names=meta_c.get("channel_names"),
+                layer=lyr_c,
+                is_custom_trace=True,
+            )
+            self.propagate_wavelet_params_to_cwt_widget()
+            return
         if self.last_layer and self.last_x is not None and self.last_y is not None:
             self.process_pixel(self.last_layer, self.last_x, self.last_y, z=self.last_z)
             self.propagate_wavelet_params_to_cwt_widget()
@@ -2452,7 +2496,65 @@ class SpectralWidget(QWidget):
         if not (0 <= x < X and 0 <= y < Y):
             logger.warning(f"Coordinates out of bounds: ({x}, {y})")
             return
-            
+
+        self._last_custom_traces = None
+        self._last_custom_trace_meta = None
+
+        traces_lazy = data.read_pixel_trace(x, y, z=z_idx) if is_lazy else None
+        traces_tc = np.empty((T, C), dtype=np.float64)
+        channel_titles = []
+        for c in range(C):
+            if is_lazy:
+                traces_tc[:, c] = traces_lazy[:, 0 if implicit_ch else c].astype(np.float64, copy=True)
+            elif is_5d:
+                traces_tc[:, c] = data[:, z_idx, c, x, y].astype(np.float64)
+            else:
+                traces_tc[:, c] = data[:, c, x, y].astype(np.float64)
+            if is_5d:
+                channel_titles.append(f"Ch {c} (Z={z_idx},{x},{y})" if C > 1 else f"Time (Z={z_idx},{x},{y})")
+            else:
+                channel_titles.append(f"Channel {c} - Time Domain" if C > 1 else "Time Domain")
+
+        layer_meta = getattr(layer, "metadata", None) or {}
+        acq_meta = layer_meta.get("acquisition", {}) if isinstance(layer_meta, dict) else {}
+        self.plot_timeseries_traces(
+            traces_tc,
+            acq_meta=acq_meta,
+            channel_titles=channel_titles,
+            layer=layer,
+            is_custom_trace=False,
+        )
+
+    def plot_timeseries_traces(
+        self,
+        traces_tc: np.ndarray,
+        acq_meta: Optional[dict] = None,
+        channel_titles: Optional[list] = None,
+        save_stem: Optional[str] = None,
+        channel_names: Optional[list] = None,
+        layer: Optional[Any] = None,
+        is_custom_trace: bool = True,
+    ):
+        """Render a `(T, C)` trace array into the 3-row `(Time, FFT mHz, CWT/STFT)` Inspector panel."""
+        arr_tc = np.asarray(traces_tc, dtype=np.float64)
+        if arr_tc.ndim == 1:
+            arr_tc = arr_tc[:, None]
+        T, C = int(arr_tc.shape[0]), int(arr_tc.shape[1])
+        if T < 2 or C < 1:
+            return
+
+        if is_custom_trace:
+            self._last_custom_traces = arr_tc.copy()
+            self._last_custom_trace_meta = {
+                "acq_meta": dict(acq_meta or {}),
+                "channel_titles": list(channel_titles) if channel_titles is not None else None,
+                "save_stem": save_stem,
+                "channel_names": list(channel_names) if channel_names is not None else None,
+                "layer": layer,
+            }
+            if layer is not None:
+                self.last_layer = layer
+
         # Clear tracking lists (fixes memory leak of orphaned Line2D references)
         self.time_cursor_lines = []
         self._time_cursor_specs = []
@@ -2460,9 +2562,7 @@ class SpectralWidget(QWidget):
         self.cwt_magnitudes = []
         self._axes = None
 
-        traces_lazy = data.read_pixel_trace(x, y, z=z_idx) if is_lazy else None
-        layer_meta = getattr(layer, "metadata", None) or {}
-        acq_meta = layer_meta.get("acquisition", {}) if isinstance(layer_meta, dict) else {}
+        acq_meta = dict(acq_meta or {})
         fs_hz = acq_meta.get("fs_hz")
         dt_s = acq_meta.get("dt_s")
         if fs_hz is None and dt_s:
@@ -2496,7 +2596,7 @@ class SpectralWidget(QWidget):
             self.canvas.deleteLater()
             self.canvas = None
 
-        #make new plot
+        # Make new plot
         plt.style.use('dark_background')
         fig = Figure()
         self.canvas = FigureCanvas(fig)
@@ -2514,13 +2614,7 @@ class SpectralWidget(QWidget):
             axes = fig.subplots(3, 1, squeeze=False)
         
         for c in range(C):
-            # Extract and normalize time series
-            if is_lazy:
-                ts = traces_lazy[:, 0 if implicit_ch else c].astype(np.float64, copy=True)
-            elif is_5d:
-                ts = data[:, z_idx, c, x, y].astype(np.float64)
-            else:
-                ts = data[:, c, x, y].astype(np.float64)
+            ts = arr_tc[:, c].astype(np.float64, copy=True)
             ts -= np.mean(ts)
             if getattr(self, "detrend_pixel", False) and T >= 5:
                 from scipy.ndimage import uniform_filter1d
@@ -2533,11 +2627,11 @@ class SpectralWidget(QWidget):
             ax.clear()
             ax.plot(t_axis, ts)
             det_tag = " [Detrend]" if getattr(self, "detrend_pixel", False) else ""
-            if is_5d:
-                title_t = f"Ch {c} (Z={z_idx},{x},{y}){det_tag}" if C > 1 else f"Time (Z={z_idx},{x},{y}){det_tag}"
+            if channel_titles is not None and c < len(channel_titles):
+                title_t = f"{channel_titles[c]}{det_tag}"
             else:
                 title_t = f"Channel {c} - Time Domain{det_tag}" if C > 1 else f"Time Domain{det_tag}"
-            ax.set_title(title_t, fontsize=9.5 if C > 1 else None)
+            ax.set_title(title_t, fontsize=9.0 if C > 1 else None)
             ax.set_xlabel(t_label)
             
             cursor = ax.axvline(self.current_time_index * x_scale, color='red', linestyle='dotted')

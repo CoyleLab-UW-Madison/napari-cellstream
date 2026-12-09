@@ -324,3 +324,144 @@ def test_compact_resizability_square_aspect_and_self_contained_zarr_tables(tmp_p
         assert "cell_data" in bare_data and len(bare_data["cell_data"]) == 6
     finally:
         sw.close()
+
+
+def test_cell_inspector_sync_modes_physics_and_ui(tmp_path):
+    """Verify Continuous Phase-Aligned, Pole A-B, Cell Mean, and Peak Carrier px inspector modes."""
+    from napari._qt.qt_event_loop import get_qapp
+    from napari_cellstream._cell_explorer_widget import compute_cell_inspector_traces
+
+    app = get_qapp()
+
+    # 1. Physics check on a synthetic 3-channel traveling-wave cell with heavy pixel shot noise + common-mode flicker
+    T, H, W = 96, 24, 24
+    dt_s = 2.0
+    t = np.arange(T, dtype=np.float64) * dt_s
+    f0_hz = 0.055          # 55 mHz traveling wave
+    f_flicker_hz = 0.018   # 18 mHz spatially uniform lamp flicker (should cancel to ~0 in Phase-Aligned & Pole A-B)
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    dy, dx = yy - 11.5, xx - 11.5
+    rr = np.hypot(dy, dx)
+    mask_2d = ((rr <= 8.5) & (rr >= 2.5)).astype(np.int32)  # ~200-pixel cortical ring
+    phi_spatial = np.arctan2(dy, dx)                        # continuous 0..2pi traveling phase
+
+    rng = np.random.default_rng(42)
+    flicker = 80.0 * np.cos(2.0 * np.pi * f_flicker_hz * t)[:, None, None]
+
+    # ch0 = strong carrier; ch1 = weak in-phase responder buried in shot noise; ch2 = weak anti-phase responder
+    ch0 = 1000.0 + 40.0 * np.cos(2.0 * np.pi * f0_hz * t[:, None, None] + phi_spatial[None, :, :]) + flicker
+    ch1 = (
+        800.0
+        + 4.0 * np.cos(2.0 * np.pi * f0_hz * t[:, None, None] + phi_spatial[None, :, :])
+        + flicker
+        + rng.normal(0.0, 12.0, size=(T, H, W))
+    )
+    ch2 = (
+        800.0
+        + 4.0 * np.cos(2.0 * np.pi * f0_hz * t[:, None, None] + phi_spatial[None, :, :] + np.pi)
+        + flicker
+        + rng.normal(0.0, 12.0, size=(T, H, W))
+    )
+    movie = np.stack([ch0, ch1, ch2], axis=1).astype(np.float32)
+
+    res_cont = compute_cell_inspector_traces(
+        movie, mask_2d, cell_id=1, mode="Phase-Aligned (Continuous)", carrier_channel=0, dt_s=dt_s, min_freq_mhz=30.0, max_freq_mhz=120.0
+    )
+    res_pole = compute_cell_inspector_traces(
+        movie, mask_2d, cell_id=1, mode="Pole A-B (Carrier-Aligned)", carrier_channel=0, dt_s=dt_s, min_freq_mhz=30.0, max_freq_mhz=120.0
+    )
+    res_mean = compute_cell_inspector_traces(
+        movie, mask_2d, cell_id=1, mode="Cell Mean", carrier_channel=0, dt_s=dt_s
+    )
+    assert res_cont is not None and res_pole is not None and res_mean is not None
+
+    tr_c = res_cont["traces_tc"]
+    tr_p = res_pole["traces_tc"]
+    tr_m = res_mean["traces_tc"]
+
+    # Trim edge frames slightly for Hilbert check
+    sl = slice(8, T - 8)
+    corr_in_cont = float(np.corrcoef(tr_c[sl, 0], tr_c[sl, 1])[0, 1])
+    corr_anti_cont = float(np.corrcoef(tr_c[sl, 0], tr_c[sl, 2])[0, 1])
+    corr_in_pole = float(np.corrcoef(tr_p[sl, 0], tr_p[sl, 1])[0, 1])
+    corr_anti_pole = float(np.corrcoef(tr_p[sl, 0], tr_p[sl, 2])[0, 1])
+
+    # Exact in-phase (+1) vs anti-phase (-1) recovery even under 3:1 single-pixel shot noise!
+    assert corr_in_cont > 0.88
+    assert corr_anti_cont < -0.88
+    assert corr_in_pole > 0.80
+    assert corr_anti_pole < -0.80
+
+    # Continuous Phase-Aligned recovers strictly more traveling-wave carrier amplitude than binary Pole A-B
+    amp_cont = float(np.std(tr_c[sl, 0]))
+    amp_pole = float(np.std(tr_p[sl, 0]))
+    assert amp_cont > amp_pole * 1.15
+
+    # Exact common-mode flicker rejection: adding 80-amplitude uniform flicker changes aligned traces by < 1e-3
+    movie_no_flicker = np.stack([ch0 - flicker, ch1 - flicker, ch2 - flicker], axis=1).astype(np.float32)
+    tr_c_nf = compute_cell_inspector_traces(
+        movie_no_flicker, mask_2d, cell_id=1, mode="Phase-Aligned (Continuous)", carrier_channel=0, dt_s=dt_s, min_freq_mhz=30.0, max_freq_mhz=120.0
+    )["traces_tc"]
+    tr_p_nf = compute_cell_inspector_traces(
+        movie_no_flicker, mask_2d, cell_id=1, mode="Pole A-B (Carrier-Aligned)", carrier_channel=0, dt_s=dt_s, min_freq_mhz=30.0, max_freq_mhz=120.0
+    )["traces_tc"]
+    assert float(np.max(np.abs(tr_c[:, 0] - tr_c_nf[:, 0]))) < 1e-3
+    assert float(np.max(np.abs(tr_p[:, 0] - tr_p_nf[:, 0]))) < 1e-3
+
+    # Hann-windowed spectrum check: Cell Mean cancels wave & keeps flicker, while aligned traces show clean 55 mHz peak
+    freqs_mhz = np.fft.rfftfreq(T, d=dt_s) * 1000.0
+    k_flick = int(np.argmin(np.abs(freqs_mhz - 18.0)))
+    k_wave = int(np.argmin(np.abs(freqs_mhz - 55.0)))
+    hw = np.hanning(T)
+    fft_cont_ch0 = np.abs(np.fft.rfft(tr_c[:, 0] * hw))
+    fft_pole_ch0 = np.abs(np.fft.rfft(tr_p[:, 0] * hw))
+    fft_mean_ch0 = np.abs(np.fft.rfft((tr_m[:, 0] - np.mean(tr_m[:, 0])) * hw))
+    assert fft_mean_ch0[k_flick] > fft_mean_ch0[k_wave] * 5.0
+    assert fft_cont_ch0[k_flick] < fft_cont_ch0[k_wave] * 0.01
+    assert fft_pole_ch0[k_flick] < fft_pole_ch0[k_wave] * 0.01
+
+    # 2. Uniform whole-cell flash edge case (coherence_r > 0.85 -> does NOT subtract out uniform oscillation)
+    ch0_flash = 1000.0 + 30.0 * np.cos(2.0 * np.pi * f0_hz * t[:, None, None]) * np.ones((1, H, W))
+    mov_flash = np.stack([ch0_flash, ch0_flash], axis=1).astype(np.float32)
+    res_flash = compute_cell_inspector_traces(
+        mov_flash, mask_2d, cell_id=1, mode="Phase-Aligned (Continuous)", carrier_channel=0, dt_s=dt_s
+    )
+    assert res_flash is not None
+    assert res_flash["coherence_r"] > 0.95
+    assert float(np.std(res_flash["traces_tc"][sl, 0])) > 18.0
+
+    # 3. Live UI switching across all 4 modes inside CellExplorerWidget + SpectralWidget
+    zpath, _ = _build_synthetic_unified_zarr(tmp_path, stem="sync_modes")
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        root_item, _ = sw.load_result_from_zarr(str(zpath), show_dialog=False)
+        cell_item = _find_child_item(root_item, "cell_data")
+        sw.on_tree_item_double_clicked(cell_item, 0)
+        app.processEvents()
+        ce = sw.cell_explorer
+        assert ce is not None
+
+        ce.select_cell(1)
+        for mode_str, expect_tok in [
+            ("Phase-Aligned (Continuous)", "Phase-Aligned"),
+            ("Pole A-B (Carrier-Aligned)", "Pole A-B"),
+            ("Cell Mean", "Cell Mean"),
+            ("Peak Carrier px", "Channel 0"),
+        ]:
+            ce.inspector_mode_combo.setCurrentText(mode_str)
+            app.processEvents()
+            t0 = sw._axes[0, 0].get_title()
+            assert expect_tok in t0, f"Expected '{expect_tok}' in title '{t0}' for mode '{mode_str}'"
+
+        # Switch back to Phase-Aligned and verify `refresh_plots()` keeps the cell trace instead of reverting to single px
+        ce.inspector_mode_combo.setCurrentText("Phase-Aligned (Continuous)")
+        app.processEvents()
+        sw.refresh_plots()
+        app.processEvents()
+        assert "Phase-Aligned" in sw._axes[0, 0].get_title()
+    finally:
+        sw.close()
