@@ -255,3 +255,72 @@ def test_zarr_table_discovery_double_click_fov_linking_and_chained_gating(tmp_pa
         assert df_live is not None and len(df_live) == 6
     finally:
         sw.close()
+
+
+def test_compact_resizability_square_aspect_and_self_contained_zarr_tables(tmp_path):
+    """Verify free window shrinking (no QComboBox/QLabel size lock), 1:1 square plot aspect, and Parquet-free Zarr loading."""
+    from napari._qt.qt_event_loop import get_qapp
+    from napari_cellstream._cell_explorer_widget import write_dataframe_to_zarr_group
+
+    app = get_qapp()
+    zpath, df_orig = _build_synthetic_unified_zarr(tmp_path, stem="self_contained")
+    df_orig["construct_name"] = ["MccB_pos", "MccB_pos", "low_expr", "neg_ctrl", "drift", "MccB_pos"]
+
+    # Embed table directly inside `<zarr>/tables/fft_cells` AND delete the external `.parquet` file!
+    root_rw = zarr.open_group(str(zpath), mode="a")
+    write_dataframe_to_zarr_group(root_rw, "fft_cells", df_orig)
+    parquet_fp = tmp_path / "self_contained_fft_cells.parquet"
+    parquet_fp.unlink()
+    assert not parquet_fp.exists()
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        root_item, data = sw.load_result_from_zarr(str(zpath), show_dialog=False)
+        # Raw `/tables` column arrays are hidden from tree clutter while `cell_data` DataFrame is loaded cleanly!
+        assert "tables" not in data
+        assert "cell_data" in data
+        df_loaded = data["cell_data"]
+        assert len(df_loaded) == 6
+        assert list(df_loaded["construct_name"]) == list(df_orig["construct_name"])
+        assert np.allclose(df_loaded["Green_488_lock_in_z_mean"], df_orig["Green_488_lock_in_z_mean"])
+
+        cell_item = _find_child_item(root_item, "cell_data")
+        sw.on_tree_item_double_clicked(cell_item, 0)
+        app.processEvents()
+        ce = sw.cell_explorer
+        assert ce is not None
+
+        # Verify compact minimum size hint so users can shrink the window freely on laptop/HiDPI screens
+        min_hint = ce.minimumSizeHint()
+        assert min_hint.width() <= 520, f"Window min width locked too wide: {min_hint.width()}"
+        assert min_hint.height() <= 460, f"Window min height locked too tall: {min_hint.height()}"
+        ce.resize(400, 420)
+        app.processEvents()
+        assert ce.width() == 400 and ce.height() == 420
+
+        # Verify 1:1 square scatter box aspect ratio by default, and free aspect when unchecked
+        assert ce.square_aspect_check.isChecked() is True
+        assert abs(float(ce.ax.get_box_aspect()) - 1.0) < 1e-6
+        ce.square_aspect_check.setChecked(False)
+        app.processEvents()
+        assert ce.ax.get_box_aspect() is None
+        ce.square_aspect_check.setChecked(True)
+        app.processEvents()
+
+        # Verify selected-cell readout updates dynamically when switching axes
+        ce.select_cell(1)
+        ce.x_combo.setCurrentText("area_px")
+        app.processEvents()
+        assert "area_px=" in ce.cell_readout_label.text() or "area=64 px" in ce.cell_readout_label.text()
+
+        # Also verify fallback synthesis when NEITHER `/tables/` NOR `.parquet` exists
+        zpath_bare, _ = _build_synthetic_unified_zarr(tmp_path, stem="bare_zarr")
+        (tmp_path / "bare_zarr_fft_cells.parquet").unlink()
+        _, bare_data = sw.load_result_from_zarr(str(zpath_bare), show_dialog=False)
+        assert "cell_data" in bare_data and len(bare_data["cell_data"]) == 6
+    finally:
+        sw.close()

@@ -53,6 +53,7 @@ from qtpy.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -284,6 +285,68 @@ def synthesize_cell_dataframe_from_result_dict(
     return pd.DataFrame(rows) if rows else None
 
 
+def write_dataframe_to_zarr_group(root_group: Any, table_name: str, df: pd.DataFrame) -> None:
+    """
+    Embed a single-cell `pd.DataFrame` directly inside `<zarr>/tables/<table_name>`
+    using pure numeric/boolean 1D Zarr arrays + JSON string metadata (Zarr v2 & v3 compatible).
+    """
+    if df is None or len(df) == 0:
+        return
+    tables_grp = root_group.require_group("tables")
+    if table_name in tables_grp:
+        del tables_grp[table_name]
+    tgrp = tables_grp.create_group(table_name)
+
+    def _put_1d(grp: Any, key: str, arr: np.ndarray) -> None:
+        if hasattr(grp, "create_array"):
+            try:
+                grp.create_array(key, data=arr, overwrite=True)
+                return
+            except TypeError:
+                grp.create_array(name=key, data=arr, overwrite=True)
+                return
+        grp.array(key, arr, overwrite=True)
+
+    col_order = [str(c) for c in df.columns]
+    str_cols: Dict[str, List[Any]] = {}
+    col_dtypes: Dict[str, str] = {}
+
+    for col in df.columns:
+        cname = str(col)
+        s = df[col]
+        col_dtypes[cname] = str(s.dtype)
+        if pd.api.types.is_bool_dtype(s):
+            _put_1d(tgrp, cname, s.to_numpy(dtype=np.bool_, copy=True))
+        elif pd.api.types.is_integer_dtype(s) and not s.isna().any():
+            _put_1d(tgrp, cname, s.to_numpy(dtype=np.int64, copy=True))
+        elif pd.api.types.is_numeric_dtype(s):
+            _put_1d(tgrp, cname, pd.to_numeric(s, errors="coerce").to_numpy(dtype=np.float64, copy=True))
+        else:
+            str_cols[cname] = [None if pd.isna(v) else str(v) for v in s.tolist()]
+
+    tgrp.attrs["format"] = "cellstream_table_v1"
+    tgrp.attrs["n_rows"] = int(len(df))
+    tgrp.attrs["columns"] = col_order
+    tgrp.attrs["dtypes"] = col_dtypes
+    tgrp.attrs["string_columns"] = str_cols
+
+
+def read_dataframe_from_zarr_group(table_group: Any) -> Optional[pd.DataFrame]:
+    """Reconstruct a `pd.DataFrame` embedded inside `<zarr>/tables/<table_name>`."""
+    attrs = dict(getattr(table_group, "attrs", {}) or {})
+    if attrs.get("format") != "cellstream_table_v1":
+        return None
+    cols = list(attrs.get("columns") or [])
+    str_cols = dict(attrs.get("string_columns") or {})
+    data: Dict[str, Any] = {}
+    for col in cols:
+        if hasattr(table_group, "__contains__") and col in table_group:
+            data[col] = np.asarray(table_group[col][...])
+        elif col in str_cols:
+            data[col] = str_cols[col]
+    return pd.DataFrame(data) if data else None
+
+
 def discover_zarr_cell_dataframes(
     zarr_dir: str | os.PathLike,
     zarr_root: Any,
@@ -292,16 +355,37 @@ def discover_zarr_cell_dataframes(
     """
     Auto-discover single-cell measurement DataFrames associated with a unified `cellstream` Zarr store.
 
-    Checks:
+    Checks (in priority order):
+      0. Self-contained `<zarr>/tables/*` embedded Zarr table groups (no external Parquet required)
       1. `zarr_root.attrs` (`fft_cells_table`, `cells_table`, `tracks_table`)
       2. Sibling `<stem>_fft_cells.parquet`/`.csv` and `<stem>_cells.parquet`/`.csv`
       3. Cropped `cells/cell_*` or `cell_*` Zarr group attributes (`cellstream-explorer` stores)
-      4. On-the-fly synthesis from `masks` + full-field Zarr maps if no table file exists
+      4. On-the-fly synthesis from `masks` + full-field Zarr maps if no table exists
     """
     zpath = Path(os.path.abspath(str(zarr_dir)))
     stem = zpath.name[:-5] if zpath.name.lower().endswith(".zarr") else zpath.stem
 
+    # 0. Check embedded `/tables/*` directly inside the Zarr store first
+    embedded_items: List[Tuple[str, pd.DataFrame]] = []
+    if hasattr(zarr_root, "__contains__") and "tables" in zarr_root:
+        t_root = zarr_root["tables"]
+        if hasattr(t_root, "keys"):
+            name_map = {
+                "fft_cells": "fft_cell_data",
+                "fft_cell_data": "fft_cell_data",
+                "cells": "cell_data",
+                "cell_data": "cell_data",
+                "tracks": "tracks_data",
+                "tracks_data": "tracks_data",
+            }
+            for tname in sorted(t_root.keys()):
+                df_emb = read_dataframe_from_zarr_group(t_root[tname])
+                if df_emb is not None and len(df_emb) > 0:
+                    lbl = name_map.get(str(tname), f"{tname}_data" if not str(tname).endswith("_data") else str(tname))
+                    embedded_items.append((lbl, df_emb))
+
     found_by_file: Dict[Path, Tuple[str, pd.DataFrame]] = {}
+    embedded_labels = {lbl for lbl, _ in embedded_items}
     attrs = dict(getattr(zarr_root, "attrs", {}) or {})
 
     attr_candidates = [
@@ -315,6 +399,8 @@ def discover_zarr_cell_dataframes(
             attr_candidates.append((label, v_attr))
 
     for key_label, raw_p in attr_candidates:
+        if key_label in embedded_labels:
+            continue
         if isinstance(raw_p, str) and raw_p.strip():
             resolved = _resolve_candidate_table_path(raw_p, zpath)
             if resolved is not None and resolved.resolve() not in found_by_file:
@@ -329,13 +415,15 @@ def discover_zarr_cell_dataframes(
         ("cell_data", zpath.parent / f"{stem}_cells.csv"),
     ]
     for key_label, cand_p in sibling_specs:
+        if key_label in embedded_labels:
+            continue
         if cand_p.is_file() and cand_p.resolve() not in found_by_file:
             df = _read_table_file(cand_p)
             if df is not None and len(df) > 0:
                 found_by_file[cand_p.resolve()] = (key_label, df)
 
     out: Dict[str, pd.DataFrame] = {}
-    items = list(found_by_file.values())
+    items = embedded_items + list(found_by_file.values())
     if len(items) == 1:
         # Expose single table cleanly as `cell_data`
         out["cell_data"] = items[0][1]
@@ -466,7 +554,8 @@ class CellExplorerWidget(QWidget):
         self.spectral_widget = spectral_widget
 
         self.setWindowTitle("CellStream • Single-Cell Explorer & Gating")
-        self.resize(860, 760)
+        self.setMinimumSize(320, 300)
+        self.resize(720, 540)
         self.setStyleSheet(
             """
             QWidget { background-color: #1c2026; color: #e6edf3; font-size: 12px; }
@@ -533,79 +622,151 @@ class CellExplorerWidget(QWidget):
     # ------------------------------------------------------------------
     # UI Construction
     # ------------------------------------------------------------------
+    @staticmethod
+    def _make_shrinkable_combo(min_chars: int = 8) -> QComboBox:
+        """Create a `QComboBox` whose long item strings never lock the window's minimum width."""
+        cb = QComboBox()
+        cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(min_chars)
+        cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        cb.currentTextChanged.connect(cb.setToolTip)
+        return cb
+
     def _build_ui(self) -> None:
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(10, 8, 10, 8)
-        root_layout.setSpacing(6)
+        root_layout.setContentsMargins(6, 6, 6, 6)
+        root_layout.setSpacing(4)
 
-        # Top source bar: dataset label + linked Masks layer + Measure / Dock buttons
+        # Horizontal splitter: Left = 1:1 Scatter Canvas + Readout | Right = Scrollable Controls & Gating
+        main_splitter = QSplitter(Qt.Horizontal)
+        main_splitter.setChildrenCollapsible(True)
+
+        # ---------------- LEFT PANE: Toolbar + Square Scatter Plot + Selected Cell Readout ----------------
+        plot_frame = QFrame()
+        plot_frame.setMinimumSize(180, 180)
+        plot_layout = QVBoxLayout(plot_frame)
+        plot_layout.setContentsMargins(0, 0, 2, 0)
+        plot_layout.setSpacing(3)
+
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(6)
         self.source_label = QLabel("Source: (no table loaded)")
         self.source_label.setStyleSheet("font-weight: 600; color: #58a6ff;")
+        self.source_label.setMinimumWidth(40)
+        self.source_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         top_bar.addWidget(self.source_label, 1)
 
-        top_bar.addWidget(QLabel("Masks Layer:"))
-        self.masks_layer_combo = QComboBox()
-        self.masks_layer_combo.setMinimumWidth(160)
-        self.masks_layer_combo.currentIndexChanged.connect(self._on_masks_layer_combo_changed)
-        top_bar.addWidget(self.masks_layer_combo)
+        self.dock_btn = QPushButton("Dock")
+        self.dock_btn.setToolTip("Dock or float this explorer inside the Napari viewer window")
+        self.dock_btn.clicked.connect(self.toggle_napari_dock)
+        self.dock_btn.setVisible(bool(hasattr(self.viewer, "window") and hasattr(self.viewer.window, "add_dock_widget")))
+        top_bar.addWidget(self.dock_btn, 0)
+        plot_layout.addLayout(top_bar, 0)
 
-        self.measure_layers_btn = QPushButton("Measure Active Layers")
+        self.fig = Figure(figsize=(4.2, 4.2), facecolor="#12161c")
+        self.ax = self.fig.add_subplot(111)
+        self.canvas = FigureCanvas(self.fig)
+        self.canvas.setMinimumSize(140, 140)
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        self.toolbar = NavigationToolbar(self.canvas, plot_frame)
+        self.toolbar.setMinimumWidth(40)
+        self.toolbar.setStyleSheet(
+            "QToolBar { background-color: #2d333b; border: 1px solid #3b434f; border-radius: 4px; spacing: 2px; padding: 1px; }"
+            "QToolButton { background-color: #373e47; border-radius: 3px; padding: 1px; }"
+            "QToolButton:hover { background-color: #444c56; }"
+        )
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_mouse_press)
+
+        plot_layout.addWidget(self.toolbar, 0)
+        plot_layout.addWidget(self.canvas, 1)
+
+        self.cell_readout_label = QLabel("Click any point (or click a cell on the Napari Masks layer) to inspect.")
+        self.cell_readout_label.setWordWrap(False)
+        self.cell_readout_label.setMinimumWidth(40)
+        self.cell_readout_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.cell_readout_label.setStyleSheet(
+            "QLabel { background-color: #161b22; border: 1px solid #30363d; border-radius: 4px; "
+            "padding: 4px 7px; color: #79c0ff; font-family: monospace; font-size: 11px; }"
+        )
+        plot_layout.addWidget(self.cell_readout_label, 0)
+        main_splitter.addWidget(plot_frame)
+
+        # ---------------- RIGHT PANE: Scrollable Sidebar (Axes, Colormap, Options, Gating) ----------------
+        sidebar_scroll = QScrollArea()
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setFrameShape(QFrame.NoFrame)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sidebar_scroll.setMinimumSize(120, 140)
+
+        side_panel = QWidget()
+        side_layout = QVBoxLayout(side_panel)
+        side_layout.setContentsMargins(2, 0, 2, 0)
+        side_layout.setSpacing(6)
+
+        # Masks layer binding row
+        mask_row = QHBoxLayout()
+        mask_row.setSpacing(4)
+        mask_row.addWidget(QLabel("Masks:"))
+        self.masks_layer_combo = self._make_shrinkable_combo(min_chars=6)
+        self.masks_layer_combo.currentIndexChanged.connect(self._on_masks_layer_combo_changed)
+        mask_row.addWidget(self.masks_layer_combo, 1)
+
+        self.measure_layers_btn = QPushButton("Measure")
         self.measure_layers_btn.setToolTip(
             "Build/refresh a single-cell DataFrame from the selected Masks layer and visible Napari Image layers"
         )
         self.measure_layers_btn.clicked.connect(self.measure_from_viewer_layers)
-        top_bar.addWidget(self.measure_layers_btn)
+        mask_row.addWidget(self.measure_layers_btn, 0)
+        side_layout.addLayout(mask_row)
 
-        self.dock_btn = QPushButton("Dock in Napari")
-        self.dock_btn.setToolTip("Dock or float this explorer inside the Napari viewer window")
-        self.dock_btn.clicked.connect(self.toggle_napari_dock)
-        self.dock_btn.setVisible(bool(hasattr(self.viewer, "window") and hasattr(self.viewer.window, "add_dock_widget")))
-        top_bar.addWidget(self.dock_btn)
-
-        root_layout.addLayout(top_bar)
-
-        # Plot & Axis controls group
-        ctrl_group = QGroupBox("Scatter Axes && Colormap")
+        # Scatter Axes & Colormap group (clean vertical stack so long column names read easily)
+        ctrl_group = QGroupBox("Axes && Colormap")
         ctrl_grid = QGridLayout(ctrl_group)
-        ctrl_grid.setContentsMargins(8, 10, 8, 8)
-        ctrl_grid.setHorizontalSpacing(8)
-        ctrl_grid.setVerticalSpacing(6)
+        ctrl_grid.setContentsMargins(6, 8, 6, 6)
+        ctrl_grid.setHorizontalSpacing(5)
+        ctrl_grid.setVerticalSpacing(5)
+        ctrl_grid.setColumnStretch(1, 1)
 
-        ctrl_grid.addWidget(QLabel("X-Axis:"), 0, 0)
-        self.x_combo = QComboBox()
-        self.x_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        ctrl_grid.addWidget(QLabel("X:"), 0, 0)
+        self.x_combo = self._make_shrinkable_combo(min_chars=6)
         self.x_combo.currentIndexChanged.connect(self._on_axis_or_color_changed)
         ctrl_grid.addWidget(self.x_combo, 0, 1)
-
-        self.log_x_check = QCheckBox("Log X")
+        self.log_x_check = QCheckBox("Log")
         self.log_x_check.toggled.connect(self.update_plot)
         ctrl_grid.addWidget(self.log_x_check, 0, 2)
 
-        ctrl_grid.addWidget(QLabel("Y-Axis:"), 0, 3)
-        self.y_combo = QComboBox()
-        self.y_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        ctrl_grid.addWidget(QLabel("Y:"), 1, 0)
+        self.y_combo = self._make_shrinkable_combo(min_chars=6)
         self.y_combo.currentIndexChanged.connect(self._on_axis_or_color_changed)
-        ctrl_grid.addWidget(self.y_combo, 0, 4)
-
-        self.log_y_check = QCheckBox("Log Y")
+        ctrl_grid.addWidget(self.y_combo, 1, 1)
+        self.log_y_check = QCheckBox("Log")
         self.log_y_check.toggled.connect(self.update_plot)
-        ctrl_grid.addWidget(self.log_y_check, 0, 5)
+        ctrl_grid.addWidget(self.log_y_check, 1, 2)
 
-        ctrl_grid.addWidget(QLabel("Color By:"), 1, 0)
-        self.color_combo = QComboBox()
+        ctrl_grid.addWidget(QLabel("Color:"), 2, 0)
+        self.color_combo = self._make_shrinkable_combo(min_chars=6)
         self.color_combo.currentIndexChanged.connect(self._on_color_column_changed)
-        ctrl_grid.addWidget(self.color_combo, 1, 1)
+        ctrl_grid.addWidget(self.color_combo, 2, 1, 1, 2)
 
-        ctrl_grid.addWidget(QLabel("Cmap:"), 1, 2)
-        self.cmap_combo = QComboBox()
+        cmap_row = QHBoxLayout()
+        cmap_row.setSpacing(4)
+        self.cmap_combo = self._make_shrinkable_combo(min_chars=5)
         self.cmap_combo.addItems(COLORMAPS)
         self.cmap_combo.currentIndexChanged.connect(self.update_plot)
-        ctrl_grid.addWidget(self.cmap_combo, 1, 3)
+        cmap_row.addWidget(self.cmap_combo, 1)
+        cmap_row.addWidget(QLabel("Pt:"))
+        self.pt_size_spin = QSpinBox()
+        self.pt_size_spin.setRange(6, 220)
+        self.pt_size_spin.setValue(34)
+        self.pt_size_spin.valueChanged.connect(self.update_plot)
+        cmap_row.addWidget(self.pt_size_spin, 0)
+        ctrl_grid.addWidget(QLabel("Cmap:"), 3, 0)
+        ctrl_grid.addLayout(cmap_row, 3, 1, 1, 2)
 
         clim_row = QHBoxLayout()
         clim_row.setSpacing(4)
-        self.auto_clim_check = QCheckBox("Auto Range")
+        self.auto_clim_check = QCheckBox("Auto")
         self.auto_clim_check.setChecked(True)
         self.auto_clim_check.setToolTip("Auto-scale colormap to 1st–99th percentile of gated cells")
         self.auto_clim_check.toggled.connect(self._on_auto_clim_toggled)
@@ -614,175 +775,158 @@ class CellExplorerWidget(QWidget):
         self.cmin_spin = QDoubleSpinBox()
         self.cmin_spin.setRange(-1e12, 1e12)
         self.cmin_spin.setDecimals(2)
+        self.cmin_spin.setMinimumWidth(42)
+        self.cmin_spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
         self.cmin_spin.setEnabled(False)
         self.cmin_spin.valueChanged.connect(self._on_manual_clim_edited)
-        clim_row.addWidget(self.cmin_spin)
+        clim_row.addWidget(self.cmin_spin, 1)
 
         self.cmax_spin = QDoubleSpinBox()
         self.cmax_spin.setRange(-1e12, 1e12)
         self.cmax_spin.setDecimals(2)
         self.cmax_spin.setValue(1.0)
+        self.cmax_spin.setMinimumWidth(42)
+        self.cmax_spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
         self.cmax_spin.setEnabled(False)
         self.cmax_spin.valueChanged.connect(self._on_manual_clim_edited)
-        clim_row.addWidget(self.cmax_spin)
+        clim_row.addWidget(self.cmax_spin, 1)
+        ctrl_grid.addLayout(clim_row, 4, 0, 1, 3)
 
-        ctrl_grid.addLayout(clim_row, 1, 4, 1, 2)
+        # 2x3 compact checkbox grid
+        chk_grid = QGridLayout()
+        chk_grid.setHorizontalSpacing(6)
+        chk_grid.setVerticalSpacing(3)
 
-        # Options strip under axes
-        opt_row = QHBoxLayout()
-        self.hide_sd_check = QCheckBox("Hide *_sd cols")
+        self.square_aspect_check = QCheckBox("Square 1:1")
+        self.square_aspect_check.setChecked(True)
+        self.square_aspect_check.setToolTip("Keep scatter plot axes in a 1:1 square aspect ratio")
+        self.square_aspect_check.toggled.connect(self.update_plot)
+        chk_grid.addWidget(self.square_aspect_check, 0, 0)
+
+        self.hide_sd_check = QCheckBox("Hide *_sd")
         self.hide_sd_check.setChecked(True)
+        self.hide_sd_check.setToolTip("Hide per-cell standard deviation (*_sd) columns from axis dropdowns")
         self.hide_sd_check.toggled.connect(self._rebuild_column_combos)
-        opt_row.addWidget(self.hide_sd_check)
+        chk_grid.addWidget(self.hide_sd_check, 0, 1)
 
-        self.hide_rejected_check = QCheckBox("Hide gated-out points")
+        self.hide_rejected_check = QCheckBox("Hide gated")
         self.hide_rejected_check.setChecked(False)
+        self.hide_rejected_check.setToolTip("Hide gated-out background points from the scatter plot")
         self.hide_rejected_check.toggled.connect(self.update_plot)
-        opt_row.addWidget(self.hide_rejected_check)
+        chk_grid.addWidget(self.hide_rejected_check, 1, 0)
 
-        self.zoom_to_cell_check = QCheckBox("Zoom FOV to cell")
+        self.zoom_to_cell_check = QCheckBox("Zoom FOV")
         self.zoom_to_cell_check.setChecked(False)
-        self.zoom_to_cell_check.setToolTip("Center and zoom the Napari camera on the clicked cell")
-        opt_row.addWidget(self.zoom_to_cell_check)
+        self.zoom_to_cell_check.setToolTip("Center the Napari camera on the clicked cell")
+        chk_grid.addWidget(self.zoom_to_cell_check, 1, 1)
 
         self.sync_inspector_check = QCheckBox("Sync Pixel Inspector")
         self.sync_inspector_check.setChecked(True)
         self.sync_inspector_check.setToolTip(
             "Plot the clicked cell's time trace & mHz spectrum in Spectral Analyzer"
         )
-        opt_row.addWidget(self.sync_inspector_check)
+        chk_grid.addWidget(self.sync_inspector_check, 2, 0, 1, 2)
 
-        opt_row.addStretch(1)
-        opt_row.addWidget(QLabel("Pt Size:"))
-        self.pt_size_spin = QSpinBox()
-        self.pt_size_spin.setRange(6, 220)
-        self.pt_size_spin.setValue(42)
-        self.pt_size_spin.valueChanged.connect(self.update_plot)
-        opt_row.addWidget(self.pt_size_spin)
+        ctrl_grid.addLayout(chk_grid, 5, 0, 1, 3)
+        side_layout.addWidget(ctrl_group)
 
-        ctrl_grid.addLayout(opt_row, 2, 0, 1, 6)
-        root_layout.addWidget(ctrl_group)
-
-        # Central area: Matplotlib Scatter Canvas + Chained Gating Panel
-        mid_splitter = QSplitter(Qt.Vertical)
-
-        plot_frame = QFrame()
-        plot_layout = QVBoxLayout(plot_frame)
-        plot_layout.setContentsMargins(0, 0, 0, 0)
-        plot_layout.setSpacing(2)
-
-        self.fig = Figure(figsize=(7.2, 4.6), facecolor="#12161c")
-        self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvas(self.fig)
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.toolbar = NavigationToolbar(self.canvas, plot_frame)
-        self.toolbar.setStyleSheet(
-            "QToolBar { background-color: #2d333b; border: 1px solid #3b434f; border-radius: 4px; spacing: 4px; padding: 2px; }"
-            "QToolButton { background-color: #373e47; border-radius: 3px; padding: 2px; }"
-            "QToolButton:hover { background-color: #444c56; }"
-        )
-        self.canvas.mpl_connect("button_press_event", self._on_canvas_mouse_press)
-
-        plot_layout.addWidget(self.toolbar)
-        plot_layout.addWidget(self.canvas, 1)
-
-        self.cell_readout_label = QLabel("Click any point (or click a cell on the Napari Masks layer) to inspect.")
-        self.cell_readout_label.setWordWrap(True)
-        self.cell_readout_label.setStyleSheet(
-            "QLabel { background-color: #161b22; border: 1px solid #30363d; border-radius: 4px; "
-            "padding: 5px 8px; color: #79c0ff; font-family: monospace; font-size: 11px; }"
-        )
-        plot_layout.addWidget(self.cell_readout_label)
-        mid_splitter.addWidget(plot_frame)
-
-        # Chained Gating & Aggregation Panel
-        gate_group = QGroupBox("Chained Gating && FOV Filtering")
+        # Chained Gating & FOV Filtering group
+        gate_group = QGroupBox("Chained Gating")
         gate_layout = QVBoxLayout(gate_group)
-        gate_layout.setContentsMargins(8, 10, 8, 8)
-        gate_layout.setSpacing(6)
+        gate_layout.setContentsMargins(6, 8, 6, 6)
+        gate_layout.setSpacing(4)
 
-        gate_btn_row = QHBoxLayout()
-        self.gate_shape_combo = QComboBox()
-        self.gate_shape_combo.addItems(["Polygon Gate", "Box Gate"])
-        gate_btn_row.addWidget(self.gate_shape_combo)
+        g_row1 = QHBoxLayout()
+        g_row1.setSpacing(4)
+        self.gate_shape_combo = self._make_shrinkable_combo(min_chars=5)
+        self.gate_shape_combo.addItems(["Polygon", "Box"])
+        g_row1.addWidget(self.gate_shape_combo, 1)
 
-        self.draw_gate_btn = QPushButton("Draw Gate")
+        self.draw_gate_btn = QPushButton("Draw")
         self.draw_gate_btn.setCheckable(True)
         self.draw_gate_btn.setToolTip(
-            "Polygon: click vertices, double-click or press Enter/close first vertex, then click Apply Gate.\n"
-            "Box: drag rectangle on scatter, then click Apply Gate."
+            "Polygon: click vertices, double-click or close first vertex, then click Apply.\n"
+            "Box: drag rectangle on scatter, then click Apply."
         )
         self.draw_gate_btn.toggled.connect(self._toggle_draw_gate)
-        gate_btn_row.addWidget(self.draw_gate_btn)
+        g_row1.addWidget(self.draw_gate_btn, 1)
 
-        self.apply_gate_btn = QPushButton("Apply Gate")
+        self.apply_gate_btn = QPushButton("Apply")
         self.apply_gate_btn.setEnabled(False)
         self.apply_gate_btn.setStyleSheet(
             "QPushButton:enabled { background-color: #238636; border-color: #2ea043; color: #ffffff; font-weight: 600; }"
         )
         self.apply_gate_btn.clicked.connect(self.apply_drawn_gate)
-        gate_btn_row.addWidget(self.apply_gate_btn)
+        g_row1.addWidget(self.apply_gate_btn, 1)
+        gate_layout.addLayout(g_row1)
 
-        self.undo_gate_btn = QPushButton("Undo Last")
+        g_row2 = QHBoxLayout()
+        g_row2.setSpacing(4)
+        self.undo_gate_btn = QPushButton("Undo")
         self.undo_gate_btn.setEnabled(False)
         self.undo_gate_btn.clicked.connect(self.undo_last_gate)
-        gate_btn_row.addWidget(self.undo_gate_btn)
+        g_row2.addWidget(self.undo_gate_btn, 1)
 
-        self.clear_gates_btn = QPushButton("Clear Gates")
+        self.clear_gates_btn = QPushButton("Clear")
         self.clear_gates_btn.setEnabled(False)
         self.clear_gates_btn.clicked.connect(self.clear_gates)
-        gate_btn_row.addWidget(self.clear_gates_btn)
+        g_row2.addWidget(self.clear_gates_btn, 1)
 
-        self.sync_fov_gate_check = QCheckBox("Live-Filter FOV Masks")
+        self.sync_fov_gate_check = QCheckBox("Filter FOV")
         self.sync_fov_gate_check.setChecked(True)
         self.sync_fov_gate_check.setToolTip(
             "Maintain a 'Gated_Masks' Labels layer on the FOV showing only cells passing all active gates"
         )
         self.sync_fov_gate_check.toggled.connect(self._sync_gated_masks_layer)
-        gate_btn_row.addWidget(self.sync_fov_gate_check)
-        gate_btn_row.addStretch(1)
-        gate_layout.addLayout(gate_btn_row)
+        g_row2.addWidget(self.sync_fov_gate_check, 0)
+        gate_layout.addLayout(g_row2)
 
-        # Gate list + Status / Export row
-        gate_mid_row = QHBoxLayout()
         self.gate_list_widget = QListWidget()
-        self.gate_list_widget.setMaximumHeight(68)
-        gate_mid_row.addWidget(self.gate_list_widget, 3)
+        self.gate_list_widget.setMinimumSize(50, 34)
+        self.gate_list_widget.setMaximumHeight(60)
+        gate_layout.addWidget(self.gate_list_widget)
 
-        io_col = QVBoxLayout()
-        io_row1 = QHBoxLayout()
-        self.save_scheme_btn = QPushButton("Save Scheme (.json)")
+        io_grid = QGridLayout()
+        io_grid.setSpacing(4)
+        self.save_scheme_btn = QPushButton("Save .json")
+        self.save_scheme_btn.setToolTip("Save active chained gating scheme to JSON")
         self.save_scheme_btn.clicked.connect(lambda: self.save_gating_scheme())
-        io_row1.addWidget(self.save_scheme_btn)
+        io_grid.addWidget(self.save_scheme_btn, 0, 0)
 
-        self.load_scheme_btn = QPushButton("Load Scheme (.json)")
+        self.load_scheme_btn = QPushButton("Load .json")
+        self.load_scheme_btn.setToolTip("Load and apply a saved JSON gating scheme")
         self.load_scheme_btn.clicked.connect(lambda: self.load_gating_scheme())
-        io_row1.addWidget(self.load_scheme_btn)
-        io_col.addLayout(io_row1)
+        io_grid.addWidget(self.load_scheme_btn, 0, 1)
 
-        io_row2 = QHBoxLayout()
-        self.push_results_btn = QPushButton("Push Gated -> Results")
+        self.push_results_btn = QPushButton("Push -> Results")
         self.push_results_btn.setToolTip(
             "Add the gated DataFrame and gated FOV Masks back into Spectral Analyzer's Results History"
         )
         self.push_results_btn.clicked.connect(self.push_gated_to_results_history)
-        io_row2.addWidget(self.push_results_btn)
+        io_grid.addWidget(self.push_results_btn, 1, 0)
 
-        self.export_table_btn = QPushButton("Export Gated Table...")
+        self.export_table_btn = QPushButton("Export Table")
+        self.export_table_btn.setToolTip("Export gated single-cell table to Parquet or CSV")
         self.export_table_btn.clicked.connect(lambda: self.export_gated_table())
-        io_row2.addWidget(self.export_table_btn)
-        io_col.addLayout(io_row2)
+        io_grid.addWidget(self.export_table_btn, 1, 1)
+        gate_layout.addLayout(io_grid)
 
-        gate_mid_row.addLayout(io_col, 2)
-        gate_layout.addLayout(gate_mid_row)
-
-        self.gate_status_label = QLabel("Population: 0 / 0 cells (0 gates)")
-        self.gate_status_label.setStyleSheet("color: #3fb950; font-weight: 600;")
+        self.gate_status_label = QLabel("0 / 0 cells (0 gates)")
+        self.gate_status_label.setMinimumWidth(40)
+        self.gate_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.gate_status_label.setStyleSheet("color: #3fb950; font-weight: 600; font-size: 11px;")
         gate_layout.addWidget(self.gate_status_label)
 
-        mid_splitter.addWidget(gate_group)
-        mid_splitter.setSizes([520, 170])
-        root_layout.addWidget(mid_splitter, 1)
+        side_layout.addWidget(gate_group)
+        side_layout.addStretch(1)
+
+        sidebar_scroll.setWidget(side_panel)
+        main_splitter.addWidget(sidebar_scroll)
+        main_splitter.setStretchFactor(0, 3)
+        main_splitter.setStretchFactor(1, 2)
+        main_splitter.setSizes([455, 235])
+
+        root_layout.addWidget(main_splitter, 1)
 
     # ------------------------------------------------------------------
     # Viewer Event Wiring
@@ -827,7 +971,7 @@ class CellExplorerWidget(QWidget):
                 area="right",
                 tabify=True,
             )
-            self.dock_btn.setText("Undock Window")
+            self.dock_btn.setText("Undock")
         else:
             try:
                 self.viewer.window.remove_dock_widget(self._dock_widget_ref)
@@ -835,8 +979,8 @@ class CellExplorerWidget(QWidget):
                 pass
             self._dock_widget_ref = None
             self.setParent(None)
-            self.setWindowFlags(Qt.Window)
-            self.dock_btn.setText("Dock in Napari")
+            self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+            self.dock_btn.setText("Dock")
             self.show()
             self.raise_()
 
@@ -875,7 +1019,9 @@ class CellExplorerWidget(QWidget):
         safe_base = self.root_name.split("(")[0].strip().replace(" ", "_")
         self._gated_layer_name = f"{safe_base}_Gated_Masks"
         self._highlight_layer_name = "Selected_Cell_Highlight"
-        self.source_label.setText(f"{self.root_name}  ->  {self.table_key}  ({len(self.df)} cells)")
+        src_txt = f"{self.root_name}  ->  {self.table_key}  ({len(self.df)} cells)"
+        self.source_label.setText(src_txt)
+        self.source_label.setToolTip(src_txt)
 
         if auto_populate_canvas:
             self._ensure_companion_fov_layers()
@@ -1143,6 +1289,10 @@ class CellExplorerWidget(QWidget):
 
         self.ax.clear()
         self.ax.set_facecolor("#161b22")
+        if hasattr(self, "square_aspect_check") and self.square_aspect_check.isChecked():
+            self.ax.set_box_aspect(1.0)
+        else:
+            self.ax.set_box_aspect(None)
         for spine in self.ax.spines.values():
             spine.set_color("#3b434f")
         self.ax.tick_params(colors="#c9d1d9", labelsize=9)
@@ -1212,7 +1362,7 @@ class CellExplorerWidget(QWidget):
                     linewidths=0.4,
                     zorder=3,
                 )
-                self._colorbar = self.fig.colorbar(sc, ax=self.ax, pad=0.02, fraction=0.046)
+                self._colorbar = self.fig.colorbar(sc, ax=self.ax, pad=0.025, fraction=0.046, shrink=0.92)
                 self._colorbar.set_label(c_col, color="#c9d1d9", fontsize=9)
                 self._colorbar.ax.yaxis.set_tick_params(color="#c9d1d9", labelcolor="#c9d1d9", labelsize=8)
             else:
@@ -1267,25 +1417,27 @@ class CellExplorerWidget(QWidget):
         if self.log_y_check.isChecked():
             self.ax.set_yscale("log")
 
-        self.ax.set_xlabel(x_col, color="#e6edf3", fontsize=10)
-        self.ax.set_ylabel(y_col, color="#e6edf3", fontsize=10)
+        self.ax.set_xlabel(x_col, color="#e6edf3", fontsize=9.5)
+        self.ax.set_ylabel(y_col, color="#e6edf3", fontsize=9.5)
         n_in = int(self.inside_gate.sum())
         n_tot = len(self.df)
         pct = (100.0 * n_in / n_tot) if n_tot > 0 else 0.0
-        short_root = self.root_name if len(self.root_name) <= 48 else (self.root_name[:45] + "...")
         self.ax.set_title(
-            f"{short_root}  •  {n_in}/{n_tot} cells ({pct:.1f}%)",
+            f"{n_in}/{n_tot} cells ({pct:.1f}%)",
             color="#e6edf3",
-            fontsize=10.5,
+            fontsize=10,
             fontweight="bold",
         )
+
+        if self.selected_cell_id is not None:
+            self._refresh_selected_cell_readout()
 
         # Cache clickable points (clickable across visible points)
         click_mask = in_mask if self.hide_rejected_check.isChecked() else valid
         self._plotted_indices = np.where(click_mask)[0]
         self._plotted_xy = np.column_stack([x_all[click_mask], y_all[click_mask]]) if np.any(click_mask) else np.empty((0, 2))
 
-        self.fig.tight_layout()
+        self.fig.tight_layout(pad=0.6)
         self.canvas.draw_idle()
 
     # ------------------------------------------------------------------
@@ -1335,6 +1487,34 @@ class CellExplorerWidget(QWidget):
         except Exception as exc:
             logger.debug(f"FOV->Scatter click lookup skipped: {exc}")
 
+    def _refresh_selected_cell_readout(self) -> None:
+        """Keep the selected-cell banner synchronized with the currently chosen X/Y/Color columns."""
+        if self.selected_cell_id is None or self.df.empty:
+            return
+        cids = self.df[self.id_col].astype(int).to_numpy()
+        matches = np.where(cids == int(self.selected_cell_id))[0]
+        if len(matches) == 0:
+            return
+        row_idx = int(matches[0])
+        row = self.df.iloc[row_idx]
+        x_col = self.x_combo.currentText()
+        y_col = self.y_combo.currentText()
+        c_col = self.color_combo.currentText()
+        gate_tag = "IN GATE" if bool(self.inside_gate[row_idx]) else "GATED OUT"
+        parts = [f"Cell {int(self.selected_cell_id)} [{gate_tag}]"]
+        if "area_px" in row:
+            parts.append(f"area={int(row['area_px'])} px")
+        if "centroid_y" in row and "centroid_x" in row:
+            parts.append(f"(y={float(row['centroid_y']):.1f}, x={float(row['centroid_x']):.1f})")
+        for col_nm in dict.fromkeys([x_col, y_col, c_col]):
+            if col_nm and col_nm != "None" and col_nm in row:
+                val = row[col_nm]
+                if isinstance(val, (int, float, np.floating, np.integer)) and np.isfinite(val):
+                    parts.append(f"{col_nm}={float(val):.3g}")
+        txt = "  |  ".join(parts)
+        self.cell_readout_label.setText(txt)
+        self.cell_readout_label.setToolTip(txt)
+
     def select_cell(self, cell_id: int, from_fov: bool = False) -> bool:
         """Select `cell_id` across the scatter plot, FOV `Labels` + `Shapes` highlight, camera, and Pixel Inspector."""
         if self.df.empty:
@@ -1347,23 +1527,7 @@ class CellExplorerWidget(QWidget):
         row_idx = int(matches[0])
         row = self.df.iloc[row_idx]
         self.selected_cell_id = int(cell_id)
-
-        # 1. Update detailed readout banner
-        x_col = self.x_combo.currentText()
-        y_col = self.y_combo.currentText()
-        c_col = self.color_combo.currentText()
-        gate_tag = "IN GATE" if bool(self.inside_gate[row_idx]) else "GATED OUT"
-        parts = [f"Cell {int(cell_id)} [{gate_tag}]"]
-        if "area_px" in row:
-            parts.append(f"area={int(row['area_px'])} px")
-        if "centroid_y" in row and "centroid_x" in row:
-            parts.append(f"(y={float(row['centroid_y']):.1f}, x={float(row['centroid_x']):.1f})")
-        for col_nm in dict.fromkeys([x_col, y_col, c_col]):
-            if col_nm and col_nm != "None" and col_nm in row:
-                val = row[col_nm]
-                if isinstance(val, (int, float, np.floating, np.integer)) and np.isfinite(val):
-                    parts.append(f"{col_nm}={float(val):.3g}")
-        self.cell_readout_label.setText("  |  ".join(parts))
+        self._refresh_selected_cell_readout()
 
         # 2. Highlight on FOV masks layer + Shapes callout overlay
         interior_yx: Optional[Tuple[int, int]] = None

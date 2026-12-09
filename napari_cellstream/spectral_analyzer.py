@@ -44,6 +44,7 @@ from ._cell_explorer_widget import (
     discover_zarr_cell_dataframes,
     is_mask_key_or_array,
     synthesize_cell_dataframe_from_result_dict,
+    write_dataframe_to_zarr_group,
 )
 from ._long_movie_widgets import ALL_LONG_MOVIE_TOOLS
 from ._3d_tools_widgets import ALL_3D_TOOLS, set_viewer_5d_cache, set_viewer_vocoder3d_cache
@@ -2782,7 +2783,9 @@ class SpectralWidget(QWidget):
         """Open (or update and focus) the Single-Cell Scatter, FOV Inspector & Chained Gating window."""
         if self.cell_explorer is None:
             self.cell_explorer = CellExplorerWidget(viewer=self.viewer, spectral_widget=self)
-            self.cell_explorer.setWindowFlags(Qt.Window)
+            self.cell_explorer.setWindowFlags(
+                Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
+            )
 
         self.cell_explorer.set_context(
             df=df,
@@ -2847,7 +2850,9 @@ class SpectralWidget(QWidget):
         # Fallback: open explorer and measure directly from active Napari Labels + Image layers
         if self.cell_explorer is None:
             self.cell_explorer = CellExplorerWidget(viewer=self.viewer, spectral_widget=self)
-            self.cell_explorer.setWindowFlags(Qt.Window)
+            self.cell_explorer.setWindowFlags(
+                Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
+            )
         self.cell_explorer.measure_from_viewer_layers()
         self.cell_explorer.show()
         self.cell_explorer.raise_()
@@ -2989,9 +2994,10 @@ class SpectralWidget(QWidget):
         if not file_path:
             return
 
-        # Write to zarr (extracting any embedded DataFrames as companion Parquet tables so Zarr stays array-clean)
+        # Write to zarr (embedding DataFrames inside <zarr>/tables/* AND saving companion Parquet sidecars)
         try:
             zarr_payload = data
+            embedded_dfs = {}
             if isinstance(data, dict):
                 from cellstream.io import save_dataframe_safely
 
@@ -3002,6 +3008,7 @@ class SpectralWidget(QWidget):
                     if k_entry == "_attrs":
                         continue
                     if isinstance(v_entry, pd.DataFrame):
+                        embedded_dfs[str(k_entry)] = v_entry
                         tbl_fp = f"{stem_base}_{k_entry}.parquet"
                         saved_tbl = save_dataframe_safely(v_entry, tbl_fp)
                         attr_name = "fft_cells_table" if "fft" in str(k_entry).lower() else "cells_table"
@@ -3019,6 +3026,11 @@ class SpectralWidget(QWidget):
             except ImportError:
                 # Fallback to local implementation
                 self.local_write_to_zarr(zarr_payload, file_path)
+
+            if embedded_dfs:
+                root_out = zarr.open_group(str(file_path), mode="a")
+                for tbl_key, tbl_df in embedded_dfs.items():
+                    write_dataframe_to_zarr_group(root_out, tbl_key, tbl_df)
             
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.information(self, "Save Successful", f"Successfully saved to:\n{file_path}")
@@ -3244,8 +3256,8 @@ class SpectralWidget(QWidget):
         if hasattr(zarr_item, "items"):
             d = {}
             for name, child in zarr_item.items():
-                # Protect against pulling virtual keys if the item is a custom wrapper
-                if name == "_attrs":
+                # Protect against pulling virtual keys or raw embedded table column groups into the array tree
+                if name in ("_attrs", "tables"):
                     continue
                 d[name] = self.local_load_zarr_to_dict(child)
             
