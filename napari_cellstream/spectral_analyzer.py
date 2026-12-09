@@ -206,12 +206,14 @@ def build_pipeline_toml_for_result(
         max_bin = int(attrs.get("max_bin", 128))
         max_mhz = float(attrs.get("max_freq_mhz", 0.0) or 0.0)
         norm_h = bool(attrs.get("normalize_histogram", True))
+        save_spec = bool(attrs.get("save_full_spectra", False))
         lines.extend(
             [
                 "[[jobs]]",
                 'name = "fft_features"',
                 'type = "fft"',
                 "process_full_field = true",
+                f"save_full_spectra = {'true' if save_spec else 'false'}",
                 "cutoff_frequency_bin = 1",
                 f"max_bin = {max_bin}",
                 f"normalize_histogram = {'true' if norm_h else 'false'}",
