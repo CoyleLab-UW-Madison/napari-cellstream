@@ -1,0 +1,257 @@
+"""Offscreen Qt + Napari integration tests for Single-Cell Explorer, FOV linking, and Chained Gating."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import napari
+from napari.components import ViewerModel
+from napari.layers import Image, Labels, Shapes
+import napari.viewer
+import numpy as np
+import pandas as pd
+import zarr
+
+from napari_cellstream.spectral_analyzer import SpectralWidget
+
+
+def _build_synthetic_unified_zarr(root_dir: Path, stem: str = "fov_demo") -> tuple[Path, pd.DataFrame]:
+    """Create a realistic unified `cellstream` `.zarr` + companion `*_fft_cells.parquet` with 6 distinct cells."""
+    zpath = root_dir / f"{stem}.zarr"
+    T, C, H, W = 40, 2, 48, 64
+    dt_s = 2.0
+    t = np.arange(T, dtype=np.float32) * dt_s
+
+    masks = np.zeros((H, W), dtype=np.int32)
+    # 6 rectangular cells at distinct spatial boxes with distinct frequencies & responder lock-in Z
+    specs = [
+        # (cid, y0, y1, x0, x1, freq_mhz, car_z, green_expr, lock_in_z)
+        (1, 4, 12, 4, 12, 45.0, 12.0, 1800.0, 9.5),
+        (2, 4, 12, 22, 30, 52.0, 14.5, 2200.0, 12.2),
+        (3, 4, 12, 42, 50, 48.0, 11.0, 400.0, 0.8),     # low expression
+        (4, 26, 36, 6, 16, 60.0, 15.0, 1950.0, -0.4),   # high expr, non-responder
+        (5, 26, 36, 26, 36, 18.0, 2.1, 2100.0, 6.0),    # sub-band drift artifact (low freq & low car_z)
+        (6, 26, 36, 46, 56, 55.0, 13.2, 2500.0, 14.8),
+    ]
+
+    movie = np.full((T, C, H, W), 100.0, dtype=np.float32)
+    lock_in_z_map = np.zeros((1, C, H, W), dtype=np.float32)
+    car_z_map = np.zeros((1, C, H, W), dtype=np.float32)
+
+    rows = []
+    for cid, y0, y1, x0, x1, f_mhz, cz, g_expr, lz in specs:
+        masks[y0:y1, x0:x1] = cid
+        f_hz = f_mhz / 1000.0
+        osc_car = 120.0 * np.sin(2.0 * np.pi * f_hz * t)[:, None, None]
+        osc_resp = (35.0 if lz > 4.0 else 1.5) * np.sin(2.0 * np.pi * f_hz * t)[:, None, None]
+        movie[:, 0, y0:y1, x0:x1] = 1000.0 + osc_car
+        movie[:, 1, y0:y1, x0:x1] = g_expr + osc_resp
+        lock_in_z_map[0, 1, y0:y1, x0:x1] = lz
+        car_z_map[0, 0, y0:y1, x0:x1] = cz
+        car_z_map[0, 1, y0:y1, x0:x1] = max(0.5, lz)
+
+        ys, xs = np.nonzero(masks == cid)
+        rows.append(
+            {
+                "cell_id": cid,
+                "area_px": int(len(ys)),
+                "centroid_y": float(ys.mean()),
+                "centroid_x": float(xs.mean()),
+                "MinD_561_frequencies_mhz_mean": f_mhz,
+                "MinD_561_frequencies_mhz_sd": 1.2,
+                "MinD_561_queried_z_score_mean": cz,
+                "MinD_561_queried_z_score_sd": 0.8,
+                "MinD_561_levels": 1000.0,
+                "Green_488_levels": g_expr,
+                "Green_488_lock_in_z_mean": lz,
+                "Green_488_lock_in_z_sd": 0.9,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    parquet_path = root_dir / f"{stem}_fft_cells.parquet"
+    df.to_parquet(parquet_path, index=False)
+
+    store = zarr.open_group(str(zpath), mode="w")
+    store.create_array("processed", data=movie, overwrite=True) if hasattr(store, "create_array") else store.array("processed", movie)
+    store.create_array("masks", data=masks, overwrite=True) if hasattr(store, "create_array") else store.array("masks", masks)
+    fft_grp = store.require_group("fft").require_group("processed")
+    if hasattr(fft_grp, "create_array"):
+        fft_grp.create_array("lock_in_z", data=lock_in_z_map, overwrite=True)
+        fft_grp.create_array("queried_z_score", data=car_z_map, overwrite=True)
+    else:
+        fft_grp.array("lock_in_z", lock_in_z_map)
+        fft_grp.array("queried_z_score", car_z_map)
+
+    store.attrs["acquisition"] = {
+        "dt_s": dt_s,
+        "fs_hz": 1.0 / dt_s,
+        "channel_names": ["MinD_561", "Green_488"],
+        "sizes": {"T": T, "Z": 1, "C": C, "Y": H, "X": W},
+    }
+    store.attrs["fft_cells_table"] = str(parquet_path)
+    return zpath, df
+
+
+def _find_child_item(parent_item, key_name: str):
+    for i in range(parent_item.childCount()):
+        ch = parent_item.child(i)
+        if ch.text(0) == key_name:
+            return ch
+        nested = _find_child_item(ch, key_name)
+        if nested is not None:
+            return nested
+    return None
+
+
+def test_zarr_table_discovery_double_click_fov_linking_and_chained_gating(tmp_path):
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    zpath1, df1 = _build_synthetic_unified_zarr(tmp_path, stem="fov_01")
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        # 1. Load unified Zarr -> auto-discovers companion `*_fft_cells.parquet` as `cell_data`
+        loaded = sw.load_result_from_zarr(str(zpath1), show_dialog=False)
+        assert loaded is not None
+        root_item, data = loaded
+        assert "cell_data" in data
+        assert isinstance(data["cell_data"], pd.DataFrame)
+        assert len(data["cell_data"]) == 6
+
+        cell_item = _find_child_item(root_item, "cell_data")
+        masks_item = _find_child_item(root_item, "masks")
+        lockin_item = _find_child_item(root_item, "lock_in_z")
+        assert cell_item is not None and "DataFrame [6 rows" in cell_item.text(1)
+        assert masks_item is not None
+        assert lockin_item is not None
+
+        # 2. Double-clicking `masks` creates a proper Napari Labels layer (not Image)
+        sw.on_tree_item_double_clicked(masks_item, 0)
+        app.processEvents()
+        masks_layers = [lyr for lyr in vm.layers if isinstance(lyr, Labels)]
+        assert len(masks_layers) == 1
+        assert masks_layers[0].data.shape == (48, 64)
+
+        # 3. Double-clicking 4D `(1, C, Y, X)` static FFT feature squeezes leading singleton to `(C, Y, X)`
+        sw.on_tree_item_double_clicked(lockin_item, 0)
+        app.processEvents()
+        lockin_lyr = vm.layers[f"{root_item.text(0)}_fft_processed_lock_in_z"]
+        assert isinstance(lockin_lyr, Image)
+        assert lockin_lyr.data.shape == (2, 48, 64)
+
+        # 4. Double-clicking `cell_data` opens CellExplorerWidget & auto-populates movie layer + smart axes
+        sw.on_tree_item_double_clicked(cell_item, 0)
+        app.processEvents()
+        ce = sw.cell_explorer
+        assert ce is not None and ce.isVisible()
+        assert len(ce.df) == 6
+        # *_sd columns hidden when toggled on; smart defaults pick Green_488_levels & Green_488_lock_in_z_mean
+        assert ce.x_combo.currentText() == "Green_488_levels"
+        assert ce.y_combo.currentText() == "Green_488_lock_in_z_mean"
+        assert ce.color_combo.currentText() == "MinD_561_frequencies_mhz_mean"
+
+        # 5. Scatter -> FOV cell inspection (highlight Shapes + selected_label + camera zoom + Pixel Inspector mHz)
+        ce.zoom_to_cell_check.setChecked(True)
+        ce.sync_inspector_check.setChecked(True)
+        ok = ce.select_cell(2)
+        app.processEvents()
+        assert ok is True
+        assert ce.selected_cell_id == 2
+        assert masks_layers[0].selected_label == 2
+        assert "Selected_Cell_Highlight" in vm.layers
+        assert isinstance(vm.layers["Selected_Cell_Highlight"], Shapes)
+        assert len(vm.layers["Selected_Cell_Highlight"].data) == 1
+        # Camera centered inside cell 2 (y in 4..12, x in 22..30)
+        cam_y, cam_x = vm.camera.center[-2], vm.camera.center[-1]
+        assert 4.0 <= cam_y <= 12.0 and 22.0 <= cam_x <= 30.0
+        # Pixel Inspector synced to an interior pixel of cell 2 and rendered mHz frequency axis
+        assert sw.last_x is not None and sw.last_y is not None
+        assert int(masks_layers[0].data[sw.last_x, sw.last_y]) == 2
+        assert "mHz" in sw._axes[1, 0].get_xlabel()
+
+        # 6. Reverse FOV -> Scatter click: clicking inside cell 6 (y=30, x=50) selects cell 6 on scatter
+        fake_fov_click = SimpleNamespace(button=1, modifiers=(), position=(0.0, 0.0, 30.0, 50.0))
+        ce._on_viewer_mouse_click(vm, fake_fov_click)
+        app.processEvents()
+        assert ce.selected_cell_id == 6
+        assert "Cell 6" in ce.cell_readout_label.text()
+
+        # 7. Chained 2D Gating (`AND` logic across two different 2D scatter views!)
+        # Gate 1: bona fide MinD carrier oscillation (freq >= 30 mHz AND carrier Z >= 8.0) -> drops cell 5
+        ce.apply_box_gate(
+            xmin=30.0,
+            xmax=100.0,
+            ymin=8.0,
+            ymax=30.0,
+            x_col="MinD_561_frequencies_mhz_mean",
+            y_col="MinD_561_queried_z_score_mean",
+            name="BonaFide_MinD_Carrier",
+        )
+        assert set(ce.get_gated_dataframe()["cell_id"].tolist()) == {1, 2, 3, 4, 6}
+
+        # Gate 2: high expression (>= 1000) AND positive in-phase lock-in Z (>= 4.0) -> keeps ONLY {1, 2, 6}!
+        ce.apply_box_gate(
+            xmin=1000.0,
+            xmax=5000.0,
+            ymin=4.0,
+            ymax=30.0,
+            x_col="Green_488_levels",
+            y_col="Green_488_lock_in_z_mean",
+            name="InPhase_Green_Responders",
+        )
+        app.processEvents()
+        expected_ids = {1, 2, 6}
+        assert set(ce.get_gated_dataframe()["cell_id"].tolist()) == expected_ids
+
+        # Live FOV Gated_Masks layer contains ONLY cell IDs {1, 2, 6}!
+        gated_lyr_name = ce._gated_layer_name
+        assert gated_lyr_name in vm.layers
+        gated_fov_ids = set(int(x) for x in np.unique(vm.layers[gated_lyr_name].data)) - {0}
+        assert gated_fov_ids == expected_ids
+
+        # 8. Save gating scheme JSON (`cellstream-explorer` schema), clear gates, and reload onto a 2nd FOV
+        scheme_fp = tmp_path / "responder_gate_scheme.json"
+        saved_scheme = ce.save_gating_scheme(file_path=scheme_fp, scheme_name="Shiye_Green_Responders")
+        assert saved_scheme is not None and Path(saved_scheme).is_file()
+        raw_json = json.loads(Path(saved_scheme).read_text(encoding="utf-8"))
+        assert raw_json["version"] == "1.0"
+        assert len(raw_json["gates"]) == 2
+
+        ce.clear_gates()
+        app.processEvents()
+        assert len(ce.get_gated_dataframe()) == 6
+        assert gated_lyr_name not in vm.layers
+
+        # Reload scheme -> restores exact {1, 2, 6} population and FOV Gated_Masks layer
+        assert ce.load_gating_scheme(saved_scheme) is True
+        app.processEvents()
+        assert set(ce.get_gated_dataframe()["cell_id"].tolist()) == expected_ids
+        assert gated_lyr_name in vm.layers
+
+        # 9. Push Gated -> Results History & Export Gated Table
+        pushed = ce.push_gated_to_results_history()
+        assert pushed is not None
+        assert len(pushed["gated_cell_data"]) == 3
+        assert set(int(x) for x in np.unique(pushed["gated_masks"])) - {0} == expected_ids
+
+        exported_tbl = ce.export_gated_table(tmp_path / "gated_responders.parquet")
+        assert exported_tbl is not None and Path(exported_tbl).is_file()
+        df_reloaded = pd.read_parquet(exported_tbl)
+        assert set(df_reloaded["cell_id"].tolist()) == expected_ids
+
+        # 10. Measure Active Layers works directly on Napari Image + Labels layers
+        df_live = ce.measure_from_viewer_layers()
+        assert df_live is not None and len(df_live) == 6
+    finally:
+        sw.close()

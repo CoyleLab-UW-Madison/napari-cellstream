@@ -39,6 +39,12 @@ from cellstream.cwt import cwt
 from ._fft_widget import fft_gui_widget
 from ._cwt_widget import generate_cwt_features_widget
 from ._stft_widget import stft_gui_widget
+from ._cell_explorer_widget import (
+    CellExplorerWidget,
+    discover_zarr_cell_dataframes,
+    is_mask_key_or_array,
+    synthesize_cell_dataframe_from_result_dict,
+)
 from ._long_movie_widgets import ALL_LONG_MOVIE_TOOLS
 from ._3d_tools_widgets import ALL_3D_TOOLS, set_viewer_5d_cache, set_viewer_vocoder3d_cache
 from ._image_tools_widgets import (
@@ -346,6 +352,7 @@ class SpectralWidget(QWidget):
         self.reg3d_count = 0
         self.vocoder3d_count = 0
         self.results_dict = {}
+        self.cell_explorer: Optional[CellExplorerWidget] = None
         
         # Default settings
         self.wavelet = "gmw"
@@ -533,6 +540,14 @@ class SpectralWidget(QWidget):
         self.load_zarr_button = QPushButton("Load Zarr")
         self.load_zarr_button.clicked.connect(self.load_result_from_zarr)
         buttons_layout.addWidget(self.load_zarr_button)
+
+        self.explore_cells_button = QPushButton("Explore Cells")
+        self.explore_cells_button.setToolTip(
+            "Open interactive Single-Cell Scatter, Bidirectional FOV Cell Inspector, and Chained Gating "
+            "(or double-click any cell DataFrame in Results History)"
+        )
+        self.explore_cells_button.clicked.connect(self.open_selected_in_cell_explorer)
+        buttons_layout.addWidget(self.explore_cells_button)
         
         self.delete_result_button = QPushButton("Trash")
         self.delete_result_button.setStyleSheet("color: #ff6b6b;")
@@ -2693,15 +2708,29 @@ class SpectralWidget(QWidget):
                 pass
         self._lazy_streams = []
 
+        if getattr(self, "cell_explorer", None) is not None:
+            try:
+                self.cell_explorer.close()
+            except Exception:
+                pass
+            self.cell_explorer = None
+
         super().closeEvent(event)
 
     def populate_tree(self, root_item, data):
         """Recursively populate the tree items under the root_item."""
+        import pandas as pd
+
         if isinstance(data, dict):
             for k, v in data.items():
                 child = QTreeWidgetItem(root_item)
                 child.setText(0, str(k))
                 self.populate_tree(child, v)
+        elif isinstance(data, pd.DataFrame):
+            root_item.setText(
+                1,
+                f"DataFrame [{len(data)} rows x {len(data.columns)} cols] (double-click to explore)",
+            )
         elif isinstance(data, (torch.Tensor, np.ndarray)):
             shape_str = "x".join(map(str, data.shape))
             dtype_str = str(data.dtype)
@@ -2712,13 +2741,8 @@ class SpectralWidget(QWidget):
         else:
             root_item.setText(1, f"{type(data).__name__}: {str(data)}")
 
-    def on_tree_item_double_clicked(self, item, column):
-        """Handle double clicks on leaf tree items to add them to the canvas."""
-        # Only add leaf items (items with no children)
-        if item.childCount() > 0:
-            return
-
-        # Find the path of keys from root to leaf
+    def _resolve_tree_item_value(self, item):
+        """Return `(root_item, root_data, path, leaf_value)` for a `QTreeWidgetItem`."""
         path = []
         curr = item
         while curr is not None:
@@ -2726,16 +2750,14 @@ class SpectralWidget(QWidget):
             curr = curr.parent()
         path.reverse()
 
-        # Find the root item to get the data dictionary
         root_item = item
         while root_item.parent() is not None:
             root_item = root_item.parent()
 
         data = self.results_dict.get(id(root_item))
         if data is None:
-            return
+            return root_item, None, path, None
 
-        # Traverse the dictionary using the path (skipping path[0] which is the root name)
         val = data
         for key in path[1:]:
             if isinstance(val, dict):
@@ -2744,11 +2766,116 @@ class SpectralWidget(QWidget):
                 elif key.isdigit() and int(key) in val:
                     val = val[int(key)]
                 else:
-                    logger.warning(f"Key {key} not found in dictionary data.")
-                    return
+                    return root_item, data, path, None
             else:
-                logger.warning("Encountered non-dict before leaf was reached.")
-                return
+                return root_item, data, path, None
+        return root_item, data, path, val
+
+    def open_cell_explorer(
+        self,
+        df,
+        root_data: Optional[dict] = None,
+        root_name: str = "Result",
+        table_key: str = "cell_data",
+        auto_populate_canvas: bool = True,
+    ) -> CellExplorerWidget:
+        """Open (or update and focus) the Single-Cell Scatter, FOV Inspector & Chained Gating window."""
+        if self.cell_explorer is None:
+            self.cell_explorer = CellExplorerWidget(viewer=self.viewer, spectral_widget=self)
+            self.cell_explorer.setWindowFlags(Qt.Window)
+
+        self.cell_explorer.set_context(
+            df=df,
+            root_data=root_data,
+            root_name=root_name,
+            table_key=table_key,
+            auto_populate_canvas=auto_populate_canvas,
+        )
+        self.cell_explorer.show()
+        self.cell_explorer.raise_()
+        self.cell_explorer.activateWindow()
+        return self.cell_explorer
+
+    def open_selected_in_cell_explorer(self, *_: Any):
+        """Open Single-Cell Explorer on the selected Results History DataFrame/result, or measure active layers."""
+        import pandas as pd
+
+        current_item = self.results_tree.currentItem()
+        if current_item is None and self.results_tree.topLevelItemCount() > 0:
+            current_item = self.results_tree.topLevelItem(self.results_tree.topLevelItemCount() - 1)
+
+        if current_item is not None:
+            root_item, root_data, path, val = self._resolve_tree_item_value(current_item)
+            root_name = root_item.text(0)
+            if isinstance(val, pd.DataFrame):
+                return self.open_cell_explorer(
+                    df=val,
+                    root_data=root_data if isinstance(root_data, dict) else None,
+                    root_name=root_name,
+                    table_key=path[-1],
+                )
+            if isinstance(root_data, dict):
+                for pref_key in ("fft_cell_data", "cell_data", "cells_df", "gated_cell_data", "tracks_df", "tracks_data"):
+                    if isinstance(root_data.get(pref_key), pd.DataFrame):
+                        return self.open_cell_explorer(
+                            df=root_data[pref_key],
+                            root_data=root_data,
+                            root_name=root_name,
+                            table_key=pref_key,
+                        )
+                for k_sub, v_sub in root_data.items():
+                    if isinstance(v_sub, pd.DataFrame):
+                        return self.open_cell_explorer(
+                            df=v_sub,
+                            root_data=root_data,
+                            root_name=root_name,
+                            table_key=str(k_sub),
+                        )
+                synth_df = synthesize_cell_dataframe_from_result_dict(root_data, source_name=root_name)
+                if synth_df is not None and len(synth_df) > 0:
+                    root_data["cell_data"] = synth_df
+                    child = QTreeWidgetItem(root_item)
+                    child.setText(0, "cell_data")
+                    self.populate_tree(child, synth_df)
+                    return self.open_cell_explorer(
+                        df=synth_df,
+                        root_data=root_data,
+                        root_name=root_name,
+                        table_key="cell_data",
+                    )
+
+        # Fallback: open explorer and measure directly from active Napari Labels + Image layers
+        if self.cell_explorer is None:
+            self.cell_explorer = CellExplorerWidget(viewer=self.viewer, spectral_widget=self)
+            self.cell_explorer.setWindowFlags(Qt.Window)
+        self.cell_explorer.measure_from_viewer_layers()
+        self.cell_explorer.show()
+        self.cell_explorer.raise_()
+        self.cell_explorer.activateWindow()
+        return self.cell_explorer
+
+    def on_tree_item_double_clicked(self, item, column):
+        """Handle double clicks on leaf tree items to add layers to canvas or open Single-Cell Explorer."""
+        import pandas as pd
+
+        # Only act on leaf items (items with no children)
+        if item.childCount() > 0:
+            return
+
+        root_item, data, path, val = self._resolve_tree_item_value(item)
+        if data is None or val is None:
+            return
+
+        # Open Single-Cell Scatter & Gating Explorer when double-clicking a DataFrame
+        if isinstance(val, pd.DataFrame):
+            self.open_cell_explorer(
+                df=val,
+                root_data=data if isinstance(data, dict) else None,
+                root_name=path[0],
+                table_key=path[-1],
+            )
+            logger.info(f"Opened Single-Cell Explorer for {path[0]} -> {path[-1]} ({len(val)} rows).")
+            return
 
         # Add to canvas if it's a tensor or array
         if isinstance(val, (torch.Tensor, np.ndarray)):
@@ -2760,17 +2887,34 @@ class SpectralWidget(QWidget):
             layer_meta = {}
             if isinstance(data, dict) and isinstance(data.get("_attrs"), dict) and "acquisition" in data["_attrs"]:
                 layer_meta["acquisition"] = data["_attrs"]["acquisition"]
+
+            leaf_key = path[-1] if path else ""
+            if is_mask_key_or_array(leaf_key, val):
+                val_lbl = val.astype(np.int32, copy=False)
+                add_kw = {"name": layer_name, "metadata": layer_meta}
+                scale = self._resolve_napari_scale(val_lbl, layer_meta.get("acquisition"))
+                if scale is not None:
+                    add_kw["scale"] = scale
+                self.viewer.add_labels(val_lbl, **add_kw)
+                logger.info(f"Added mask Labels layer {layer_name} to napari canvas.")
+                return
+
+            # Static full-field FFT maps saved as (1, C, Y, X) in Zarr align across all T frames when squeezed to (C, Y, X)
+            val_disp = val
+            if val_disp.ndim == 4 and val_disp.shape[0] == 1 and any(str(p).lower() == "fft" for p in path):
+                val_disp = val_disp[0]
+
             add_kw = {"name": layer_name, "metadata": layer_meta}
-            scale = self._resolve_napari_scale(val, layer_meta.get("acquisition"))
+            scale = self._resolve_napari_scale(val_disp, layer_meta.get("acquisition"))
             if scale is not None:
                 add_kw["scale"] = scale
-            self.viewer.add_image(val, **add_kw)
+            self.viewer.add_image(val_disp, **add_kw)
             logger.info(f"Added {layer_name} to napari canvas.")
         else:
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.information(
                 self, "Not an Image/Array",
-                f"Selected item value is: {val}\n(Only arrays and tensors can be added to the canvas)"
+                f"Selected item value is: {val}\n(Only arrays, tensors, and DataFrames can be opened)"
             )
 
     def save_result_to_zarr(self):
@@ -2781,21 +2925,18 @@ class SpectralWidget(QWidget):
             QMessageBox.warning(self, "No Selection", "Please select a result or item from the tree.")
             return
 
-        # Find root item
-        root_item = current_item
-        while root_item.parent() is not None:
-            root_item = root_item.parent()
-
-        data = self.results_dict.get(id(root_item))
+        root_item, data, path, selected_val = self._resolve_tree_item_value(current_item)
         if data is None:
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.warning(self, "No Data", "Could not find the data associated with the selected item.")
             return
 
         import pandas as pd
-        if isinstance(data, pd.DataFrame):
+        target_df = selected_val if isinstance(selected_val, pd.DataFrame) else (data if isinstance(data, pd.DataFrame) else None)
+        if target_df is not None:
             # Save DataFrames as Parquet (or CSV fallback if pyarrow is absent)
-            suggested_name = root_item.text(0).replace(" ", "_").replace("=", "-").replace(",", "") + ".parquet"
+            name_src = "_".join(path) if isinstance(selected_val, pd.DataFrame) else root_item.text(0)
+            suggested_name = name_src.replace(" ", "_").replace("=", "-").replace(",", "") + ".parquet"
             file_path, _ = QFileDialog.getSaveFileName(
                 self,
                 "Save DataFrame",
@@ -2806,7 +2947,7 @@ class SpectralWidget(QWidget):
                 return
             try:
                 from cellstream.io import save_dataframe_safely
-                saved_path = save_dataframe_safely(data, file_path)
+                saved_path = save_dataframe_safely(target_df, file_path)
                 from qtpy.QtWidgets import QMessageBox
                 QMessageBox.information(self, "Save Successful", f"Successfully saved DataFrame to:\n{saved_path}")
             except Exception as e:
@@ -2848,14 +2989,36 @@ class SpectralWidget(QWidget):
         if not file_path:
             return
 
-        # Write to zarr
+        # Write to zarr (extracting any embedded DataFrames as companion Parquet tables so Zarr stays array-clean)
         try:
+            zarr_payload = data
+            if isinstance(data, dict):
+                from cellstream.io import save_dataframe_safely
+
+                stem_base = file_path[:-5] if file_path.lower().endswith(".zarr") else file_path
+                attrs_copy = dict(data.get("_attrs") or {}) if isinstance(data.get("_attrs"), dict) else {}
+                clean_dict = {}
+                for k_entry, v_entry in data.items():
+                    if k_entry == "_attrs":
+                        continue
+                    if isinstance(v_entry, pd.DataFrame):
+                        tbl_fp = f"{stem_base}_{k_entry}.parquet"
+                        saved_tbl = save_dataframe_safely(v_entry, tbl_fp)
+                        attr_name = "fft_cells_table" if "fft" in str(k_entry).lower() else "cells_table"
+                        attrs_copy.setdefault(attr_name, str(saved_tbl))
+                        attrs_copy[f"{k_entry}_table"] = str(saved_tbl)
+                    else:
+                        clean_dict[k_entry] = v_entry
+                if attrs_copy:
+                    clean_dict["_attrs"] = attrs_copy
+                zarr_payload = clean_dict
+
             try:
                 from cellstream.io import write_to_zarr
-                write_to_zarr(data, file_path)
+                write_to_zarr(zarr_payload, file_path)
             except ImportError:
                 # Fallback to local implementation
-                self.local_write_to_zarr(data, file_path)
+                self.local_write_to_zarr(zarr_payload, file_path)
             
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.information(self, "Save Successful", f"Successfully saved to:\n{file_path}")
@@ -2919,15 +3082,19 @@ class SpectralWidget(QWidget):
             logger.error(f"Error exporting TOML pipeline: {exc}")
             QMessageBox.critical(self, "Export Failed", f"Failed to write TOML file:\n{exc}")
 
-    def load_result_from_zarr(self):
-        """Load a saved Zarr store directory and display its tree structure in the table."""
-        dir_path = QFileDialog.getExistingDirectory(
-            self,
-            "Select Zarr Store Directory",
-            ""
-        )
-        if not dir_path:
-            return
+    def load_result_from_zarr(self, dir_path: Optional[str] = None, show_dialog: bool = True):
+        """Load a saved Zarr store directory (and any companion single-cell tables) into Results History."""
+        # Note: QPushButton.clicked passes a boolean `checked` arg, so verify dir_path is a real path
+        if not isinstance(dir_path, (str, os.PathLike)) or not str(dir_path).strip():
+            dir_path = QFileDialog.getExistingDirectory(
+                self,
+                "Select Zarr Store Directory",
+                ""
+            )
+            if not dir_path:
+                return None
+        else:
+            dir_path = str(dir_path)
 
         try:
             # Open zarr store (compatible with both Zarr v2 and v3)
@@ -2935,12 +3102,18 @@ class SpectralWidget(QWidget):
             
             # Load zarr to dictionary recursively
             data = self.local_load_zarr_to_dict(root)
+
+            # Auto-discover companion or embedded single-cell DataFrames (`fft_cells_table`, `cells_table`, cropped `cells/`, etc.)
+            if isinstance(data, dict):
+                cell_tables = discover_zarr_cell_dataframes(dir_path, root, loaded_dict=data)
+                for tbl_key, tbl_df in cell_tables.items():
+                    data[tbl_key] = tbl_df
             
             # Generate root name based on directory name
-            import os
-            dir_name = os.path.basename(dir_path)
+            norm_dir = os.path.normpath(dir_path)
+            dir_name = os.path.basename(norm_dir)
             if not dir_name:
-                dir_name = os.path.basename(os.path.dirname(dir_path))
+                dir_name = os.path.basename(os.path.dirname(norm_dir))
             
             root_name = f"Loaded_{dir_name}"
             
@@ -2949,20 +3122,27 @@ class SpectralWidget(QWidget):
             root_item.setText(0, root_name)
             
             if isinstance(data, dict):
-                root_item.setText(1, f"Dict ({len(data)} keys)")
+                n_keys = sum(1 for k in data.keys() if k != "_attrs")
+                root_item.setText(1, f"Dict ({n_keys} keys)")
             else:
-                root_item.setText(1, f"Zarr Array")
+                root_item.setText(1, "Zarr Array")
                 
             self.populate_tree(root_item, data)
             self.results_dict[id(root_item)] = data
+            root_item.setExpanded(True)
+            self.results_tree.setCurrentItem(root_item)
             
-            from qtpy.QtWidgets import QMessageBox
-            QMessageBox.information(self, "Load Successful", f"Successfully loaded Zarr store from:\n{dir_path}")
+            if show_dialog:
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.information(self, "Load Successful", f"Successfully loaded Zarr store from:\n{dir_path}")
+            return root_item, data
             
         except Exception as e:
             logger.error(f"Error loading from zarr: {e}")
-            from qtpy.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "Load Failed", f"Failed to load Zarr store:\n{str(e)}")
+            if show_dialog:
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.critical(self, "Load Failed", f"Failed to load Zarr store:\n{str(e)}")
+            raise
 
     def delete_selected_result(self):
         """Delete the selected result from the tree and purge it from memory/viewer."""
