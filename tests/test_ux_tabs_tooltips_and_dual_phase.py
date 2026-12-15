@@ -266,7 +266,7 @@ def test_fft_vocoder_lock_in_single_cell_and_dual_phase_unmix_e2e(tmp_path):
         eg()
         app.processEvents()
 
-        # Verify DataFrame stored in Results History + painted layer + summary figure!
+        # Verify DataFrame stored in Results History + painted layer + summary figure + auto-opened Cell Explorer!
         _, df_out = sw._get_selected_result_entry()
         assert isinstance(df_out, pd.DataFrame)
         assert len(df_out) == 2
@@ -280,6 +280,12 @@ def test_fft_vocoder_lock_in_single_cell_and_dual_phase_unmix_e2e(tmp_path):
         assert abs(float(row1["seat_2_theta_deg"]) - (-36.0)) < 1.5
         assert "CellMap_seat_1_amp" in [l.name for l in vm.layers]
         assert eg._last_summary_fig is not None
+        assert eg.open_in_cell_explorer.value is True
+        assert sw.cell_explorer is not None and sw.cell_explorer.isVisible()
+        assert sw.cell_explorer.x_combo.currentText() == "seat_1_amp"
+        assert sw.cell_explorer.y_combo.currentText() == "seat_2_amp"
+        assert sw.cell_explorer.color_combo.currentText() == "ch0_freq_mhz"
+        assert sw.cell_explorer.masks_layer_combo.currentText() == "cell_masks"
 
         # Verify Export Table button writes Parquet (or safe CSV fallback) and CSV cleanly
         from cellstream.io import load_dataframe_safely
@@ -300,6 +306,7 @@ def test_fft_vocoder_lock_in_single_cell_and_dual_phase_unmix_e2e(tmp_path):
         sw.fft_gui.use_vocoder.value = False
         sw.fft_gui.query_carrier_peaks.value = False
         sw.extract_cells_gui.include_dual_phase_unmix.value = False
+        sw.extract_cells_gui.open_in_cell_explorer.value = True
         sw.close()
         app.processEvents()
 
@@ -379,5 +386,108 @@ def test_cwt_split_at_and_time_resolved_dual_phase_extraction():
         sw.cwt_gui.normalize_histogram.value = True
         sw.cwt_gui.mean_center.value = False
         sw.extract_cells_gui.include_dual_phase_unmix.value = False
+        sw.extract_cells_gui.open_in_cell_explorer.value = True
+        sw.close()
+        app.processEvents()
+
+
+def test_cell_explorer_smart_defaults_and_full_fft_lock_in_z():
+    from napari._qt.qt_event_loop import get_qapp
+    from napari_cellstream._cell_explorer_widget import _choose_smart_default_columns
+
+    # 1. Verify smart default column selection for dual-phase and standard FFT single-cell tables
+    x_dp, y_dp, c_dp = _choose_smart_default_columns(
+        ["cell_id", "area_px", "ch0_freq_mhz", "ch1_mean_adu", "ch1_lock_in_z", "seat_1_amp", "seat_2_amp"]
+    )
+    assert (x_dp, y_dp, c_dp) == ("seat_1_amp", "seat_2_amp", "ch0_freq_mhz")
+
+    x_fft, y_fft, c_fft = _choose_smart_default_columns(
+        ["cell_id", "area_px", "ch0_mean_adu", "ch1_mean_adu", "ch0_freq_mhz", "ch1_lock_in", "ch1_lock_in_z"]
+    )
+    assert (x_fft, y_fft, c_fft) == ("ch1_mean_adu", "ch1_lock_in_z", "ch0_freq_mhz")
+
+    # 2. Verify full 4D FFT spectra are forwarded for coherent off-carrier lock_in_z and open_in_cell_explorer toggle works
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        sw.show()
+        rng = np.random.default_rng(7)
+        arr, masks, acq = _make_3ch_dual_phase_movie(T=128, H=20, W=20)
+        # Add mild realistic Gaussian noise so off-carrier matched-filter sigma_1d_cell > 0
+        arr = (arr + rng.normal(0.0, 0.25, size=arr.shape)).astype(np.float32)
+        img_lyr = vm.add_image(arr, name="fft_lockin_z_movie", metadata={"acquisition": acq})
+        vm.add_labels(np.zeros_like(masks), name="other_masks")
+        vm.add_labels(masks, name="target_masks")
+        vm.layers.selection.active = img_lyr
+        sw._sync_dt_spin_from_active_layer()
+        app.processEvents()
+
+        sw.select_tool("Spectral", "FFT Features")
+        fg = sw.fft_gui
+        fg.use_mhz_band.value = True
+        fg.min_freq_mhz.value = 20.0
+        fg.max_freq_mhz.value = 120.0
+        fg.return_amplitude.value = True
+        fg.return_phase.value = True
+        fg.return_z_score.value = True
+        fg.query_carrier_peaks.value = True
+        fg.use_vocoder.value = False
+        fg.carrier_channel.value = 0
+        fg.return_lock_in.value = True
+        fg.lock_in_phase_mode.value = "dual_phase"
+        fg.use_gpu.value = False
+        fg()
+        _await_condition(app, lambda: "FFT_lock_in" in [l.name for l in vm.layers])
+
+        _, sel_fft = sw._get_selected_result_entry()
+        assert sel_fft is not None and "full_amplitude" in sel_fft and "phase" in sel_fft
+        assert getattr(sel_fft["full_amplitude"], "ndim", 0) == 4
+
+        sw.select_tool("Masks & Aggregate", "Extract Single-Cell Data")
+        eg = sw.extract_cells_gui
+        eg.source_mode.value = "Selected Results History"
+        eg.labels_layer_name.value = "target_masks"
+        eg.spatial_weight.value = "carrier"
+        eg.include_dual_phase_unmix.value = False
+        eg.paint_property.value = "None"
+        eg.show_summary_plot.value = False
+        eg.open_in_cell_explorer.value = False
+        eg()
+        app.processEvents()
+        assert sw.cell_explorer is None
+
+        _, df_z = sw._get_selected_result_entry()
+        assert isinstance(df_z, pd.DataFrame) and len(df_z) == 2
+        assert "ch1_lock_in_z" in df_z.columns
+        assert np.all(np.isfinite(df_z["ch1_lock_in_z"].to_numpy()))
+        assert float(df_z["ch1_lock_in_z"].min()) > 5.0
+
+        # Re-select FFT result, convert 4D spectra to numpy (simulating Zarr reload), and run with open_in_cell_explorer=True
+        for i in range(sw.results_tree.topLevelItemCount()):
+            it = sw.results_tree.topLevelItem(i)
+            if it.text(0).startswith("FFT_"):
+                sw.results_tree.setCurrentItem(it)
+                break
+        sel_fft["full_amplitude"] = sel_fft["full_amplitude"].detach().cpu().numpy()
+        sel_fft["phase"] = sel_fft["phase"].detach().cpu().numpy()
+        eg.open_in_cell_explorer.value = True
+        eg()
+        app.processEvents()
+        assert sw.cell_explorer is not None and sw.cell_explorer.isVisible()
+        assert sw.cell_explorer.x_combo.currentText() == "ch1_mean_adu"
+        assert sw.cell_explorer.y_combo.currentText() == "ch1_lock_in_z"
+        assert sw.cell_explorer.color_combo.currentText() == "ch0_freq_mhz"
+        assert sw.cell_explorer.masks_layer_combo.currentText() == "target_masks"
+    finally:
+        sw.fft_gui.return_amplitude.value = True
+        sw.fft_gui.return_phase.value = False
+        sw.fft_gui.return_z_score.value = True
+        sw.fft_gui.return_lock_in.value = False
+        sw.fft_gui.use_vocoder.value = False
+        sw.fft_gui.query_carrier_peaks.value = False
+        sw.extract_cells_gui.include_dual_phase_unmix.value = False
+        sw.extract_cells_gui.open_in_cell_explorer.value = True
         sw.close()
         app.processEvents()

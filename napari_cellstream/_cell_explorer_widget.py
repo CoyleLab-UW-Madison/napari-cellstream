@@ -473,22 +473,42 @@ def _choose_smart_default_columns(cols: Sequence[str]) -> Tuple[str, str, str]:
                     return c
         return None
 
-    # Prefer expression / *_levels_mean or D_mean on X
+    # Dual-phase unmixed tables (`seat_1_amp` vs `seat_2_amp`) take top visual priority!
+    col_lower = {c.lower(): c for c in cols}
+    if "seat_1_amp" in col_lower and "seat_2_amp" in col_lower:
+        x_col = col_lower["seat_1_amp"]
+        y_col = col_lower["seat_2_amp"]
+        color_col = _find_first(
+            [
+                lambda s: ("frequencies_mhz_mean" in s or "freq_mhz" in s) and ("561" in s or "mind" in s or "ch0" in s or "freq_mhz_mean" in s),
+                lambda s: "freq" in s and "mhz" in s,
+                lambda s: "vif" == s,
+                lambda s: "lock_in_z" in s,
+            ]
+        ) or "None"
+        return (x_col, y_col, color_col)
+
+    # Prefer expression / *_levels_mean / *_mean_adu or D_mean on X
     x_col = _find_first(
         [
             lambda s: "levels" in s and ("488" in s or "green" in s or "e_" in s),
             lambda s: "levels" in s,
-            lambda s: s in ("d_mean", "ch0_mean", "ch1_mean"),
-            lambda s: "queried_amplitude_mean" in s or "amp_phys_mean" in s,
+            lambda s: s == "ch1_mean_adu",
+            lambda s: s in ("ch0_mean_adu", "d_mean", "ch0_mean", "ch1_mean"),
+            lambda s: s.endswith("_mean_adu"),
+            lambda s: "queried_amplitude_mean" in s or "amp_phys_mean" in s or s == "ch0_amp",
             lambda s: s not in ("cell_id", "track_id", "centroid_x", "centroid_y", "area_px") and "argmax" not in s,
         ]
     ) or cols[0]
 
-    # Prefer lock_in_z_mean, z_score_mean, or E_mean on Y (distinct from x_col)
+    # Prefer lock_in_z, z_score, lock_in, or E_mean on Y (distinct from x_col)
     y_col = _find_first(
         [
             lambda s: "lock_in_z_mean" in s and ("488" in s or "green" in s) and s != x_col.lower(),
             lambda s: "lock_in_z_mean" in s and s != x_col.lower(),
+            lambda s: s == "ch1_lock_in_z" and s != x_col.lower(),
+            lambda s: "lock_in_z" in s and s != x_col.lower(),
+            lambda s: s == "ch1_lock_in" and s != x_col.lower(),
             lambda s: s in ("e_mean", "z_score_mean", "ch1_mean") and s != x_col.lower(),
             lambda s: ("queried_z_score_mean" in s or "z_score" in s) and s != x_col.lower(),
             lambda s: s != x_col.lower() and s not in ("cell_id", "track_id"),

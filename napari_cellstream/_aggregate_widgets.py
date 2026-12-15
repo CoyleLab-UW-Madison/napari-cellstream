@@ -452,6 +452,14 @@ def _show_matplotlib_dialog(fig, title: str = "CellStream Summary Plot") -> None
             "Default: True. Uncheck for silent batch extraction."
         ),
     },
+    open_in_cell_explorer={
+        "label": "open in Single-Cell Explorer",
+        "tooltip": (
+            "Immediately open the extracted table in the interactive Single-Cell Explorer (`Explore Cells`) with bidirectional FOV cell linking, "
+            "chained gating, and automatic `seat_1_amp` vs `seat_2_amp` axes for 2×2 unmixed results.\n"
+            "Default: True for interactive exploration; uncheck for silent batch extraction."
+        ),
+    },
 )
 def extract_single_cell_widget(
     source_mode: str = "Selected Results History",
@@ -468,6 +476,7 @@ def extract_single_cell_widget(
     seat_2_offset_deg: float = 0.0,
     paint_property: str = "None",
     show_summary_plot: bool = True,
+    open_in_cell_explorer: bool = True,
 ):
     """Aggregate selected spectral features or raw movie over a napari Labels layer."""
     viewer = current_viewer()
@@ -722,12 +731,33 @@ def extract_single_cell_widget(
             if mean_lvls is not None and int(mean_lvls.shape[0]) != C_f:
                 mean_lvls = None
 
+            full_fft_opt = None
+            if (
+                isinstance(sel_obj, dict)
+                and "full_amplitude" in sel_obj
+                and "phase" in sel_obj
+                and getattr(sel_obj["full_amplitude"], "ndim", 0) == 4
+                and getattr(sel_obj["phase"], "ndim", 0) == 4
+            ):
+                fa_t = (
+                    sel_obj["full_amplitude"]
+                    if isinstance(sel_obj["full_amplitude"], torch.Tensor)
+                    else torch.as_tensor(sel_obj["full_amplitude"])
+                )
+                ph_t = (
+                    sel_obj["phase"]
+                    if isinstance(sel_obj["phase"], torch.Tensor)
+                    else torch.as_tensor(sel_obj["phase"])
+                )
+                if tuple(int(s) for s in fa_t.shape[-2:]) == (H_f, W_f) and tuple(int(s) for s in ph_t.shape[-2:]) == (H_f, W_f):
+                    full_fft_opt = {"full_amplitude": fa_t, "phase": ph_t}
             agg = extract_single_cell_data(
                 {"all": torch.from_numpy(m2d_use.astype(np.int64))},
                 maps_3d,
                 mean_levels_image=mean_lvls,
                 spatial_weight=str(spatial_weight),
                 carrier_index=car_idx,
+                full_fft_features=full_fft_opt,
             )["all"]
 
             n_lbls = int(next(iter(agg.values())).shape[1])
@@ -856,6 +886,8 @@ def extract_single_cell_widget(
         "dataframe": df,
         "viewer_layers": extra_layers,
         "summary_fig": summary_fig,
+        "open_in_cell_explorer": bool(open_in_cell_explorer),
+        "labels_layer_name": str(lbl_layer.name),
     }
 
 

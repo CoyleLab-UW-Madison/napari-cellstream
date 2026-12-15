@@ -1790,6 +1790,18 @@ class SpectralWidget(QWidget):
             self.status_label.setText(
                 f"Extracted {n_cells} cells ({len(df)} rows × {df.shape[1]} cols) -> {tname}"
             )
+            if bool(result.get("open_in_cell_explorer", False)) and len(df) > 0:
+                ce = self.open_cell_explorer(
+                    df=df,
+                    root_data=None,
+                    root_name=tname,
+                    table_key=tname,
+                )
+                lbl_pref = result.get("labels_layer_name")
+                if lbl_pref and ce is not None:
+                    idx_m = ce.masks_layer_combo.findText(str(lbl_pref))
+                    if idx_m >= 0:
+                        ce.masks_layer_combo.setCurrentIndex(idx_m)
             return
 
         if isinstance(result, dict) and result.get('action') == 'add_fm_segment_result':
