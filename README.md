@@ -13,24 +13,26 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
 - **`Sync Band -> Transforms`:** Pushes an inspected pixel's frequency band directly into FFT (`max_freq_mhz`), CWT (`use_mhz_band`, `min_freq_mhz`–`max_freq_mhz`), STFT, and **FM Auto-Segment (2D)** parameters without manual bin/scale arithmetic.
 - **Customizable Wavelets:** Supports GMW (`gamma`, `beta`), Morlet (`mu`), Bump, and additional wavelet families with interactive parameter controls.
 
-### 2. Spectral Feature Generation (FFT, CWT & STFT)
-- **Choosing a Transform:**
-  - **FFT** — Best when oscillation frequency and amplitude remain roughly stationary across the movie (fast whole-movie period/SNR barcoding).
-  - **CWT** — Best for transient pulses, agonist-triggered bursts, or sharp time-localized wave packets across scales.
-  - **STFT** — Best for multi-hour recordings where cellular oscillation frequencies drift slowly across cell-cycle stages or treatments.
-- **FFT Features:** Non-blocking GPU/CPU full-image amplitude, normalized amplitude, phase, dominant frequency, and Z-score maps constrained by frequency bin or physical `max_freq_mhz` (with automatic grey-out & bidirectional synchronization).
-- **CWT Features:** Pure-PyTorch continuous wavelet decomposition across scales or physical `mHz` bands; emits 4D `(T, C, Y, X)` napari layers when `num_filter_banks == 1` while preserving canonical shapes in Results History.
-- **STFT Features:** Rolling short-time spectral & FM-frequency maps (`Generate STFT Features`) with rolling baseline detrending (`detrend_window`) for long, non-stationary recordings.
-- **Live Hardware & Memory Telemetry Footer:** Compact bottom status bar indicating active compute acceleration (`CUDA`, Apple Silicon `MPS`, or `CPU`), live `VRAM`/`MPS`/`RAM` usage, one-click GPU/CPU mode switching, and `Free Cache`.
+### 2. Five Workflow-Stage Toolbox Tabs (Mirrors the `cellstream2` Architecture)
+- **`Preprocess`:** **Downsample Image**, **Image Registration** (`WAVE_SAFE` DoG phase correlation & `StackReg` modes), **FIR Filter**, **Hann Filter**, and **Temporal Convolution**.
+- **`Spectral`:**
+  - **FFT Features** — Full-spectrum `(F, C, Y, X)` stacks plus progressive-disclosure **Carrier Peak Querying**, **2-Subwindow Hann Phase Vocoder (`vocoder=True`)**, and static **Carrier Lock-In** (`dual_phase`, `in_phase`, `anti_phase`, `custom_angle`) with automatic camera exposure-delay compensation (`channel_delays_s`).
+  - **CWT Features** — Pure-PyTorch continuous wavelet decomposition across scales or `mHz` bands, **Seam-Safe Epoch Split (`split at frame`)**, and time-resolved **Lock-In** (`dual_phase` / `in_phase` / `anti_phase` / `custom_angle`).
+  - **STFT Features** — Rolling short-time spectral, FM-frequency, and **Lock-In** maps with rolling baseline detrending (`detrend_window`) for multi-hour recordings.
+  - **Dual-Phase Unmix (Pixels)** — Instant closed-form `2 × 2` front-seat (`MinD`) vs. back-seat (`MinE`) pixel unmixing from any FFT, CWT, or STFT Lock-In result (fixed angles or live 2nd-carrier channel).
+  - **False-Color Spectra**, **Hilbert Transform**, and **Phase Features** (velocity vectors, topological defects, streamlines, and **Forward & Backward FTLE**).
+- **`Masks & Aggregate`:**
+  - **FM Auto-Segment (2D / Timeseries + LAP)** — Mask-free oscillating-cell auto-segmentation into editable `FM_Auto_Masks` / `FM_Tracked_Masks`, `FM_Barcode_RGB`, and napari `FM_Tracks`.
+  - **Extract Single-Cell Data** — Aggregates any `Results History` FFT/Vocoder/CWT/STFT dict (using **Carrier-Weighted Spatial Lock-In**) or raw movie over any `Labels` layer, with optional **Dual-Phase Unmix (2×2)**, painted cell maps (`map_data_onto_mask`), and quick Matplotlib summary plots.
+  - **Pixel Profile Spectra** and **Generate 2D Landscape**.
+- **`3D Tools`:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode**, **3D Raycast & Turntable**, and **3D Cutaway Wave Playback**.
+- **`Long Movie`:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **FM Ridge & Flash Tracker**.
+- **Comprehensive Hover Tooltips & Telemetry Footer:** Every parameter control and tab header includes plain-English tooltips explaining physical meaning, defaults, and tuning guidance, paired with a compact bottom `CUDA`/`MPS`/`CPU` & memory bar.
 
-### 3. Image Toolbox, 3D Tools & Long Movie Tabs
-- **Image Toolbox:** GPU/MPS/CPU-accelerated **FM Auto-Segment (2D)** (mask-free oscillating-cell auto-segmentation into editable `FM_Auto_Masks` `Labels` + `FM_Barcode_RGB` + per-cell summary tables & `.toml` export), **Phase Features** (analytical phase, topological defects, velocity vectors, streamlines, and **Forward & Backward FTLE**), **Downsample Image**, **False-Color Spectra**, **Hilbert Transform**, **FIR Filter**, **Image Registration** (`WAVE_SAFE` DoG phase correlation & `StackReg` modes), **Hann Filter**, **Temporal Convolution**, **Pixel Profile**, and **Landscape Generation**.
-- **3D Tools:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode**, **3D Raycast & Turntable** (`cutaway_turntable`, `smoked_glass`), and **3D Cutaway Wave Playback** inside a live volume cutout.
-- **Long Movie:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **FM Ridge & Flash Tracker**.
-
-### 4. Zarr v2/v3 Results History & CLI `.toml` Export
-- **Unified Results Tree:** Browse raw stacks, spectral maps, Zarr crops, DataFrames, and 3D feature volumes from the **Results History** panel.
-- **Zarr & Table Export:** Click **Write to Zarr** or **Load Zarr** (compatible with Zarr v2/v3), or save summary DataFrames as Parquet (with transparent CSV fallback).
+### 3. Zarr v2/v3 Results History, Single-Cell Explorer, Table Export & CLI `.toml` Export
+- **Unified Results Tree:** Browse raw stacks, spectral maps, Zarr crops, DataFrames, embedded `/tables`, and 3D feature volumes from the **Results History** panel.
+- **Interactive Single-Cell Explorer (`Explore Cells`):** Double-click any cell DataFrame (or click **Explore Cells**) to launch interactive scatter plotting, bidirectional FOV cell linking, chained gating, and Continuous Phase-Aligned / Pole A-B / Cell Mean trace sync.
+- **Zarr & Table Export:** Click **Write to Zarr** / **Load Zarr** (Zarr v2/v3 with embedded `/tables`), or click **Export Table** to save any single-cell or tracking DataFrame directly to Parquet or CSV.
 - **Reproducible CLI Workflows (`Export .toml`):** Export any **Results History** entry straight into a `cellstream run` `.toml` pipeline for headless/cluster execution.
 
 ---

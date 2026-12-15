@@ -21,54 +21,217 @@ from cellstream.cwt.utils import generate_cwt_image_cellstreams
 from cellstream.metadata import freq_mhz_to_cwt_scales
 
 
+_CWT_LOCK_IN_MODE_TIP = (
+    "Phase projection used to convert Cartesian lock-in phasors (X, Y) into `lock_in`:\n"
+    "• dual_phase (default): Lag-invariant coupling amplitude R = sqrt(X² + Y²) across 0°–360° phase lags. Best when biological delay is unknown.\n"
+    "• in_phase: Signed +X = A·cos(Δφ) projection. Peaks when the reporter rises synchronously with the carrier (0° front seat).\n"
+    "• anti_phase: Signed −X = −A·cos(Δφ) projection. Peaks when the reporter is depleted where the carrier peaks (180° inverse).\n"
+    "• custom_angle: Signed projection onto a custom carrier-relative seat angle (e.g. −34° for the trailing MinE back seat)."
+)
+
+
 @magicgui(
     call_button="Generate CWT Features",
     use_mhz_band={
         "label": "use frequency (mHz)",
-        "tooltip": "Toggle between physical frequency range in mHz and manual wavelet scale indices",
+        "tooltip": (
+            "Toggle between physical frequency bounds in millihertz (mHz) and raw wavelet scale indices.\n"
+            "Default: enabled automatically by `Sync Band -> Transforms`.\n"
+            "Note: wavelet scales are inverted relative to frequency (smaller scale = faster mHz)."
+        ),
     },
-    min_freq_mhz={"step": 1.0, "min": 0.0, "max": 5000.0},
-    max_freq_mhz={"step": 1.0, "min": 0.5, "max": 5000.0},
-    min_scale={"min": 0, "max": 2048},
-    max_scale={"min": 1, "max": 2048},
-    blocks={"tooltip": "Enter 'auto' or a number of blocks"},
+    min_freq_mhz={
+        "step": 1.0,
+        "min": 0.0,
+        "max": 5000.0,
+        "tooltip": (
+            "Lowest frequency (mHz) included in the CWT carrier search band.\n"
+            "Default: 12.0 mHz. Raise to exclude slow drift; lower to catch slow (<10 mHz) oscillators."
+        ),
+    },
+    max_freq_mhz={
+        "step": 1.0,
+        "min": 0.5,
+        "max": 5000.0,
+        "tooltip": (
+            "Highest frequency (mHz) included in the CWT carrier search band.\n"
+            "Default: 65.0 mHz. Raise for fast >100 mHz waves (e.g. high MinE/MinD ratios)."
+        ),
+    },
+    min_scale={
+        "min": 0,
+        "max": 2048,
+        "tooltip": (
+            "Smallest wavelet scale index (fastest frequency) searched when 'use frequency (mHz)' is unchecked.\n"
+            "Default: 80. Auto-populated whenever physical mHz bounds are edited."
+        ),
+    },
+    max_scale={
+        "min": 1,
+        "max": 2048,
+        "tooltip": (
+            "Largest wavelet scale index (slowest frequency) searched when 'use frequency (mHz)' is unchecked.\n"
+            "Default: 180. Auto-populated whenever physical mHz bounds are edited."
+        ),
+    },
+    num_filter_banks={
+        "min": 1,
+        "max": 16,
+        "tooltip": (
+            "Number of frequency peaks/sub-bands tracked simultaneously per pixel.\n"
+            "Default: 1 (tracks the single dominant carrier frequency and outputs clean 4D `(T, C, Y, X)` movies).\n"
+            "Increase only if a single pixel contains multiple superimposed oscillatory bands."
+        ),
+    },
+    carrier_channel={
+        "min": 0,
+        "max": 16,
+        "tooltip": (
+            "Channel index of the primary MinDE wave carrier (usually 0 = MinD).\n"
+            "Default: 0. All other channels are locked to this channel's instantaneous frequency and phase."
+        ),
+    },
+    blocks={
+        "tooltip": (
+            "Number of spatial pixel blocks used to cap GPU/CPU RAM during CWT.\n"
+            "Default: 'auto' (dynamically selects safe chunk size). Enter an integer (e.g. 8) for manual chunking."
+        ),
+    },
+    normalize_amplitudes={
+        "tooltip": (
+            "Divide each scale's wavelet magnitude by the total wavelet energy across scales.\n"
+            "Default: False (preserves physical fluorescence amplitude). Enable to express amplitude as fraction of total spectrum."
+        ),
+    },
+    use_gpu={
+        "tooltip": (
+            "Run CWT on CUDA or Apple MPS GPU when available.\n"
+            "Default: follows bottom hardware telemetry pill. Uncheck to force CPU."
+        ),
+    },
+    bank_method={
+        "choices": ["max_pool", "sort"],
+        "tooltip": (
+            "How `num_filter_banks` peaks are selected across scales in the carrier channel.\n"
+            "Default: 'max_pool' (partitions band into equal sub-bands and takes each max). 'sort' takes the top-K global scale peaks."
+        ),
+    },
+    downsample_by={
+        "step": 0.05,
+        "min": 0.05,
+        "max": 1.0,
+        "tooltip": (
+            "Spatial XY downsampling scale factor before CWT (1.0 = full resolution, 0.5 = half XY = 4× faster & 4× less RAM).\n"
+            "Default: 1.0. Lower to 0.5 for quick tests on large movies."
+        ),
+    },
     temporal_stride={
         "min": 1,
         "max": 64,
-        "tooltip": "Temporal decimation stride before CWT (1 = keep every frame; 2 = every 2nd frame)",
+        "tooltip": (
+            "Temporal decimation stride applied before CWT (1 = keep every frame; 2 = every 2nd frame).\n"
+            "Default: 1. Increase on oversampled multi-hour movies to speed up CWT while preserving slow waves."
+        ),
     },
     detrend_window={
         "min": 0,
         "max": 1023,
-        "tooltip": "Rolling-mean baseline subtraction width in frames (0 disables; >=3 removes slow drift/bleaching)",
+        "tooltip": (
+            "Rolling-mean baseline subtraction width in frames applied before CWT (0 disables; >=3 subtracts local baseline).\n"
+            "Default: 0. Set to ~2–3× your wave period (e.g. 15–31 frames) to remove photobleaching or slow intensity ramps."
+        ),
+    },
+    split_at_frame={
+        "label": "split at frame (0=off)",
+        "min": 0,
+        "max": 100000,
+        "tooltip": (
+            "Seam-safe epoch boundary frame (e.g. drug addition / stimulation frame) where CWT splits and transforms pre & post independently.\n"
+            "Default: 0 (disabled). Set to the exact stimulation frame so pre-drug waves cannot bleed across the onset seam."
+        ),
+    },
+    convert_to_mhz={
+        "tooltip": (
+            "Convert output `freq` map from wavelet scale indices into physical millihertz (mHz) using `dt (s)`.\n"
+            "Default: enabled automatically when 'use frequency (mHz)' is checked."
+        ),
+    },
+    normalize_histogram={
+        "tooltip": (
+            "Standardize each frame & channel to zero mean / unit std before CWT.\n"
+            "Default: True (compensates global bleaching/flicker). Uncheck to preserve raw ADU amplitude units for Lock-In / %ΔF/F."
+        ),
+    },
+    mean_center={
+        "tooltip": (
+            "Subtract each pixel's temporal mean before CWT.\n"
+            "Default: False (when `normalize_histogram` is True). Check if you turn off `normalize_histogram`."
+        ),
+    },
+    compensate_channel_delays={
+        "label": "compensate camera delays",
+        "tooltip": (
+            "Subtract sequential exposure-midpoint time offsets (`channel_delays_s` from ND2/OME metadata) from phase differences & Lock-In.\n"
+            "Default: True. Removes ~5–10° artificial lag caused by sequential camera channel exposures."
+        ),
+    },
+    return_amplitude={
+        "tooltip": "Output time-resolved carrier-locked wavelet amplitude movie (`amp`). Default: True.",
+    },
+    return_scales={
+        "label": "return freq / scales",
+        "tooltip": "Output time-resolved dominant carrier frequency (`freq` in mHz, or scale index). Default: True.",
+    },
+    return_phase={
+        "tooltip": "Output time-resolved raw wavelet phase movie (`phase`, in `twilight`). Default: False.",
+    },
+    return_z_score={
+        "tooltip": "Output time-resolved spectral SNR Z-score movie (`z_score`). Default: True.",
     },
     wavelet_choice={"visible": False},
     wavelet_parameters={"visible": False},
     nv={"visible": False},
-    downsample_by={
-        "step": 0.000001,
-        "tooltip": "Spatial XY scale factor before CWT (1.0 = full resolution, 0.5 = half XY)",
-    },
     return_lock_in={
         "label": "return lock-in",
-        "tooltip": "Carrier-locked phase-sensitive demodulation (rejects out-of-phase shot noise for subtle reporters)",
+        "tooltip": (
+            "Carrier-locked phase-sensitive demodulation (rejects out-of-phase shot noise and retains internal Cartesian `lock_in_x, lock_in_y` "
+            "for downstream Spatial Lock-In & 2×2 Dual-Phase Unmixing).\n"
+            "Default: False. Enable for weak reporters (e.g. GPCR/kinase sensors) or dual-seat multiplexing."
+        ),
     },
     lock_in_phase_mode={
         "label": "lock-in mode",
-        "choices": ["dual_phase", "in_phase", "anti_phase"],
-        "tooltip": "dual_phase (recommended): 0-180 deg lag-invariant R_tau; in_phase: +X synchronous; anti_phase: -X inverse",
+        "choices": ["dual_phase", "in_phase", "anti_phase", "custom_angle"],
+        "tooltip": _CWT_LOCK_IN_MODE_TIP,
+        "visible": False,
+    },
+    lock_in_angle_deg={
+        "label": "seat angle (deg)",
+        "min": -180.0,
+        "max": 180.0,
+        "step": 1.0,
+        "tooltip": (
+            "Target carrier-relative phase seat in degrees when `lock-in mode` is `custom_angle`.\n"
+            "Default: −34.0° (canonical trailing MinE back seat behind 0° MinD front seat)."
+        ),
         "visible": False,
     },
     lock_in_smooth_frames={
         "label": "lock-in smooth (frames)",
         "min": 1,
         "max": 65,
-        "tooltip": "Temporal smoothing window (frames) applied to (X, Y) before lock-in magnitude (1 = instantaneous)",
+        "tooltip": (
+            "Temporal boxcar smoothing window (in CWT frames) applied to Cartesian (X, Y) before lock-in projection.\n"
+            "Default: 5 frames (cuts noise floor while preserving ~10–15 s kinetics; use 1 for unsmoothed instantaneous)."
+        ),
         "visible": False,
     },
     return_lock_in_phase={
         "label": "return lock-in phase",
-        "tooltip": "Also output companion lock-in phase lag movie theta_tau in (-pi, pi] radians",
+        "tooltip": (
+            "Also output companion time-resolved phase lag movie `lock_in_phase` in (−π, π] radians (displayed in `twilight`).\n"
+            "Default: False. Enable to watch phase shifts or front/back-seat occupancy over time."
+        ),
         "visible": False,
     },
 )
@@ -87,15 +250,18 @@ def generate_cwt_features_widget(
     downsample_by: float = 1.0,
     temporal_stride: int = 1,
     detrend_window: int = 0,
+    split_at_frame: int = 0,
     convert_to_mhz: bool = False,
     normalize_histogram: bool = True,
     mean_center: bool = False,
+    compensate_channel_delays: bool = True,
     return_amplitude: bool = True,
     return_scales: bool = True,
     return_phase: bool = False,
     return_z_score: bool = True,
     return_lock_in: bool = False,
     lock_in_phase_mode: str = "dual_phase",
+    lock_in_angle_deg: float = -34.0,
     lock_in_smooth_frames: int = 5,
     return_lock_in_phase: bool = False,
     wavelet_choice: str = "gmw",
@@ -209,12 +375,21 @@ def generate_cwt_features_widget(
         if return_z_score:
             channel_returns.append("z_score")
         if return_lock_in:
-            channel_returns.append("lock_in")
+            channel_returns.extend(["lock_in", "lock_in_x", "lock_in_y"])
+            if c == int(carrier_channel) and "amp" not in channel_returns:
+                channel_returns.append("amp")
             if return_lock_in_phase:
                 channel_returns.append("lock_in_phase")
         if not channel_returns:
             channel_returns.append("amp")
         channel_outputs[c] = channel_returns
+
+    delays_arg = (
+        list(acq["channel_delays_s"])
+        if (bool(compensate_channel_delays) and acq.get("channel_delays_s"))
+        else None
+    )
+    split_arg = int(split_at_frame) if int(split_at_frame) > 0 else None
 
     blocks_val = (
         "auto"
@@ -270,6 +445,7 @@ def generate_cwt_features_widget(
                 downsample_by=None,
                 temporal_stride=temporal_stride,
                 detrend_window=detrend_window if int(detrend_window) >= 3 else None,
+                split_at=split_arg,
                 freq_unit="mhz" if convert_mhz_eff else "hz",
                 normalize_histogram=normalize_histogram,
                 mean_center=mean_center,
@@ -279,7 +455,9 @@ def generate_cwt_features_widget(
                 wavelet=wavelet,
                 nv=nv,
                 phase_mode=str(lock_in_phase_mode),
+                phase_offset_deg=float(lock_in_angle_deg),
                 lock_in_smooth_frames=int(lock_in_smooth_frames),
+                channel_delays_s=delays_arg,
             )
             if isinstance(results, dict):
                 attrs = dict(results.get("_attrs") or {})
@@ -301,9 +479,15 @@ def generate_cwt_features_widget(
                         "carrier_channel": int(carrier_channel),
                         "temporal_stride": int(t_st),
                         "detrend_window": int(detrend_window),
+                        "split_at_frame": int(split_at_frame),
                         "downsample_by": float(downsample_by),
                         "normalize_histogram": bool(normalize_histogram),
                         "mean_center": bool(mean_center),
+                        "return_lock_in": bool(return_lock_in),
+                        "phase_mode": str(lock_in_phase_mode),
+                        "phase_offset_deg": float(lock_in_angle_deg),
+                        "lock_in_smooth_frames": int(lock_in_smooth_frames),
+                        "channel_delays_compensated": bool(delays_arg is not None),
                         "freq_unit": "mhz" if convert_mhz_eff else "hz",
                         "wavelet_choice": str(wavelet_choice),
                         "wavelet_parameters": wavelet_parameters,
@@ -432,9 +616,13 @@ def _sync_cwt_lock_in_ui(*_) -> None:
     for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):
         sub.visible = show_li
         sub.enabled = show_li
+    show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")
+    w.lock_in_angle_deg.visible = show_ang
+    w.lock_in_angle_deg.enabled = show_ang
 
 
 generate_cwt_features_widget.sync_band_ui = _sync_cwt_band_ui
+generate_cwt_features_widget.sync_lock_in_ui = _sync_cwt_lock_in_ui
 generate_cwt_features_widget.use_mhz_band.changed.connect(lambda *_: _sync_cwt_band_ui("toggle"))
 generate_cwt_features_widget.min_freq_mhz.changed.connect(lambda *_: _sync_cwt_band_ui("freq"))
 generate_cwt_features_widget.max_freq_mhz.changed.connect(lambda *_: _sync_cwt_band_ui("freq"))
@@ -442,5 +630,6 @@ generate_cwt_features_widget.min_scale.changed.connect(lambda *_: _sync_cwt_band
 generate_cwt_features_widget.max_scale.changed.connect(lambda *_: _sync_cwt_band_ui("scale"))
 generate_cwt_features_widget.temporal_stride.changed.connect(lambda *_: _sync_cwt_band_ui("stride"))
 generate_cwt_features_widget.return_lock_in.changed.connect(_sync_cwt_lock_in_ui)
+generate_cwt_features_widget.lock_in_phase_mode.changed.connect(_sync_cwt_lock_in_ui)
 _sync_cwt_band_ui("init")
 _sync_cwt_lock_in_ui()

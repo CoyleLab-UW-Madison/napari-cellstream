@@ -1614,3 +1614,22 @@ def _sync_fm_segment_2d_ui(*_):
 fm_segment_2d_widget.time_resolved.changed.connect(_sync_fm_segment_2d_ui)
 fm_segment_2d_widget.track_lap.changed.connect(_sync_fm_segment_2d_ui)
 _sync_fm_segment_2d_ui()
+
+from ._tooltips import IMAGE_TOOL_TOOLTIPS, apply_module_tooltips
+
+apply_module_tooltips(
+    {
+        "downsample_gui_widget": downsample_gui_widget,
+        "false_color_widget": false_color_widget,
+        "fm_segment_2d_widget": fm_segment_2d_widget,
+        "hilbert_transform_widget": hilbert_transform_widget,
+        "fir_filter_widget": fir_filter_widget,
+        "image_registration_widget": image_registration_widget,
+        "pixel_profile_widget": pixel_profile_widget,
+        "landscape_generation_widget": landscape_generation_widget,
+        "hann_filter_widget": hann_filter_widget,
+        "temporal_convolution_widget": temporal_convolution_widget,
+        "phase_features_widget": phase_features_widget,
+    },
+    IMAGE_TOOL_TOOLTIPS,
+)

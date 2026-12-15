@@ -790,3 +790,15 @@ ALL_3D_TOOLS = [
     ("3D Raycast & Turntable", raycast_3d_widget, "3D Raycast"),
     ("3D Cutaway Wave Playback", wave_cutaway_3d_widget, "3D Cutaway Waves"),
 ]
+
+from ._tooltips import TOOLS_3D_TOOLTIPS, apply_module_tooltips
+
+apply_module_tooltips(
+    {
+        "register_3d_widget": register_3d_widget,
+        "volumetric_vocoder_3d_widget": volumetric_vocoder_3d_widget,
+        "raycast_3d_widget": raycast_3d_widget,
+        "wave_cutaway_3d_widget": wave_cutaway_3d_widget,
+    },
+    TOOLS_3D_TOOLTIPS,
+)

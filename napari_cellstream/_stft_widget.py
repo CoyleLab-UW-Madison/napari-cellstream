@@ -19,50 +19,178 @@ from cellstream.metadata import freq_mhz_to_fft_bins
 from cellstream.stft.utils import generate_stft_image_cellstreams
 
 
+_STFT_LOCK_IN_MODE_TIP = (
+    "Phase projection used to convert Cartesian lock-in phasors (X, Y) into `lock_in`:\n"
+    "• dual_phase (default): Lag-invariant coupling amplitude R = sqrt(X² + Y²) across 0°–360° phase lags. Best when biological delay is unknown.\n"
+    "• in_phase: Signed +X = A·cos(Δφ) projection. Peaks when the reporter rises synchronously with the carrier (0° front seat).\n"
+    "• anti_phase: Signed −X = −A·cos(Δφ) projection. Peaks when the reporter is depleted where the carrier peaks (180° inverse).\n"
+    "• custom_angle: Signed projection onto a custom carrier-relative seat angle (e.g. −34° for the trailing MinE back seat)."
+)
+
+
 @magicgui(
     call_button="Generate STFT Features",
     use_mhz_band={
         "label": "use frequency (mHz)",
-        "tooltip": "Toggle between physical mHz frequency bounds and raw STFT bin indices",
+        "tooltip": (
+            "Toggle between physical frequency bounds in millihertz (mHz) and raw STFT bin indices.\n"
+            "Default: True (synced automatically by `Sync Band -> Transforms`)."
+        ),
     },
-    min_freq_mhz={"step": 1.0, "min": 0.0, "max": 5000.0},
-    max_freq_mhz={"step": 1.0, "min": 0.5, "max": 5000.0},
-    min_bin={"min": 0, "max": 2048},
-    max_bin={"min": 1, "max": 2049},
-    n_fft={"min": 16, "max": 2048, "step": 16},
-    hop_length={"min": 1, "max": 128},
+    min_freq_mhz={
+        "step": 1.0,
+        "min": 0.0,
+        "max": 5000.0,
+        "tooltip": (
+            "Lowest frequency (mHz) searched in each sliding STFT window.\n"
+            "Default: 8.0 mHz. Raise to suppress slow intensity drift; lower to capture slower oscillations."
+        ),
+    },
+    max_freq_mhz={
+        "step": 1.0,
+        "min": 0.5,
+        "max": 5000.0,
+        "tooltip": (
+            "Highest frequency (mHz) searched in each sliding STFT window.\n"
+            "Default: 65.0 mHz. Raise for fast >100 mHz waves."
+        ),
+    },
+    min_bin={
+        "min": 0,
+        "max": 2048,
+        "tooltip": "Lower integer STFT frequency bin (editable when 'use frequency (mHz)' is unchecked). Default: 2.",
+    },
+    max_bin={
+        "min": 1,
+        "max": 2049,
+        "tooltip": "Upper integer STFT frequency bin (editable when 'use frequency (mHz)' is unchecked). Default: 34.",
+    },
+    n_fft={
+        "min": 16,
+        "max": 2048,
+        "step": 16,
+        "tooltip": (
+            "Sliding Hann window length in frames (trade-off between frequency precision and temporal sharpness).\n"
+            "Default: 256 frames (great for multi-hour movies). Lower to 32–64 for short 100–250 frame movies."
+        ),
+    },
+    hop_length={
+        "min": 1,
+        "max": 128,
+        "tooltip": (
+            "Frame step between consecutive STFT windows (output time axis is decimated by `hop_length`).\n"
+            "Default: 4 frames. Larger hops run faster and use less RAM; smaller hops give smoother time curves."
+        ),
+    },
     detrend_window={
         "min": 0,
         "max": 511,
-        "tooltip": "Rolling-mean baseline subtraction width in frames (0 disables; >=3 removes slow drift/bleaching)",
+        "tooltip": (
+            "Rolling-mean baseline subtraction width in frames before STFT (0 disables; >=3 removes slow drift/bleaching).\n"
+            "Default: 15 frames. Set to ~2–3× your wave period for long multi-hour recordings."
+        ),
     },
-    blocks={"tooltip": "Enter 'auto' or a number of blocks"},
+    carrier_channel={
+        "min": 0,
+        "max": 16,
+        "tooltip": (
+            "Channel index of the primary MinDE wave carrier (usually 0 = MinD).\n"
+            "Default: 0. All other channels are locked to this channel's sliding-window peak frequency and phase."
+        ),
+    },
+    blocks={
+        "tooltip": (
+            "Number of spatial pixel chunks used to cap RAM/VRAM during STFT.\n"
+            "Default: 'auto' (auto-sizes batches to available memory). Enter an integer to force manual batching."
+        ),
+    },
+    use_gpu={
+        "tooltip": (
+            "Run sliding STFT on CUDA or Apple MPS GPU when available.\n"
+            "Default: follows bottom hardware telemetry pill. Uncheck to force CPU."
+        ),
+    },
     downsample_by={
-        "step": 0.1,
+        "step": 0.05,
         "min": 0.05,
         "max": 1.0,
-        "tooltip": "Spatial XY scale factor before STFT (1.0 = full resolution, 0.5 = half XY)",
+        "tooltip": (
+            "Spatial XY scale factor before STFT (1.0 = full resolution, 0.5 = half XY = 4× faster & 4× less RAM).\n"
+            "Default: 1.0. Lower to 0.5 for rapid multi-hour sweeps."
+        ),
+    },
+    normalize_histogram={
+        "tooltip": (
+            "Standardize each frame & channel to zero mean / unit std before STFT.\n"
+            "Default: False (preserves physical amplitude units). Enable if global illumination flickers strongly."
+        ),
+    },
+    mean_center={
+        "tooltip": (
+            "Subtract each pixel's temporal mean before STFT.\n"
+            "Default: True (removes DC offset so bin 0 does not leak into low frequencies)."
+        ),
+    },
+    compensate_channel_delays={
+        "label": "compensate camera delays",
+        "tooltip": (
+            "Subtract sequential exposure-midpoint time offsets (`channel_delays_s` from ND2/OME metadata) before computing phase lags & Lock-In.\n"
+            "Default: True. Removes ~5–10° artificial lag caused by sequential camera channel exposures."
+        ),
+    },
+    return_amplitude={
+        "tooltip": "Output sliding-window carrier-locked amplitude movie (`stft_amp`). Default: True.",
+    },
+    return_freq_mhz={
+        "tooltip": "Output sliding-window dominant carrier frequency movie in mHz (`stft_freq`, `turbo`). Default: True.",
+    },
+    return_phase={
+        "tooltip": "Output sliding-window raw Fourier phase movie (`stft_phase`, `twilight`). Default: False.",
+    },
+    return_z_score={
+        "tooltip": "Output sliding-window spectral SNR Z-score movie (`stft_z_score`). Default: True.",
     },
     return_lock_in={
         "label": "return lock-in",
-        "tooltip": "Carrier-locked phase-sensitive demodulation (rejects out-of-phase shot noise for subtle reporters)",
+        "tooltip": (
+            "Carrier-locked phase-sensitive demodulation (rejects out-of-phase shot noise and retains internal Cartesian `lock_in_x, lock_in_y` "
+            "for downstream Spatial Lock-In & 2×2 Dual-Phase Unmixing).\n"
+            "Default: False. Enable for weak reporters or dual-seat multiplexing."
+        ),
     },
     lock_in_phase_mode={
         "label": "lock-in mode",
-        "choices": ["dual_phase", "in_phase", "anti_phase"],
-        "tooltip": "dual_phase (recommended): 0-180 deg lag-invariant R_tau; in_phase: +X synchronous; anti_phase: -X inverse",
+        "choices": ["dual_phase", "in_phase", "anti_phase", "custom_angle"],
+        "tooltip": _STFT_LOCK_IN_MODE_TIP,
+        "visible": False,
+    },
+    lock_in_angle_deg={
+        "label": "seat angle (deg)",
+        "min": -180.0,
+        "max": 180.0,
+        "step": 1.0,
+        "tooltip": (
+            "Target carrier-relative phase seat in degrees when `lock-in mode` is `custom_angle`.\n"
+            "Default: −34.0° (canonical trailing MinE back seat behind 0° MinD front seat)."
+        ),
         "visible": False,
     },
     lock_in_smooth_frames={
         "label": "lock-in smooth (frames)",
         "min": 1,
         "max": 65,
-        "tooltip": "Temporal smoothing window (STFT frames) applied to (X, Y) before lock-in magnitude (1 = instantaneous)",
+        "tooltip": (
+            "Temporal smoothing window (in STFT hop frames) applied to Cartesian (X, Y) before lock-in projection.\n"
+            "Default: 3 frames (reduces noise floor; set to 1 for unsmoothed per-window demodulation)."
+        ),
         "visible": False,
     },
     return_lock_in_phase={
         "label": "return lock-in phase",
-        "tooltip": "Also output companion lock-in phase lag movie theta_tau in (-pi, pi] radians",
+        "tooltip": (
+            "Also output companion sliding-window phase lag movie `stft_lock_in_phase` in (−π, π] radians (`twilight`).\n"
+            "Default: False. Enable to visualize phase shifts across time."
+        ),
         "visible": False,
     },
 )
@@ -81,12 +209,14 @@ def stft_gui_widget(
     downsample_by: float = 1.0,
     normalize_histogram: bool = False,
     mean_center: bool = True,
+    compensate_channel_delays: bool = True,
     return_amplitude: bool = True,
     return_freq_mhz: bool = True,
     return_phase: bool = False,
     return_z_score: bool = True,
     return_lock_in: bool = False,
     lock_in_phase_mode: str = "dual_phase",
+    lock_in_angle_deg: float = -34.0,
     lock_in_smooth_frames: int = 3,
     return_lock_in_phase: bool = False,
 ):
@@ -180,22 +310,32 @@ def stft_gui_widget(
         max_bin_eff = max(min_bin_eff + 1, min(int(max_bin), max_nyq))
 
     car_ch = min(max(0, int(carrier_channel)), C - 1)
-    ch_returns = []
-    if return_amplitude:
-        ch_returns.append("amp")
-    if return_freq_mhz:
-        ch_returns.append("freq")
-    if return_phase:
-        ch_returns.append("phase")
-    if return_z_score:
-        ch_returns.append("z_score")
-    if return_lock_in:
-        ch_returns.append("lock_in")
-        if return_lock_in_phase:
-            ch_returns.append("lock_in_phase")
-    if not ch_returns:
-        ch_returns = ["amp", "freq"]
-    channel_outputs = {c: list(ch_returns) for c in range(C)}
+    channel_outputs = {}
+    for c in range(C):
+        ch_returns = []
+        if return_amplitude:
+            ch_returns.append("amp")
+        if return_freq_mhz:
+            ch_returns.append("freq")
+        if return_phase:
+            ch_returns.append("phase")
+        if return_z_score:
+            ch_returns.append("z_score")
+        if return_lock_in:
+            ch_returns.extend(["lock_in", "lock_in_x", "lock_in_y"])
+            if c == car_ch and "amp" not in ch_returns:
+                ch_returns.append("amp")
+            if return_lock_in_phase:
+                ch_returns.append("lock_in_phase")
+        if not ch_returns:
+            ch_returns = ["amp", "freq"]
+        channel_outputs[c] = ch_returns
+
+    delays_arg = (
+        list(acq["channel_delays_s"])
+        if (bool(compensate_channel_delays) and acq.get("channel_delays_s"))
+        else None
+    )
 
     blocks_val = (
         "auto"
@@ -260,7 +400,9 @@ def stft_gui_widget(
                 channel_outputs=channel_outputs,
                 sampling=sampling,
                 phase_mode=str(lock_in_phase_mode),
+                phase_offset_deg=float(lock_in_angle_deg),
                 lock_in_smooth_frames=int(lock_in_smooth_frames),
+                channel_delays_s=delays_arg,
             )
             if isinstance(res, dict):
                 attrs = dict(res.get("_attrs") or {})
@@ -285,6 +427,11 @@ def stft_gui_widget(
                         "max_bin": int(max_bin_eff),
                         "normalize_histogram": bool(normalize_histogram),
                         "mean_center": bool(mean_center),
+                        "return_lock_in": bool(return_lock_in),
+                        "phase_mode": str(lock_in_phase_mode),
+                        "phase_offset_deg": float(lock_in_angle_deg),
+                        "lock_in_smooth_frames": int(lock_in_smooth_frames),
+                        "channel_delays_compensated": bool(delays_arg is not None),
                         "downsample_by": float(downsample_by),
                         "use_gpu": bool(use_gpu),
                     }
@@ -388,9 +535,13 @@ def _sync_stft_lock_in_ui(*_) -> None:
     for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):
         sub.visible = show_li
         sub.enabled = show_li
+    show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")
+    w.lock_in_angle_deg.visible = show_ang
+    w.lock_in_angle_deg.enabled = show_ang
 
 
 stft_gui_widget.sync_band_ui = _sync_stft_band_ui
+stft_gui_widget.sync_lock_in_ui = _sync_stft_lock_in_ui
 stft_gui_widget.use_mhz_band.changed.connect(lambda *_: _sync_stft_band_ui("toggle"))
 stft_gui_widget.min_freq_mhz.changed.connect(lambda *_: _sync_stft_band_ui("freq"))
 stft_gui_widget.max_freq_mhz.changed.connect(lambda *_: _sync_stft_band_ui("freq"))
@@ -398,5 +549,6 @@ stft_gui_widget.min_bin.changed.connect(lambda *_: _sync_stft_band_ui("bin"))
 stft_gui_widget.max_bin.changed.connect(lambda *_: _sync_stft_band_ui("bin"))
 stft_gui_widget.n_fft.changed.connect(lambda *_: _sync_stft_band_ui("n_fft"))
 stft_gui_widget.return_lock_in.changed.connect(_sync_stft_lock_in_ui)
+stft_gui_widget.lock_in_phase_mode.changed.connect(_sync_stft_lock_in_ui)
 _sync_stft_band_ui("init")
 _sync_stft_lock_in_ui()

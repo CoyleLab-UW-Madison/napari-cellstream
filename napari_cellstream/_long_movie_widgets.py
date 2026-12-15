@@ -648,3 +648,14 @@ ALL_LONG_MOVIE_TOOLS = [
     ("Extract Stream ROI", extract_stream_roi_widget, "Extract_ROI"),
     ("FM Ridge & Flash Tracker", fm_ridge_tracker_widget, "FM_Tracker"),
 ]
+
+from ._tooltips import LONG_MOVIE_TOOLTIPS, apply_module_tooltips
+
+apply_module_tooltips(
+    {
+        "wave_navigator_scout_widget": wave_navigator_scout_widget,
+        "extract_stream_roi_widget": extract_stream_roi_widget,
+        "fm_ridge_tracker_widget": fm_ridge_tracker_widget,
+    },
+    LONG_MOVIE_TOOLTIPS,
+)

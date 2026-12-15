@@ -2,9 +2,10 @@
 napari_cellstream._fft_widget
 
 Non-blocking `@magicgui` + `@thread_worker` Fast Fourier Transform (FFT) panel.
-Computes per-pixel amplitude, normalized amplitude, phase, and spectral Z-score
-maps across the active `(T, C, Y, X)` movie layer, with bidirectional syncing
-between raw FFT bin index (`max_bin`) and physical frequency (`max_freq_mhz`).
+Supports both full-spectrum `(F, C, Y, X)` feature stacks and carrier-locked 2D
+peak/vocoder/lock-in extraction (including sub-bin 2-subwindow Hann Phase Vocoder,
+CFAR Z-scores, exposure-midpoint channel delay compensation, and Cartesian
+`(lock_in_x, lock_in_y)` phasors for Spatial Lock-In and `2 x 2` Dual-Phase Unmixing).
 """
 
 from magicgui import magicgui
@@ -15,44 +16,227 @@ from napari import current_viewer
 from napari.qt.threading import thread_worker
 import torch
 
-from cellstream.fft import generate_fft_features
-from cellstream.metadata import freq_mhz_to_fft_bins
+from cellstream.fft import generate_fft_features, query_fft_features
+from cellstream.metadata import AcquisitionMetadata, freq_mhz_to_fft_bins
+
+
+_LOCK_IN_MODE_TIP = (
+    "Phase projection used to convert Cartesian lock-in phasors (X, Y) into `lock_in`:\n"
+    "• dual_phase (default): Lag-invariant coupling amplitude R = sqrt(X² + Y²) across all 0°–360° phase lags. Best when biological delay is unknown.\n"
+    "• in_phase: Signed +X = A·cos(Δφ) projection. Peaks when the reporter rises synchronously with the carrier (0° front seat).\n"
+    "• anti_phase: Signed −X = −A·cos(Δφ) projection. Peaks when the reporter is depleted where the carrier peaks (180° inverse).\n"
+    "• custom_angle: Signed projection onto a custom carrier-relative seat angle (e.g. −34° for the trailing MinE back seat)."
+)
 
 
 @magicgui(
-    call_button="Generate FFT features",
+    call_button="Generate FFT Features",
     use_mhz_band={
         "label": "use frequency (mHz)",
-        "tooltip": "Toggle between raw FFT bin cutoff and physical frequency cutoff in mHz",
+        "tooltip": (
+            "Choose whether frequency bounds are entered in physical millihertz (mHz) or raw FFT bin indices.\n"
+            "Default: synced automatically when clicking `Sync Band -> Transforms`.\n"
+            "Turn off only if you want exact integer FFT bin cutoffs independent of dt (s)."
+        ),
     },
-    max_bin={
-        "min": 2,
-        "max": 16384,
-        "tooltip": "Upper FFT bin cutoff (editable when 'use frequency (mHz)' is unchecked)",
+    min_freq_mhz={
+        "step": 1.0,
+        "min": 0.0,
+        "max": 5000.0,
+        "tooltip": (
+            "Lower frequency bound (mHz) for carrier peak search / Vocoder / Lock-In (excludes slow drift & DC).\n"
+            "Default: 8.0 mHz (synced by `Sync Band -> Transforms`).\n"
+            "Lower for ultra-slow oscillators; raise to exclude photobleaching or slow focal drift."
+        ),
     },
     max_freq_mhz={
         "step": 1.0,
         "min": 0.0,
         "max": 5000.0,
-        "tooltip": "Upper cutoff in mHz (editable when 'use frequency (mHz)' is checked)",
+        "tooltip": (
+            "Upper frequency cutoff (mHz) retained in the FFT stack and searched for carrier peaks.\n"
+            "Default: synced from active layer Nyquist or `Sync Band -> Transforms`.\n"
+            "Trim above your fastest expected wave harmonic to shrink RAM and output size."
+        ),
     },
-    blocks={"tooltip": "Enter 'auto' or a number of blocks"},
-    downsample_by={"step": 0.000001, "tooltip": "Spatial XY scale factor (1.0 = full resolution, 0.5 = half XY)"},
+    min_bin={
+        "min": 1,
+        "max": 16383,
+        "tooltip": (
+            "Lower integer FFT bin cutoff for carrier peak querying (editable when 'use frequency (mHz)' is unchecked).\n"
+            "Default: 2 (skips DC bin 0 and slow 1-cycle ramp bin 1)."
+        ),
+    },
+    max_bin={
+        "min": 2,
+        "max": 16384,
+        "tooltip": (
+            "Upper integer FFT bin cutoff retained from rFFT (editable when 'use frequency (mHz)' is unchecked).\n"
+            "Default: 128 (auto-expands to Nyquist when a movie is loaded)."
+        ),
+    },
+    detrend_degree={
+        "min": 0,
+        "max": 2,
+        "tooltip": (
+            "Per-pixel polynomial detrending applied along time before FFT.\n"
+            "Default: 0 (mean-centering only). Use 1 (linear) or 2 (quadratic) to suppress strong photobleaching ramps."
+        ),
+    },
+    window={
+        "choices": ["none", "hann"],
+        "tooltip": (
+            "Temporal apodization window applied before FFT.\n"
+            "Default: 'none' (rectangular, sharpest main lobe). Choose 'hann' to suppress spectral leakage from non-integer cycle counts."
+        ),
+    },
+    normalize_histogram={
+        "tooltip": (
+            "Standardize each frame & channel to zero mean / unit std before FFT.\n"
+            "Default: True (removes global illumination flicker and bleaching).\n"
+            "Uncheck to preserve physical raw ADU amplitude units for quantitative Lock-In or %ΔF/F."
+        ),
+    },
+    blocks={
+        "tooltip": (
+            "Number of pixel batches used to cap RAM/VRAM during blocked FFT.\n"
+            "Default: 'auto' (dynamically sizes batches to fit available memory). Enter an integer (e.g. 8) to force manual chunking."
+        ),
+    },
+    use_gpu={
+        "tooltip": (
+            "Run blocked FFT / Phase Vocoder on CUDA or Apple MPS GPU when available.\n"
+            "Default: follows bottom hardware telemetry pill. Uncheck to force CPU execution."
+        ),
+    },
+    downsample_by={
+        "step": 0.05,
+        "min": 0.05,
+        "max": 1.0,
+        "tooltip": (
+            "Spatial XY downsampling scale factor applied before FFT (1.0 = full resolution, 0.5 = half XY = 4× faster & 4× less RAM).\n"
+            "Default: 1.0. Lower to 0.5 for rapid exploratory passes on large 1608×1608 FOVs."
+        ),
+    },
+    return_amplitude={
+        "tooltip": (
+            "Output full `(F, C, Y, X)` FFT amplitude spectrum stack.\n"
+            "Default: True. Uncheck if you only need compact 2D carrier-queried / Lock-In maps."
+        ),
+    },
+    return_norm_amp={
+        "tooltip": (
+            "Output `(F, C, Y, X)` fraction-of-total-spectrum amplitude (`|FFT| / sum(|FFT|)`).\n"
+            "Default: False. Enable to compare relative spectral concentration across brightness levels."
+        ),
+    },
+    return_phase={
+        "tooltip": (
+            "Output `(F, C, Y, X)` raw Fourier phase stack in (−π, π] radians.\n"
+            "Default: False. Note: Lock-In computes phase internally even if you leave this unchecked."
+        ),
+    },
+    return_z_score={
+        "tooltip": (
+            "Output `(F, C, Y, X)` per-pixel spectral SNR Z-score stack.\n"
+            "Default: True. Highlights narrowband oscillators above broadband photon shot noise."
+        ),
+    },
+    query_carrier_peaks={
+        "label": "query carrier peaks (2D maps)",
+        "tooltip": (
+            "Extract compact 2D carrier-locked peak maps (`queried_amplitude`, `queried_z_score`, `frequencies_mhz`, `queried_phase_difference`) "
+            "at each pixel's dominant frequency in `carrier_channel`.\n"
+            "Default: False (enabled automatically when `return lock-in` is checked)."
+        ),
+    },
+    carrier_channel={
+        "min": 0,
+        "max": 16,
+        "tooltip": (
+            "Channel index of the primary MinDE wave carrier (usually 0 = MinD).\n"
+            "Default: 0. All other channels are queried & phase-demodulated at this channel's local wave frequency and phase."
+        ),
+        "visible": False,
+    },
+    use_vocoder={
+        "label": "use phase vocoder (sub-bin + CFAR)",
+        "tooltip": (
+            "Upgrade peak querying to the 2-subwindow Hann Phase Vocoder (`vocoder=True`) for sub-bin mHz accuracy, "
+            "physical ADU amplitude, and main-lobe/2nd-harmonic excluded Rayleigh-CFAR Z-scores.\n"
+            "Default: False. Recommended ON for quantitative FM barcodes and biosensor titrations."
+        ),
+        "visible": False,
+    },
+    compensate_channel_delays={
+        "label": "compensate camera delays",
+        "tooltip": (
+            "Subtract sequential exposure-midpoint time offsets (`channel_delays_s` from ND2/OME metadata) before computing phase lags & Lock-In.\n"
+            "Default: True. Prevents artificial ~5–10° phase shifts on sequential multi-channel acquisitions."
+        ),
+        "visible": False,
+    },
+    return_lock_in={
+        "label": "return lock-in",
+        "tooltip": (
+            "Compute static carrier-locked complex demodulation (`lock_in`, plus internal Cartesian `lock_in_x`, `lock_in_y` for "
+            "downstream Spatial Lock-In & 2×2 Dual-Phase Unmixing).\n"
+            "Default: False. Enable for weak reporters buried in cytosolic shot noise or dual-seat multiplexing."
+        ),
+    },
+    lock_in_phase_mode={
+        "label": "lock-in mode",
+        "choices": ["dual_phase", "in_phase", "anti_phase", "custom_angle"],
+        "tooltip": _LOCK_IN_MODE_TIP,
+        "visible": False,
+    },
+    lock_in_angle_deg={
+        "label": "seat angle (deg)",
+        "min": -180.0,
+        "max": 180.0,
+        "step": 1.0,
+        "tooltip": (
+            "Target carrier-relative phase seat in degrees when `lock-in mode` is `custom_angle`.\n"
+            "Default: −34.0° (canonical trailing MinE back seat behind 0° MinD front seat).\n"
+            "Adjust if probing a custom intermediate lag or live-measured MinE angle."
+        ),
+        "visible": False,
+    },
+    return_lock_in_phase={
+        "label": "return lock-in phase",
+        "tooltip": (
+            "Also output 2D signed carrier-relative phase lag map `lock_in_phase` in (−π, π] radians (displayed in `twilight`).\n"
+            "Default: False. Enable to inspect front-seat (~0°) vs. back-seat (~−34° to −40°) phase separation visually."
+        ),
+        "visible": False,
+    },
 )
 def fft_gui_widget(
-    normalize_histogram: bool = True,
     use_mhz_band: bool = False,
-    max_bin: int = 128,
+    min_freq_mhz: float = 8.0,
     max_freq_mhz: float = 0.0,
-    use_gpu: bool = False,
+    min_bin: int = 2,
+    max_bin: int = 128,
+    detrend_degree: int = 0,
+    window: str = "none",
+    normalize_histogram: bool = True,
     blocks: str = "auto",
+    use_gpu: bool = False,
     downsample_by: float = 1.0,
     return_amplitude: bool = True,
     return_norm_amp: bool = False,
     return_phase: bool = False,
     return_z_score: bool = True,
+    query_carrier_peaks: bool = False,
+    carrier_channel: int = 0,
+    use_vocoder: bool = False,
+    compensate_channel_delays: bool = True,
+    return_lock_in: bool = False,
+    lock_in_phase_mode: str = "dual_phase",
+    lock_in_angle_deg: float = -34.0,
+    return_lock_in_phase: bool = False,
 ):
-    """Launch a background `@thread_worker` running `cellstream.fft.generate_fft_features`."""
+    """Launch a background `@thread_worker` running FFT feature generation and optional carrier query / vocoder / lock-in."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -70,6 +254,10 @@ def fft_gui_widget(
         fft_features_to_process.append("phase")
     if return_z_score:
         fft_features_to_process.append("z_score")
+
+    do_query = bool(query_carrier_peaks or return_lock_in)
+    if not fft_features_to_process and not do_query:
+        fft_features_to_process = ["full_amplitude", "z_score"]
 
     from cellstream.utils import empty_device_cache, get_compute_device
 
@@ -90,15 +278,17 @@ def fft_gui_widget(
     T_len = int(raw_data.shape[0])
     nyq_bins = max(2, T_len // 2 + 1)
     if bool(use_mhz_band) and float(max_freq_mhz) > 0.0 and fs_hz:
-        _, hi_b = freq_mhz_to_fft_bins(
-            min_freq_mhz=None,
+        lo_b, hi_b = freq_mhz_to_fft_bins(
+            min_freq_mhz=float(min_freq_mhz) if float(min_freq_mhz) > 0.0 else None,
             max_freq_mhz=float(max_freq_mhz),
             fs_hz=float(fs_hz),
             n_frames=T_len,
         )
-        max_bin_eff = nyq_bins if hi_b is None else max(2, min(nyq_bins, int(hi_b)))
+        min_bin_eff = max(1, min(nyq_bins - 1, int(lo_b)))
+        max_bin_eff = nyq_bins if hi_b is None else max(min_bin_eff + 1, min(nyq_bins, int(hi_b)))
     else:
-        max_bin_eff = max(2, min(nyq_bins, int(max_bin)))
+        min_bin_eff = max(1, min(nyq_bins - 1, int(min_bin)))
+        max_bin_eff = max(min_bin_eff + 1, min(nyq_bins, int(max_bin)))
 
     from ._image_tools_widgets import (
         _setup_progress,
@@ -116,13 +306,14 @@ def fft_gui_widget(
     input_bytes = n_elems * (scale_sq * 4.0 if ds_scale is not None else float(src_itemsize))
     c_len = 1 if int(raw_data.ndim) == 3 else int(raw_data.shape[1])
     h_raw, w_raw = int(raw_data.shape[-2]), int(raw_data.shape[-1])
+    n_stack_maps = len(fft_features_to_process) + (1 if (do_query and not use_vocoder and "phase" not in fft_features_to_process) else 0)
     output_bytes = (
         float(max_bin_eff)
         * float(c_len)
         * float(h_raw * w_raw)
         * scale_sq
         * 4.0
-        * float(max(1, len(fft_features_to_process)))
+        * float(max(1, n_stack_maps))
     )
     proceed, ds_eff = resolve_ram_budget_or_prompt(
         "FFT", input_bytes + output_bytes + 512 * 1024**2, ds_scale
@@ -145,6 +336,18 @@ def fft_gui_widget(
         batch_size = max(1, int(num_pixels / blocks_val))
     else:
         batch_size = "auto"
+
+    car_ch = min(max(0, int(carrier_channel)), max(0, c_len - 1))
+    det_deg = int(detrend_degree) if int(detrend_degree) > 0 else None
+    win_arg = None if str(window).strip().lower() in ("", "none") else str(window).strip().lower()
+    sampling = {"fs": float(fs_hz), "N": int(T_len)} if fs_hz else None
+
+    meta_obj = None
+    if acq:
+        try:
+            meta_obj = AcquisitionMetadata.from_dict(acq)
+        except Exception:
+            meta_obj = None
 
     pbar, emitter, MockTqdm = _setup_progress(
         fft_gui_widget, description="Processing FFT batches"
@@ -182,32 +385,107 @@ def fft_gui_widget(
                 keep_compact=(ds_scale is None),
                 progress_cb=_read_prog,
             )
-            emitter.desc_signal.emit("Processing FFT batches")
-            feature_dict = generate_fft_features(
-                image_data,
-                normalize_histogram=normalize_histogram,
-                max_bin=max_bin_eff,
-                batch_size=batch_size,
-                fft_features_to_process=fft_features_to_process,
-                device=device,
-            )
-            if isinstance(feature_dict, dict):
-                attrs = dict(feature_dict.get("_attrs") or {})
-                attrs.update(
-                    {
-                        "job_type": "fft",
-                        "use_mhz_band": bool(use_mhz_band),
-                        "max_bin": int(max_bin_eff),
-                        "max_freq_mhz": float(max_freq_mhz) if bool(use_mhz_band) else 0.0,
-                        "normalize_histogram": bool(normalize_histogram),
-                        "downsample_by": float(ds_scale if ds_scale is not None else downsample_by),
-                        "fft_features_to_process": list(fft_features_to_process),
-                        "use_gpu": bool(use_gpu),
-                        "acquisition": dict(acq) if acq else {},
-                    }
+
+            # Build internal FFT feature list (compute phase/full_amplitude internally when Lock-In or Query needs them)
+            internal_feats = list(fft_features_to_process)
+            temp_added_feats = set()
+            if do_query:
+                for req in ("full_amplitude", "phase", "z_score"):
+                    if req not in internal_feats:
+                        internal_feats.append(req)
+                        temp_added_feats.add(req)
+
+            need_raw_fft = bool(fft_features_to_process) or (do_query and not bool(use_vocoder))
+            feature_dict = {}
+            if need_raw_fft:
+                emitter.desc_signal.emit("Processing FFT batches")
+                feature_dict = generate_fft_features(
+                    image_data,
+                    normalize_histogram=bool(normalize_histogram),
+                    max_bin=max_bin_eff,
+                    batch_size=batch_size,
+                    fft_features_to_process=internal_feats,
+                    device=device,
+                    detrend_degree=det_deg,
+                    window=win_arg,
+                    sampling=sampling,
+                    metadata=meta_obj,
                 )
-                feature_dict["_attrs"] = attrs
-            return feature_dict
+
+            queried_dict = None
+            if do_query:
+                emitter.desc_signal.emit(
+                    "Running Phase Vocoder & Lock-In" if bool(use_vocoder) else "Querying carrier peaks & Lock-In"
+                )
+                q_feats = ["full_amplitude", "z_score", "phase"]
+                if return_norm_amp or "normalized_amplitude" in feature_dict:
+                    q_feats.append("normalized_amplitude")
+                seed_fft = feature_dict if feature_dict else {"full_amplitude": torch.zeros((max_bin_eff, c_len, 1, 1)), "_attrs": {"n_frames": T_len}}
+                queried_dict = query_fft_features(
+                    seed_fft,
+                    cutoff_frequency_bin=min_bin_eff,
+                    carrier_index=car_ch,
+                    sampling=sampling,
+                    peak_method="z_score" if "z_score" in seed_fft else "full_amplitude",
+                    fft_features_to_process=q_feats,
+                    vocoder=bool(use_vocoder),
+                    return_lock_in=bool(return_lock_in),
+                    phase_mode=str(lock_in_phase_mode),
+                    phase_offset_deg=float(lock_in_angle_deg),
+                    return_lock_in_phase=bool(return_lock_in and return_lock_in_phase),
+                    image=image_data if bool(use_vocoder) else None,
+                    min_freq_mhz=float(min_freq_mhz) if (bool(use_mhz_band) and fs_hz) else None,
+                    max_freq_mhz=float(max_freq_mhz) if (bool(use_mhz_band) and float(max_freq_mhz) > 0.0 and fs_hz) else None,
+                    detrend_degree=int(detrend_degree) if int(detrend_degree) > 0 else 1,
+                    window_mode=win_arg or "hann",
+                    compensate_channel_delays=bool(compensate_channel_delays),
+                    metadata=meta_obj,
+                    device=device,
+                    batch_size=batch_size,
+                )
+                # Strip temporary raw 4D stacks that the user did not explicitly request
+                for tmp_k in temp_added_feats:
+                    feature_dict.pop(tmp_k, None)
+
+            out_dict = {}
+            if queried_dict is not None:
+                for k, v in queried_dict.items():
+                    if k != "_attrs":
+                        out_dict[k] = v
+            for k, v in feature_dict.items():
+                if k != "_attrs":
+                    out_dict[k] = v
+
+            q_attrs = (queried_dict.get("_attrs") or {}) if isinstance(queried_dict, dict) else {}
+            f_attrs = (feature_dict.get("_attrs") or {}) if isinstance(feature_dict, dict) else {}
+            attrs = dict(f_attrs)
+            attrs.update(q_attrs)
+            attrs.update(
+                {
+                    "job_type": "fft_vocoder" if (do_query and bool(use_vocoder)) else "fft",
+                    "use_mhz_band": bool(use_mhz_band),
+                    "min_bin": int(min_bin_eff),
+                    "max_bin": int(max_bin_eff),
+                    "min_freq_mhz": float(min_freq_mhz) if bool(use_mhz_band) else 0.0,
+                    "max_freq_mhz": float(max_freq_mhz) if bool(use_mhz_band) else 0.0,
+                    "detrend_degree": int(detrend_degree),
+                    "window": str(window),
+                    "normalize_histogram": bool(normalize_histogram),
+                    "downsample_by": float(ds_scale if ds_scale is not None else downsample_by),
+                    "fft_features_to_process": list(fft_features_to_process),
+                    "query_carrier_peaks": bool(do_query),
+                    "carrier_index": int(car_ch),
+                    "vocoder": bool(use_vocoder and do_query),
+                    "return_lock_in": bool(return_lock_in),
+                    "phase_mode": str(lock_in_phase_mode),
+                    "phase_offset_deg": float(lock_in_angle_deg),
+                    "compensate_channel_delays": bool(compensate_channel_delays),
+                    "use_gpu": bool(use_gpu),
+                    "acquisition": dict(acq) if acq else {},
+                }
+            )
+            out_dict["_attrs"] = attrs
+            return out_dict
         finally:
             if original_tqdm is not None:
                 fft_utils.tqdm = original_tqdm
@@ -261,7 +539,9 @@ def _sync_fft_band_ui(source: str = "init") -> None:
             fft_gui_widget.use_mhz_band.value = False
 
         use_mhz = bool(fft_gui_widget.use_mhz_band.value)
+        fft_gui_widget.min_freq_mhz.enabled = use_mhz
         fft_gui_widget.max_freq_mhz.enabled = use_mhz
+        fft_gui_widget.min_bin.enabled = not use_mhz
         fft_gui_widget.max_bin.enabled = not use_mhz
 
         T_len, fs_hz = get_active_layer_timing()
@@ -272,8 +552,12 @@ def _sync_fft_band_ui(source: str = "init") -> None:
         nyq_mhz = 500.0 * float(fs_hz)
         if getattr(fft_gui_widget.max_bin, "max", 0) < nyq_bins:
             fft_gui_widget.max_bin.max = nyq_bins
+        if getattr(fft_gui_widget.min_bin, "max", 0) < max(1, nyq_bins - 1):
+            fft_gui_widget.min_bin.max = max(1, nyq_bins - 1)
         if getattr(fft_gui_widget.max_freq_mhz, "max", 0.0) < nyq_mhz:
             fft_gui_widget.max_freq_mhz.max = round(nyq_mhz, 2)
+        if getattr(fft_gui_widget.min_freq_mhz, "max", 0.0) < nyq_mhz:
+            fft_gui_widget.min_freq_mhz.max = round(nyq_mhz, 2)
 
         if use_mhz:
             cur_f = float(fft_gui_widget.max_freq_mhz.value)
@@ -281,19 +565,47 @@ def _sync_fft_band_ui(source: str = "init") -> None:
                 b_seed = max(2, min(nyq_bins, int(fft_gui_widget.max_bin.value)))
                 cur_f = round(min(nyq_mhz, max(0.5, (b_seed - 1) * fs_hz * 1000.0 / float(T_len))), 2)
                 fft_gui_widget.max_freq_mhz.value = cur_f
-            _, hi_b = freq_mhz_to_fft_bins(None, cur_f, fs_hz=fs_hz, n_frames=T_len)
-            b_eq = nyq_bins if hi_b is None else max(2, min(nyq_bins, int(hi_b)))
-            fft_gui_widget.max_bin.value = int(b_eq)
+            lo_f = min(cur_f, max(0.0, float(fft_gui_widget.min_freq_mhz.value)))
+            lo_b, hi_b = freq_mhz_to_fft_bins(lo_f if lo_f > 0 else None, cur_f, fs_hz=fs_hz, n_frames=T_len)
+            b_lo = max(1, min(nyq_bins - 1, int(lo_b)))
+            b_hi = nyq_bins if hi_b is None else max(b_lo + 1, min(nyq_bins, int(hi_b)))
+            fft_gui_widget.min_bin.value = int(b_lo)
+            fft_gui_widget.max_bin.value = int(b_hi)
         else:
-            b_cur = max(2, min(nyq_bins, int(fft_gui_widget.max_bin.value)))
-            f_eq = round(min(nyq_mhz, max(0.0, (b_cur - 1) * fs_hz * 1000.0 / float(T_len))), 2)
-            fft_gui_widget.max_freq_mhz.value = float(f_eq)
+            b_lo = max(1, min(nyq_bins - 1, int(fft_gui_widget.min_bin.value)))
+            b_hi = max(b_lo + 1, min(nyq_bins, int(fft_gui_widget.max_bin.value)))
+            f_lo = round(min(nyq_mhz, max(0.0, b_lo * fs_hz * 1000.0 / float(T_len))), 2)
+            f_hi = round(min(nyq_mhz, max(0.0, (b_hi - 1) * fs_hz * 1000.0 / float(T_len))), 2)
+            fft_gui_widget.min_freq_mhz.value = float(f_lo)
+            fft_gui_widget.max_freq_mhz.value = float(f_hi)
     finally:
         fft_gui_widget._syncing_band = False
 
 
+def _sync_fft_query_lock_in_ui(*_) -> None:
+    w = fft_gui_widget
+    show_li = bool(w.return_lock_in.value)
+    show_q = bool(w.query_carrier_peaks.value) or show_li
+    for sub in (w.carrier_channel, w.use_vocoder, w.compensate_channel_delays):
+        sub.visible = show_q
+        sub.enabled = show_q
+    for sub in (w.lock_in_phase_mode, w.return_lock_in_phase):
+        sub.visible = show_li
+        sub.enabled = show_li
+    show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")
+    w.lock_in_angle_deg.visible = show_ang
+    w.lock_in_angle_deg.enabled = show_ang
+
+
 fft_gui_widget.sync_band_ui = _sync_fft_band_ui
+fft_gui_widget.sync_lock_in_ui = _sync_fft_query_lock_in_ui
 fft_gui_widget.use_mhz_band.changed.connect(lambda *_: _sync_fft_band_ui("toggle"))
+fft_gui_widget.min_freq_mhz.changed.connect(lambda *_: _sync_fft_band_ui("freq"))
 fft_gui_widget.max_freq_mhz.changed.connect(lambda *_: _sync_fft_band_ui("freq"))
+fft_gui_widget.min_bin.changed.connect(lambda *_: _sync_fft_band_ui("bin"))
 fft_gui_widget.max_bin.changed.connect(lambda *_: _sync_fft_band_ui("bin"))
+fft_gui_widget.query_carrier_peaks.changed.connect(_sync_fft_query_lock_in_ui)
+fft_gui_widget.return_lock_in.changed.connect(_sync_fft_query_lock_in_ui)
+fft_gui_widget.lock_in_phase_mode.changed.connect(_sync_fft_query_lock_in_ui)
 _sync_fft_band_ui("init")
+_sync_fft_query_lock_in_ui()

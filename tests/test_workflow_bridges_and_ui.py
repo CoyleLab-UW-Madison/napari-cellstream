@@ -589,9 +589,8 @@ def test_cwt_and_stft_progressive_disclosure_lock_in_ui():
     sw = plugin_mod.make_spectral_widget(vm)
     try:
         sw.show()
-        sw.cwt_group.setChecked(True)
-        sw.stft_group.setChecked(True)
-        for w in (sw.cwt_gui, sw.stft_gui):
+        for tool_lbl, w in (("CWT Features", sw.cwt_gui), ("STFT Features", sw.stft_gui)):
+            sw.select_tool("Spectral", tool_lbl)
             w.return_lock_in.value = False
             app.processEvents()
             assert w.lock_in_phase_mode.visible is False
@@ -816,7 +815,7 @@ def test_fm_auto_segment_timeseries_and_lap_tracker_ui(tmp_path):
     try:
         # 1. Verify progressive-disclosure visibility toggling inside the active FM Auto-Segment panel
         sw.show()
-        sw.image_tools_combo.setCurrentText("FM Auto-Segment (2D)")
+        sw.select_tool("Masks & Aggregate", "FM Auto-Segment (2D)")
         app.processEvents()
 
         gui = sw.fm_segment_gui
