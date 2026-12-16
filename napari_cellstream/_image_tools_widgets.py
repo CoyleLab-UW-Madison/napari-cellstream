@@ -316,7 +316,22 @@ def downsample_gui_widget(
             if getattr(downsample_gui_widget, '_abort_flag', False):
                 raise RuntimeError("Cancelled")
             emitter.update_signal.emit(1)
-            return ds.detach().cpu().numpy()
+            ds_np = ds.detach().cpu().numpy()
+            acq_ds = dict((getattr(layer, "metadata", None) or {}).get("acquisition") or {})
+            return {
+                "action": "add_image",
+                "name": f"{layer.name}_ds{float(downsample_by):g}",
+                "data": ds_np,
+                "metadata": {"acquisition": acq_ds, "source": "downsample"},
+                "pipeline_step": {
+                    "type": "preprocess",
+                    "name": "downsample_image",
+                    "kind": "stage",
+                    "data_key": "processed",
+                    "overwrite_key": True,
+                    "params": {"downsample_by": float(downsample_by)},
+                },
+            }
         finally:
             if getattr(downsample_gui_widget, '_abort_flag', False):
                 empty_device_cache()
@@ -601,6 +616,23 @@ def image_registration_widget(
                     "acquisition": acq_out,
                     "source": "register_2d",
                     "registration_mode": str(registration_mode),
+                },
+                "pipeline_step": {
+                    "type": "register",
+                    "name": "register_2d",
+                    "kind": "stage",
+                    "data_key": "processed",
+                    "overwrite_key": True,
+                    "params": {
+                        "reg_channel": int(reg_channel),
+                        "registration_mode": str(registration_mode),
+                        "upsample_factor": int(upsample_factor),
+                        **(
+                            {"temporal_block_s": float(temporal_block_s)}
+                            if float(temporal_block_s) > 0
+                            else {}
+                        ),
+                    },
                 },
             }
             if layer_scale is not None:
@@ -1615,11 +1647,115 @@ fm_segment_2d_widget.time_resolved.changed.connect(_sync_fm_segment_2d_ui)
 fm_segment_2d_widget.track_lap.changed.connect(_sync_fm_segment_2d_ui)
 _sync_fm_segment_2d_ui()
 
+# 12. Sub-frame Inter-Channel Lag Alignment Tool
+@magicgui(
+    call_button="Lag-Align Channels (Fourier)",
+    channel_delays_s={
+        "label": "channel delays (s)",
+    },
+    align_to_channel={
+        "label": "reference channel",
+        "min": 0,
+        "max": 16,
+    },
+)
+def lag_align_channels_widget(
+    channel_delays_s: str = "0.025, 0.091, 0.182",
+    align_to_channel: int = 0,
+):
+    """Shift multi-channel frames in Fourier space to remove sub-frame sequential exposure / turret delays."""
+    viewer = current_viewer()
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
+    layer = viewer.layers.selection.active
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
+
+    raw_data = layer.data
+    layer_name = str(layer.name)
+    layer_meta = dict(getattr(layer, "metadata", None) or {})
+    acq = dict(layer_meta.get("acquisition") or {})
+    dt_s = float(acq.get("dt_s") or 1.0)
+    layer_scale = tuple(float(v) for v in layer.scale) if getattr(layer, "scale", None) is not None else None
+    layer_translate = tuple(float(v) for v in layer.translate) if getattr(layer, "translate", None) is not None else None
+    clims = tuple(float(v) for v in layer.contrast_limits) if getattr(layer, "contrast_limits", None) is not None else None
+
+    raw_str = str(channel_delays_s or "").strip()
+    if raw_str.lower() in ("", "auto"):
+        delays = [float(x) for x in (acq.get("channel_delays_s") or [])]
+    else:
+        delays = [float(tok.strip()) for tok in raw_str.strip("[]() ").split(",") if tok.strip()]
+    if not delays:
+        raise ValueError("Specify comma-separated channel midpoint delays in seconds (e.g. '0.025, 0.091, 0.182').")
+
+    lag_align_channels_widget._abort_flag = False
+    pbar, emitter, _ = _setup_progress(lag_align_channels_widget, "Lag-aligning channels...")
+
+    @thread_worker
+    def _lag_worker():
+        from cellstream.spectral import shift_channel_lag_fourier
+
+        try:
+            emitter.total_signal.emit(1)
+            img_t = layer_data_to_float_tensor(raw_data)
+            C = int(img_t.shape[2] if img_t.dim() == 5 else (img_t.shape[1] if img_t.dim() == 4 else 1))
+            ref_ch = min(max(0, int(align_to_channel)), max(0, C - 1))
+            eff_delays = list(delays[:C]) if len(delays) >= C else (list(delays) + [0.0] * (C - len(delays)))
+            aligned = shift_channel_lag_fourier(
+                img_t,
+                dt_s=dt_s,
+                channel_delays_s=eff_delays,
+                align_to_channel=ref_ch,
+            )
+            aligned_np = aligned.detach().cpu().numpy().astype(np.float32, copy=False)
+            emitter.update_signal.emit(1)
+
+            acq_out = dict(acq)
+            acq_out["channel_delays_s"] = [0.0] * C
+            out = {
+                "action": "add_image",
+                "name": f"{layer_name}_lag_aligned",
+                "data": aligned_np,
+                "colormap": "gray",
+                "metadata": {
+                    "acquisition": acq_out,
+                    "source": "lag_align",
+                    "compensated_delays_s": eff_delays,
+                },
+                "pipeline_step": {
+                    "type": "lag_align",
+                    "name": "lag_align_channels",
+                    "kind": "stage",
+                    "data_key": "processed",
+                    "overwrite_key": True,
+                    "params": {
+                        "channel_delays_s": [float(d) for d in eff_delays],
+                        "align_to_channel": int(ref_ch),
+                    },
+                },
+            }
+            if layer_scale is not None:
+                out["scale"] = layer_scale
+            if layer_translate is not None:
+                out["translate"] = layer_translate
+            if clims is not None:
+                out["contrast_limits"] = clims
+            return out
+        finally:
+            if getattr(lag_align_channels_widget, "_abort_flag", False):
+                empty_device_cache()
+
+    worker = _lag_worker()
+    _add_cancel_button(lag_align_channels_widget, worker, pbar)
+    return worker
+
+
 from ._tooltips import IMAGE_TOOL_TOOLTIPS, apply_module_tooltips
 
 apply_module_tooltips(
     {
         "downsample_gui_widget": downsample_gui_widget,
+        "lag_align_channels_widget": lag_align_channels_widget,
         "false_color_widget": false_color_widget,
         "fm_segment_2d_widget": fm_segment_2d_widget,
         "hilbert_transform_widget": hilbert_transform_widget,

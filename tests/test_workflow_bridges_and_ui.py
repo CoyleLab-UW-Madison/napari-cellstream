@@ -726,12 +726,19 @@ def test_fm_auto_segment_2d_widget_sync_layers_and_toml_execution(tmp_path):
         assert lbl1 > 0 and lbl2 > 0 and lbl1 != lbl2
         assert len(np.unique(mask_lyr.data)) - 1 == 2
 
-        # Results tree contains FM_Auto_Segment entry with cells_df
+        # Results tree contains FM_Auto_Segment entry with cells_df (nested under Workspace Root)
         fm_item = None
         for ti in range(sw.results_tree.topLevelItemCount()):
             it = sw.results_tree.topLevelItem(ti)
             if it.text(0).startswith("FM_Auto_Segment"):
                 fm_item = it
+                break
+            for ci in range(it.childCount()):
+                ch = it.child(ci)
+                if ch.text(0).startswith("FM_Auto_Segment"):
+                    fm_item = ch
+                    break
+            if fm_item is not None:
                 break
         assert fm_item is not None
         fm_rdata = sw.results_dict[id(fm_item)]
@@ -890,12 +897,19 @@ def test_fm_auto_segment_timeseries_and_lap_tracker_ui(tmp_path):
         tracks_overlay = [l for l in vm.layers if l.name.startswith("FM_Tracks")]
         assert len(tracks_overlay) == 1 and isinstance(tracks_overlay[0], Tracks)
 
-        # Verify tracks_df landed in Results History
+        # Verify tracks_df landed in Results History (nested under Workspace Root)
         trk_item = None
         for ti in range(sw.results_tree.topLevelItemCount()):
             it = sw.results_tree.topLevelItem(ti)
             if it.text(0).startswith("FM_Tracked_Timeseries"):
                 trk_item = it
+                break
+            for ci in range(it.childCount()):
+                ch = it.child(ci)
+                if ch.text(0).startswith("FM_Tracked_Timeseries"):
+                    trk_item = ch
+                    break
+            if trk_item is not None:
                 break
         assert trk_item is not None
         rdata = sw.results_dict[id(trk_item)]

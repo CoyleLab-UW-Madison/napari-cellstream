@@ -880,6 +880,33 @@ def extract_single_cell_widget(
     if summary_fig is not None and show_summary_plot:
         _show_matplotlib_dialog(summary_fig, title=out_label)
 
+    lbl_src_path = getattr(getattr(lbl_layer, "source", None), "path", None)
+    if not lbl_src_path:
+        lbl_meta = getattr(lbl_layer, "metadata", None) or {}
+        lbl_src_path = lbl_meta.get("source_path")
+
+    dual_phase_step = None
+    if bool(include_dual_phase_unmix):
+        s2_cli = "carrier_channel" if str(seat_2_source) == "Live 2nd Carrier Channel" else "fixed"
+        dp_src = "cwt" if (source_mode == "Selected Results History" and _is_nested_timefreq_dict(sel_obj)) else "fft"
+        dp_params = {
+            "source": dp_src,
+            "readout_channel": int(readout_channel),
+            "seat_1_angle_deg": float(seat_1_angle_deg),
+            "seat_2_source": s2_cli,
+        }
+        if s2_cli == "carrier_channel":
+            dp_params["seat_2_channel"] = int(seat_2_channel)
+            dp_params["seat_2_offset_deg"] = float(seat_2_offset_deg)
+        else:
+            dp_params["seat_2_angle_deg"] = float(seat_2_angle_deg)
+        dual_phase_step = {
+            "type": "dual_phase_unmix",
+            "name": "unmix_dual_phase",
+            "kind": "stage",
+            "params": dp_params,
+        }
+
     return {
         "action": "add_single_cell_table",
         "name": out_label,
@@ -888,6 +915,10 @@ def extract_single_cell_widget(
         "summary_fig": summary_fig,
         "open_in_cell_explorer": bool(open_in_cell_explorer),
         "labels_layer_name": str(lbl_layer.name),
+        "labels_data": np.asarray(lbl_layer.data),
+        "labels_source_path": str(lbl_src_path) if lbl_src_path else None,
+        "spatial_weight": str(spatial_weight),
+        "dual_phase_step": dual_phase_step,
     }
 
 
@@ -1080,7 +1111,12 @@ def dual_phase_unmix_pixels_widget(
         "parent_result": sel_name,
         "readout_channel": rc,
         "seat_1_angle_deg": float(seat_1_angle_deg),
-        "seat_2_source": str(seat_2_source),
+        "seat_2_source": "carrier_channel" if str(seat_2_source) == "Live 2nd Carrier Channel" else "fixed",
+        "seat_2_angle_deg": float(seat_2_angle_deg),
+        "seat_2_channel": int(seat_2_channel),
+        "seat_2_offset_deg": float(seat_2_offset_deg),
+        "min_sep_deg": float(min_sep_deg),
+        "unmix_source_kind": "cwt" if _is_nested_timefreq_dict(sel_obj) else "fft",
         "acquisition": attrs.get("acquisition") or {},
     }
     viewer_layers = [

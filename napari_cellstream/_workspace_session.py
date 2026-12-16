@@ -1,0 +1,545 @@
+"""
+napari_cellstream._workspace_session
+
+Zarr-structured Workspace Session manager, WYSIWYG provenance log,
+unified Zarr writer (with optional raw-timeseries pruning), and full-chain
+`cellstream run` `.toml` pipeline serializer.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import zarr
+
+
+FULL_SPECTRA_4D_KEYS = frozenset({"full_amplitude", "normalized_amplitude", "phase", "z_score"})
+
+
+def _toml_val(val: Any) -> str:
+    """Serialize a Python scalar or list cleanly as a TOML literal."""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    if isinstance(val, (float, np.floating)):
+        f = float(val)
+        return "0.0" if not np.isfinite(f) else repr(f)
+    if isinstance(val, (list, tuple)):
+        return "[" + ", ".join(_toml_val(x) for x in val) + "]"
+    s = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+
+def is_workspace_dict(obj: Any) -> bool:
+    """Return True if `obj` is a Workspace Session dictionary."""
+    if not isinstance(obj, dict):
+        return False
+    attrs = obj.get("_attrs")
+    if isinstance(attrs, dict) and attrs.get("is_workspace"):
+        return True
+    return isinstance(obj.get("_pipeline_log"), list)
+
+
+def new_step_id() -> str:
+    return uuid.uuid4().hex[:10]
+
+
+def create_workspace_dict(
+    *,
+    source_path: str,
+    raw_data: Any,
+    acquisition: Optional[Dict[str, Any]] = None,
+    load_mode: str = "Auto",
+    z_policy: str = "max",
+    masks_path: Optional[str] = None,
+    masks_data: Optional[Any] = None,
+    existing_pipeline_log: Optional[List[Dict[str, Any]]] = None,
+    zarr_disk_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build an in-memory Zarr-structured Workspace Session dict rooted at an `ingest` step."""
+    ws_id = uuid.uuid4().hex[:12]
+    acq = dict(acquisition or {})
+    if source_path and not acq.get("source_path"):
+        acq["source_path"] = str(source_path)
+
+    is_3d = int((acq.get("sizes") or {}).get("Z", 1) or 1) > 1 or str(load_mode) == "3D / SPIM"
+    eff_z = "keep" if (is_3d and str(z_policy).lower() != "max") else str(z_policy or ("keep" if is_3d else "max"))
+
+    ingest_params: Dict[str, Any] = {
+        "images": str(source_path or "input_movie.tif"),
+        "z_policy": eff_z,
+    }
+    if masks_path:
+        ingest_params["masks"] = str(masks_path)
+
+    if existing_pipeline_log and isinstance(existing_pipeline_log, list) and len(existing_pipeline_log) > 0:
+        pipeline_log = []
+        for entry in existing_pipeline_log:
+            if isinstance(entry, dict):
+                e = dict(entry)
+                e.setdefault("step_id", new_step_id())
+                e.setdefault("kind", "stage")
+                pipeline_log.append(e)
+    else:
+        pipeline_log = [
+            {
+                "step_id": new_step_id(),
+                "type": "ingest",
+                "name": "ingest_movie",
+                "kind": "stage",
+                "data_key": "raw_timeseries",
+                "params": ingest_params,
+            }
+        ]
+
+    ws: Dict[str, Any] = {}
+    if raw_data is not None:
+        ws["raw_timeseries"] = raw_data
+    if masks_data is not None:
+        ws["masks"] = masks_data
+
+    ws["_pipeline_log"] = pipeline_log
+    ws["_attrs"] = {
+        "is_workspace": True,
+        "workspace_id": ws_id,
+        "source_path": str(source_path or ""),
+        "load_mode": str(load_mode),
+        "zarr_disk_path": str(zarr_disk_path) if zarr_disk_path else "",
+        "acquisition": acq,
+        "cellstream_pipeline_log": _sanitize_log_for_attrs(pipeline_log),
+    }
+    return ws
+
+
+def _sanitize_log_for_attrs(log: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Make a JSON/Zarr-attrs-safe copy of `_pipeline_log`."""
+    out: List[Dict[str, Any]] = []
+    for st in log:
+        if not isinstance(st, dict):
+            continue
+        clean_params: Dict[str, Any] = {}
+        for k, v in (st.get("params") or {}).items():
+            if isinstance(v, (bool, int, float, str)):
+                clean_params[str(k)] = v
+            elif isinstance(v, (np.integer,)):
+                clean_params[str(k)] = int(v)
+            elif isinstance(v, (np.floating,)):
+                clean_params[str(k)] = float(v)
+            elif isinstance(v, (list, tuple)):
+                clean_params[str(k)] = [
+                    int(x) if isinstance(x, np.integer) else (float(x) if isinstance(x, np.floating) else x)
+                    for x in v
+                    if isinstance(x, (bool, int, float, str, np.integer, np.floating))
+                ]
+        out.append(
+            {
+                "step_id": str(st.get("step_id") or new_step_id()),
+                "type": str(st.get("type") or "custom"),
+                "name": str(st.get("name") or st.get("type") or "step"),
+                "kind": str(st.get("kind") or "stage"),
+                "data_key": str(st.get("data_key") or ""),
+                "params": clean_params,
+            }
+        )
+    return out
+
+
+def sync_workspace_attrs(ws: Dict[str, Any]) -> None:
+    """Keep `ws['_attrs']['cellstream_pipeline_log']` synchronized with `ws['_pipeline_log']`."""
+    if not isinstance(ws, dict):
+        return
+    attrs = ws.setdefault("_attrs", {})
+    if isinstance(attrs, dict):
+        attrs["is_workspace"] = True
+        attrs["cellstream_pipeline_log"] = _sanitize_log_for_attrs(ws.get("_pipeline_log") or [])
+
+
+def next_unique_data_key(ws: Dict[str, Any], base_key: str, *, overwrite: bool = False) -> str:
+    """Return `base_key` if free (or `overwrite=True`), otherwise `base_key_2`, `base_key_3`, ..."""
+    if overwrite or base_key not in ws:
+        return base_key
+    idx = 2
+    while f"{base_key}_{idx}" in ws:
+        idx += 1
+    return f"{base_key}_{idx}"
+
+
+def attach_external_mask_to_workspace(
+    ws: Dict[str, Any],
+    mask_data: Any,
+    mask_path: Optional[str] = None,
+    *,
+    mask_layer_name: Optional[str] = None,
+) -> str:
+    """Attach a Napari Labels mask array to `ws['masks']` and bind its file path onto the `ingest` step."""
+    ws["masks"] = mask_data
+    log = ws.setdefault("_pipeline_log", [])
+    if mask_path:
+        for st in log:
+            if isinstance(st, dict) and str(st.get("type", "")).lower() == "ingest":
+                st.setdefault("params", {})["masks"] = str(mask_path)
+                break
+        ws.setdefault("_attrs", {})["masks_source_path"] = str(mask_path)
+    if mask_layer_name:
+        ws.setdefault("_attrs", {})["masks_layer_name"] = str(mask_layer_name)
+    sync_workspace_attrs(ws)
+    return "masks"
+
+
+def append_workspace_step(
+    ws: Dict[str, Any],
+    *,
+    step_type: str,
+    name: str,
+    params: Optional[Dict[str, Any]] = None,
+    kind: str = "stage",
+    data_key: Optional[str] = None,
+    data_value: Any = None,
+    overwrite_key: bool = False,
+) -> Tuple[str, str]:
+    """
+    Append an ordered provenance step to `ws['_pipeline_log']` and store optional data under `ws[resolved_key]`.
+
+    Returns `(step_id, resolved_data_key)`.
+    """
+    sid = new_step_id()
+    resolved_key = ""
+    if data_key:
+        resolved_key = next_unique_data_key(ws, data_key, overwrite=overwrite_key)
+        if data_value is not None:
+            ws[resolved_key] = data_value
+
+    step_rec: Dict[str, Any] = {
+        "step_id": sid,
+        "type": str(step_type),
+        "name": str(name or step_type),
+        "kind": str(kind),
+        "data_key": resolved_key,
+        "params": dict(params or {}),
+    }
+    ws.setdefault("_pipeline_log", []).append(step_rec)
+    sync_workspace_attrs(ws)
+    return sid, resolved_key
+
+
+def remove_workspace_step(
+    ws: Dict[str, Any],
+    *,
+    step_id: Optional[str] = None,
+    data_key: Optional[str] = None,
+) -> bool:
+    """
+    WYSIWYG deletion: remove a step from `ws['_pipeline_log']` and its associated entry from `ws`.
+    Returns True if anything was removed.
+    """
+    if not isinstance(ws, dict):
+        return False
+    removed = False
+    log = ws.get("_pipeline_log")
+    if isinstance(log, list):
+        new_log = []
+        for st in log:
+            if not isinstance(st, dict):
+                continue
+            match_id = bool(step_id and st.get("step_id") == step_id)
+            match_key = bool(data_key and not step_id and st.get("data_key") == data_key and st.get("type") != "ingest")
+            if match_id or match_key:
+                removed = True
+                if not data_key and st.get("data_key"):
+                    data_key = str(st.get("data_key"))
+                continue
+            new_log.append(st)
+        ws["_pipeline_log"] = new_log
+
+    if data_key and data_key in ws and data_key not in ("_attrs", "_pipeline_log"):
+        ws.pop(data_key, None)
+        removed = True
+
+    if data_key == "masks":
+        # If user trashed the masks node, remove external masks binding from ingest
+        for st in ws.get("_pipeline_log") or []:
+            if isinstance(st, dict) and str(st.get("type", "")).lower() == "ingest":
+                (st.get("params") or {}).pop("masks", None)
+        (ws.get("_attrs") or {}).pop("masks_source_path", None)
+
+    if removed:
+        sync_workspace_attrs(ws)
+    return removed
+
+
+def build_workspace_chain_toml(
+    ws: Dict[str, Any],
+    *,
+    root_name: str = "Workspace",
+    batch_folder_mode: bool = False,
+    keep_raw_timeseries: bool = True,
+    output_dir: str = "./outputs/cellstream_pipeline",
+    fallback_source_path: Optional[str] = None,
+) -> str:
+    """
+    Serialize an entire Workspace Session's `_pipeline_log` into a runnable `cellstream run` `.toml` pipeline.
+
+    Preserves every non-deleted step in exact order (so users can keep multiple flavors of an op
+    or delete unwanted trial runs from Results History before exporting).
+    """
+    attrs = ws.get("_attrs", {}) if isinstance(ws.get("_attrs"), dict) else {}
+    acq = attrs.get("acquisition", {}) if isinstance(attrs.get("acquisition"), dict) else {}
+    log = list(ws.get("_pipeline_log") or attrs.get("cellstream_pipeline_log") or [])
+
+    # Determine source path & defaults
+    src_path = str(acq.get("source_path") or attrs.get("source_path") or fallback_source_path or "input_movie.tif")
+    carrier_ch = 0
+    use_gpu = True
+    for st in log:
+        if not isinstance(st, dict):
+            continue
+        p = st.get("params") or {}
+        if st.get("type") == "ingest" and p.get("images"):
+            src_path = str(p["images"])
+        if "carrier_channel" in p:
+            try:
+                carrier_ch = int(p["carrier_channel"])
+            except Exception:
+                pass
+        elif "carrier_index" in p:
+            try:
+                carrier_ch = int(p["carrier_index"])
+            except Exception:
+                pass
+        if "use_gpu" in p:
+            use_gpu = bool(p["use_gpu"])
+
+    if batch_folder_mode and src_path:
+        sp_p = Path(src_path)
+        if sp_p.suffix:
+            src_path = str(sp_p.parent)
+
+    stage_steps = [s for s in log if isinstance(s, dict) and s.get("kind", "stage") == "stage"]
+    chain_summary = " -> ".join(str(s.get("type", "?")) for s in stage_steps) if stage_steps else "ingest"
+
+    lines: List[str] = [
+        f"# Exported from napari-cellstream Workspace: {root_name}",
+        f"# Pipeline chain ({len(stage_steps)} stages): {chain_summary}",
+        "# Dry-run:  cellstream run <file>.toml --dry-run",
+        "# Execute:  cellstream run <file>.toml",
+    ]
+    if not batch_folder_mode:
+        lines.append("# Tip: To batch-run an entire experiment folder, replace `images` with your folder path.")
+    dt_s = acq.get("dt_s")
+    if dt_s:
+        try:
+            dt_f = float(dt_s)
+            if dt_f > 0:
+                lines.append(f"# Acquisition: dt_s = {dt_f:.4f} s (fs_hz = {1.0 / dt_f:.6f} Hz)")
+        except Exception:
+            pass
+
+    lines.extend(
+        [
+            "",
+            "[defaults]",
+            f"output = {_toml_val(output_dir)}",
+            f"carrier_channel = {carrier_ch}",
+            f"use_gpu = {_toml_val(use_gpu)}",
+            f"keep_raw_timeseries = {_toml_val(bool(keep_raw_timeseries))}",
+            "",
+        ]
+    )
+
+    # Ensure there is an ingest step if the log only has downstream steps
+    has_ingest = any(isinstance(s, dict) and str(s.get("type", "")).lower() == "ingest" for s in log)
+    if not has_ingest:
+        ingest_stub = {
+            "type": "ingest",
+            "name": "ingest_movie",
+            "kind": "stage",
+            "params": {"images": src_path, "z_policy": "max"},
+        }
+        if attrs.get("masks_source_path"):
+            ingest_stub["params"]["masks"] = str(attrs["masks_source_path"])
+        log = [ingest_stub] + log
+
+    used_names: Dict[str, int] = {}
+    for st in log:
+        if not isinstance(st, dict):
+            continue
+        kind = str(st.get("kind") or "stage").lower()
+        stype = str(st.get("type") or "").strip().lower()
+        sname = str(st.get("name") or stype or "step").strip()
+        params = dict(st.get("params") or {})
+
+        if kind != "stage" or stype in ("gui_viz", "gui_filter", "note"):
+            note_params = ", ".join(f"{k}={v}" for k, v in params.items()) if params else ""
+            lines.append(f"# [GUI-only note] {sname} ({note_params})" if note_params else f"# [GUI-only note] {sname}")
+            continue
+
+        # Deduplicate job name label only for readability (keeps EVERY step!)
+        cnt = used_names.get(sname, 0) + 1
+        used_names[sname] = cnt
+        emit_name = sname if cnt == 1 else f"{sname}_{cnt}"
+
+        if stype == "ingest":
+            img_val = src_path if batch_folder_mode else str(params.get("images") or src_path)
+            params["images"] = img_val
+            if batch_folder_mode and params.get("masks"):
+                mp = Path(str(params["masks"]))
+                if mp.suffix:
+                    params["masks"] = str(mp.parent)
+
+        # Normalize key order for readability
+        lines.append("[[jobs]]")
+        lines.append(f"name = {_toml_val(emit_name)}")
+        lines.append(f"type = {_toml_val(stype)}")
+        for pk, pv in params.items():
+            if pv is None or pk in ("name", "type", "output", "use_gpu", "keep_raw_timeseries"):
+                continue
+            if pk == "carrier_channel" and int(pv) == carrier_ch and stype != "ingest":
+                continue
+            lines.append(f"{pk} = {_toml_val(pv)}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def save_workspace_to_zarr(
+    ws: Dict[str, Any],
+    zarr_path: str | Path,
+    *,
+    include_raw_timeseries: bool = True,
+    include_full_spectra: bool = False,
+) -> str:
+    """
+    Persist a Workspace Session dict into a self-contained unified `.zarr` store
+    (Zarr v2 & v3 compatible) matching `cellstream run` layout:
+      - `raw_timeseries` / `processed` (optional via `include_raw_timeseries`)
+      - `masks`
+      - `fft/`, `cwt/`, `stft/`, `dual_phase/` (omitting 4D full spectra unless `include_full_spectra=True`)
+      - `/tables/*` embedded DataFrames + companion Parquet/CSV sidecars
+      - `attrs["acquisition"]` and `attrs["cellstream_pipeline_log"]`
+    """
+    from cellstream.io import (
+        _sanitize_metadata,
+        create_zarr_array,
+        save_dataframe_safely,
+        write_dataframe_to_zarr_group,
+    )
+
+    out_path = str(zarr_path)
+    if not out_path.lower().endswith(".zarr"):
+        out_path = f"{out_path}.zarr"
+    stem_base = out_path[:-5]
+
+    root = zarr.open_group(out_path, mode="w")
+    attrs = dict(ws.get("_attrs") or {}) if isinstance(ws.get("_attrs"), dict) else {}
+    acq = attrs.get("acquisition") if isinstance(attrs.get("acquisition"), dict) else {}
+    if acq:
+        root.attrs["acquisition"] = _sanitize_metadata(acq)
+    root.attrs["cellstream_pipeline_log"] = _sanitize_metadata(
+        _sanitize_log_for_attrs(ws.get("_pipeline_log") or attrs.get("cellstream_pipeline_log") or [])
+    )
+    if not include_raw_timeseries:
+        root.attrs["raw_timeseries_pruned"] = True
+
+    def _to_np(val: Any) -> Optional[np.ndarray]:
+        if val is None:
+            return None
+        if getattr(val, "is_lazy", False) and hasattr(val, "materialize"):
+            val = val.materialize()
+        if isinstance(val, torch.Tensor):
+            return val.detach().cpu().numpy()
+        if isinstance(val, np.ndarray):
+            return val
+        try:
+            return np.asarray(val)
+        except Exception:
+            return None
+
+    def _write_arr(grp, key: str, val: Any) -> None:
+        arr = _to_np(val)
+        if arr is None or arr.ndim == 0:
+            return
+        if key in grp:
+            del grp[key]
+        chunks = True
+        if arr.ndim == 4:
+            chunks = (1, 1, arr.shape[-2], arr.shape[-1])
+        elif arr.ndim == 3:
+            chunks = (1, arr.shape[-2], arr.shape[-1])
+        create_zarr_array(grp, name=key, data=arr, chunks=chunks, compressor="default", overwrite=True)
+
+    def _write_nested(grp, d: Dict[str, Any], *, is_spectral: bool = False) -> None:
+        sub_attrs = d.get("_attrs") if isinstance(d.get("_attrs"), dict) else None
+        if sub_attrs:
+            for ak, av in _sanitize_metadata(sub_attrs).items():
+                try:
+                    grp.attrs[str(ak)] = av
+                except Exception:
+                    pass
+        for k, v in d.items():
+            if k in ("_attrs", "_pipeline_log"):
+                continue
+            if is_spectral and (not include_full_spectra) and k in FULL_SPECTRA_4D_KEYS:
+                if getattr(v, "ndim", 0) == 4:
+                    continue
+            if isinstance(v, pd.DataFrame):
+                write_dataframe_to_zarr_group(root, str(k), v)
+                tbl_fp = f"{stem_base}_{k}.parquet"
+                saved_tbl = save_dataframe_safely(v, tbl_fp)
+                root.attrs[f"{k}_table"] = str(saved_tbl)
+                if "fft" in str(k).lower():
+                    root.attrs.setdefault("fft_cells_table", str(saved_tbl))
+                else:
+                    root.attrs.setdefault("cells_table", str(saved_tbl))
+            elif isinstance(v, dict):
+                sub = grp.require_group(str(k))
+                _write_nested(sub, v, is_spectral=is_spectral or str(k).startswith(("fft", "cwt", "stft")))
+            else:
+                _write_arr(grp, str(k), v)
+
+    for key, val in ws.items():
+        if key in ("_attrs", "_pipeline_log"):
+            continue
+        if not include_raw_timeseries and key in ("raw_timeseries", "processed"):
+            continue
+        if isinstance(val, pd.DataFrame):
+            write_dataframe_to_zarr_group(root, str(key), val)
+            tbl_fp = f"{stem_base}_{key}.parquet"
+            saved_tbl = save_dataframe_safely(val, tbl_fp)
+            root.attrs[f"{key}_table"] = str(saved_tbl)
+            if "fft" in str(key).lower():
+                root.attrs.setdefault("fft_cells_table", str(saved_tbl))
+            else:
+                root.attrs.setdefault("cells_table", str(saved_tbl))
+        elif key == "tables" and isinstance(val, dict):
+            for tk, tdf in val.items():
+                if isinstance(tdf, pd.DataFrame):
+                    write_dataframe_to_zarr_group(root, str(tk), tdf)
+                    tbl_fp = f"{stem_base}_{tk}.parquet"
+                    saved_tbl = save_dataframe_safely(tdf, tbl_fp)
+                    root.attrs[f"{tk}_table"] = str(saved_tbl)
+                    if "fft" in str(tk).lower():
+                        root.attrs.setdefault("fft_cells_table", str(saved_tbl))
+                    else:
+                        root.attrs.setdefault("cells_table", str(saved_tbl))
+        elif isinstance(val, dict):
+            is_spec = str(key).startswith(("fft", "cwt", "stft", "dual_phase"))
+            sub = root.require_group(str(key))
+            if str(key).startswith("fft") and "processed" not in val and "raw_timeseries" not in val:
+                # Mirror `fft/processed` layout so CLI stages & Zarr reload find maps cleanly
+                sub_inner = sub.require_group("processed")
+                _write_nested(sub_inner, val, is_spectral=True)
+            else:
+                _write_nested(sub, val, is_spectral=is_spec)
+        else:
+            _write_arr(root, str(key), val)
+
+    attrs["zarr_disk_path"] = out_path
+    ws["_attrs"] = attrs
+    return out_path

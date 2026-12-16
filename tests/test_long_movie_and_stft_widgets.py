@@ -148,7 +148,13 @@ def test_long_movie_lazy_load_inspector_scout_roi_stft_tracker(tmp_path):
         stft_mod.stft_gui_widget()
         _await_condition(app, lambda: "stft_freq" in [l.name for l in vm.layers])
         assert "stft_amp" in [l.name for l in vm.layers]
-        assert any("STFT_Result" in widget.results_tree.topLevelItem(i).text(0) for i in range(widget.results_tree.topLevelItemCount()))
+        all_tree_labels = []
+        for i in range(widget.results_tree.topLevelItemCount()):
+            top_it = widget.results_tree.topLevelItem(i)
+            all_tree_labels.append(top_it.text(0))
+            for j in range(top_it.childCount()):
+                all_tree_labels.append(top_it.child(j).text(0))
+        assert any("STFT_Result" in lbl for lbl in all_tree_labels)
 
         # 6. Run FM Ridge & Flash Tracker
         long_mod.fm_ridge_tracker_widget.z_min.value = 1.5

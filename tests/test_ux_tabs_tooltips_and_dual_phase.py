@@ -138,6 +138,7 @@ def test_five_workflow_tabs_and_100pct_tooltip_coverage():
             agg_mod.extract_single_cell_widget,
             agg_mod.dual_phase_unmix_pixels_widget,
             tools_mod.downsample_gui_widget,
+            tools_mod.lag_align_channels_widget,
             tools_mod.false_color_widget,
             tools_mod.fm_segment_2d_widget,
             tools_mod.hilbert_transform_widget,

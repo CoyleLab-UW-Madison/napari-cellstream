@@ -25,6 +25,17 @@ IMAGE_TOOL_TOOLTIPS: dict[str, dict[str, str]] = {
             "Default: False (for intensity movies). Check True when downsampling integer cell Masks/Labels so label IDs are not blended!"
         ),
     },
+    "lag_align_channels_widget": {
+        "channel_delays_s": (
+            "Comma-separated sub-frame acquisition midpoint delays per channel in seconds (e.g. '0.025, 0.091, 0.182' for Nikon sequential LED exposure), "
+            "or 'auto' to read from ND2/OME metadata.\n"
+            "Default: '0.025, 0.091, 0.182'. Removes sequential camera/turret phase lag in Fourier space before lock-in."
+        ),
+        "align_to_channel": (
+            "Reference channel index that all other channels are shifted onto in time.\n"
+            "Default: 0 (primary MinD carrier channel)."
+        ),
+    },
     "false_color_widget": {
         "min_slice": (
             "Starting index along the chosen axis (e.g. lowest frequency bin or start frame) mapped to the bottom of the colormap.\n"

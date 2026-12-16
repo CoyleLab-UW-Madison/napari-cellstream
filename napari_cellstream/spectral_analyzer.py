@@ -51,6 +51,7 @@ from ._long_movie_widgets import ALL_LONG_MOVIE_TOOLS
 from ._3d_tools_widgets import ALL_3D_TOOLS, set_viewer_5d_cache, set_viewer_vocoder3d_cache
 from ._image_tools_widgets import (
     downsample_gui_widget,
+    lag_align_channels_widget,
     false_color_widget,
     fm_segment_2d_widget,
     hilbert_transform_widget,
@@ -61,6 +62,15 @@ from ._image_tools_widgets import (
     hann_filter_widget,
     temporal_convolution_widget,
     phase_features_widget
+)
+from ._workspace_session import (
+    append_workspace_step,
+    attach_external_mask_to_workspace,
+    build_workspace_chain_toml,
+    create_workspace_dict,
+    is_workspace_dict,
+    remove_workspace_step,
+    save_workspace_to_zarr,
 )
 
 from qtpy.QtWidgets import QStackedWidget
@@ -139,13 +149,33 @@ def build_pipeline_toml_for_result(
     root_name: str,
     data: Any,
     fallback_source_path: Optional[str] = None,
+    *,
+    batch_folder_mode: bool = False,
+    keep_raw_timeseries: bool = True,
+    output_dir: str = "./outputs/cellstream_pipeline",
 ) -> str:
-    """Serialize a Results History entry and its `_attrs` into a runnable `cellstream` TOML pipeline."""
+    """Serialize a Workspace Session or legacy Results History entry into a runnable `cellstream` TOML pipeline."""
+    if is_workspace_dict(data):
+        return build_workspace_chain_toml(
+            data,
+            root_name=root_name,
+            batch_folder_mode=batch_folder_mode,
+            keep_raw_timeseries=keep_raw_timeseries,
+            output_dir=output_dir,
+            fallback_source_path=fallback_source_path,
+        )
+
     attrs = data.get("_attrs", {}) if isinstance(data, dict) else {}
     if not isinstance(attrs, dict):
         attrs = {}
     acq = attrs.get("acquisition", {}) if isinstance(attrs.get("acquisition"), dict) else {}
     src_path = str(acq.get("source_path") or fallback_source_path or "input_movie.tif")
+    if batch_folder_mode and src_path:
+        from pathlib import Path as _Path
+
+        sp_p = _Path(src_path)
+        if sp_p.suffix:
+            src_path = str(sp_p.parent)
 
     job_type = str(attrs.get("job_type", "")).lower().strip()
     rn_low = str(root_name).lower()
@@ -182,9 +212,10 @@ def build_pipeline_toml_for_result(
             "",
             "[defaults]",
             f"images = {_toml_quote(src_path)}",
-            'output = "./outputs/cellstream_pipeline"',
+            f"output = {_toml_quote(output_dir)}",
             f"carrier_channel = {carrier_ch}",
             f"use_gpu = {'true' if use_gpu else 'false'}",
+            f"keep_raw_timeseries = {'true' if keep_raw_timeseries else 'false'}",
             "",
         ]
     )
@@ -271,11 +302,18 @@ def build_pipeline_toml_for_result(
             lines.append(f"min_freq_mhz = {min_mhz}")
         if max_mhz > 0.0:
             lines.append(f"max_freq_mhz = {max_mhz}")
+        if attrs.get("detrend_degree") is not None:
+            lines.append(f"detrend_degree = {int(attrs['detrend_degree'])}")
+        if attrs.get("window"):
+            lines.append(f"window = {_toml_quote(str(attrs['window']))}")
         if attrs.get("vocoder"):
             lines.append("vocoder = true")
-        if attrs.get("return_lock_in"):
-            lines.append("return_lock_in = true")
-            lines.append(f"phase_mode = {_toml_quote(str(attrs.get('phase_mode', 'dual_phase')))}")
+        if attrs.get("return_lock_in") or attrs.get("lock_in"):
+            lines.append("lock_in = true")
+            pm = str(attrs.get("phase_mode", "dual_phase"))
+            lines.append(f"phase_mode = {_toml_quote(pm)}")
+            if pm in ("custom_angle", "seat_angle"):
+                lines.append(f"phase_offset_deg = {float(attrs.get('phase_offset_deg', 0.0))}")
         lines.append("")
     elif job_type == "cwt":
         min_s = int(attrs.get("min_scale", 80))
@@ -415,6 +453,9 @@ class SpectralWidget(QWidget):
         self.reg3d_count = 0
         self.vocoder3d_count = 0
         self.results_dict = {}
+        self._workspace_items = {}
+        self._layer_to_ws_id = {}
+        self._item_step_meta = {}
         self.cell_explorer: Optional[CellExplorerWidget] = None
         
         # Default settings
@@ -498,11 +539,12 @@ class SpectralWidget(QWidget):
         self.load_button = self.open_movie_button  # Backwards-compatible alias
 
         self.load_mode_combo = QComboBox()
-        self.load_mode_combo.addItems(["Auto", "In-Memory", "Lazy Stream", "3D / SPIM"])
+        self.load_mode_combo.addItems(["Auto", "In-Memory", "Lazy Stream", "3D / SPIM", "Ingest to Zarr"])
         self.load_mode_combo.setToolTip(
             "Choose how `Open Movie` loads files:\n"
-            "• Auto (default): Small 4D movies in RAM, multi-hour (>1500 frames / >500 MB) to Lazy Stream, Z-stacks/SPIM to 3D crop.\n"
-            "• In-Memory / Lazy Stream / 3D / SPIM: Force a specific loader."
+            "• Auto (default): Creates an instant zero-copy Workspace Session in Results History (RAM for small movies, Lazy Stream for >1500 frames / >500 MB, 3D crop for Z-stacks).\n"
+            "• In-Memory / Lazy Stream / 3D / SPIM: Force a specific virtual loader.\n"
+            "• Ingest to Zarr: Immediately write a disk-backed CellStream .zarr store via `ingest` and open it as a Workspace Session."
         )
 
         self.dt_spin = QDoubleSpinBox()
@@ -685,6 +727,7 @@ class SpectralWidget(QWidget):
         # Tab 1: Preprocess
         preprocess_specs = [
             ("Downsample Image", downsample_gui_widget, "Downsampled"),
+            ("Lag Align Channels", lag_align_channels_widget, "Lag Aligned"),
             ("Image Registration", image_registration_widget, "Registered Image"),
             ("FIR Filter", fir_filter_widget, "FIR Filter"),
             ("Hann Filter", hann_filter_widget, "Hann Filter"),
@@ -881,17 +924,220 @@ class SpectralWidget(QWidget):
             except Exception:
                 pass
 
+    def _refresh_workspace_summary(self, ws_item: QTreeWidgetItem) -> None:
+        ws_dict = self.results_dict.get(id(ws_item))
+        if not is_workspace_dict(ws_dict):
+            return
+        log = ws_dict.get("_pipeline_log") or []
+        stages = [s for s in log if isinstance(s, dict) and s.get("kind", "stage") == "stage"]
+        notes = [s for s in log if isinstance(s, dict) and s.get("kind", "stage") != "stage"]
+        suffix = f" (+{len(notes)} note)" if notes else ""
+        ws_item.setText(1, f"Workspace · {len(stages)} step{'s' if len(stages) != 1 else ''}{suffix}")
+        chain_txt = " -> ".join(str(s.get("type", "?")) for s in stages) if stages else "ingest"
+        tip = (
+            f"Workspace Session Pipeline:\n{chain_txt}\n\n"
+            "• Delete any child node to remove that step from the session & exported .toml.\n"
+            "• Click `Write to Zarr` to save unified .zarr (with optional raw-data pruning).\n"
+            "• Click `Export .toml` to preview & export the entire reproducible CLI pipeline."
+        )
+        ws_item.setToolTip(0, tip)
+        ws_item.setToolTip(1, tip)
+
+    def _register_workspace(
+        self,
+        *,
+        source_path: str,
+        raw_data: Any,
+        acq_meta: Optional[dict],
+        layer: Any = None,
+        load_mode: str = "Auto",
+        z_policy: str = "max",
+        masks_path: Optional[str] = None,
+        masks_data: Optional[Any] = None,
+        existing_pipeline_log: Optional[list] = None,
+        zarr_disk_path: Optional[str] = None,
+        existing_dict: Optional[dict] = None,
+        title_override: Optional[str] = None,
+    ):
+        """Create a Zarr-structured Workspace Session root in Results History."""
+        norm_p = os.path.normpath(str(source_path or "Dataset"))
+        stem = os.path.splitext(os.path.basename(norm_p))[0] or os.path.basename(norm_p)
+        if stem.lower().endswith(".ome"):
+            stem = stem[:-4]
+
+        ws_dict = create_workspace_dict(
+            source_path=source_path,
+            raw_data=raw_data,
+            acquisition=acq_meta,
+            load_mode=load_mode,
+            z_policy=z_policy,
+            masks_path=masks_path,
+            masks_data=masks_data,
+            existing_pipeline_log=existing_pipeline_log,
+            zarr_disk_path=zarr_disk_path,
+        )
+        if isinstance(existing_dict, dict):
+            for k, v in existing_dict.items():
+                if k in ("_attrs", "_pipeline_log"):
+                    continue
+                ws_dict.setdefault(k, v)
+            old_attrs = existing_dict.get("_attrs")
+            if isinstance(old_attrs, dict):
+                merged_attrs = dict(old_attrs)
+                merged_attrs.update(ws_dict["_attrs"])
+                ws_dict["_attrs"] = merged_attrs
+
+        ws_id = ws_dict["_attrs"]["workspace_id"]
+        ws_title = title_override or f"Workspace: {stem}"
+        ws_item = QTreeWidgetItem(self.results_tree)
+        ws_item.setText(0, ws_title)
+        self.results_dict[id(ws_item)] = ws_dict
+        self._workspace_items[ws_id] = ws_item
+        if layer is not None:
+            self._layer_to_ws_id[id(layer)] = ws_id
+
+        # Populate initial children cleanly (skip _attrs / _pipeline_log clutter at top level)
+        for k, v in ws_dict.items():
+            if k in ("_attrs", "_pipeline_log"):
+                continue
+            child = QTreeWidgetItem(ws_item)
+            child.setText(0, str(k))
+            self.results_dict[id(child)] = v
+            self.populate_tree(child, v)
+            if k == "raw_timeseries":
+                if getattr(v, "is_lazy", False):
+                    shp = "x".join(map(str, v.shape))
+                    child.setText(1, f"LazyStream [{shp}] ({v.dtype})")
+                elif isinstance(v, (np.ndarray, torch.Tensor)):
+                    shp = "x".join(map(str, v.shape))
+                    child.setText(1, f"Array [{shp}] ({v.dtype})")
+            else:
+                self._item_step_meta[id(child)] = {"ws_id": ws_id, "step_id": "", "data_key": str(k)}
+
+        self._refresh_workspace_summary(ws_item)
+        ws_item.setExpanded(True)
+        self.results_tree.setCurrentItem(ws_item)
+        return ws_item, ws_dict
+
+    def _resolve_active_workspace(self):
+        """Return `(ws_item, ws_dict)` for the active movie/selection, or `(None, None)` if none exists."""
+        # 1. Check current Results History selection
+        cur = self.results_tree.currentItem()
+        if cur is not None:
+            r = cur
+            while r.parent() is not None:
+                r = r.parent()
+            d = self.results_dict.get(id(r))
+            if is_workspace_dict(d):
+                return r, d
+
+        # 2. Check active / last inspected Napari layer mapping
+        for lyr in (self.viewer.layers.selection.active, self.last_layer):
+            if lyr is None:
+                continue
+            ws_id = self._layer_to_ws_id.get(id(lyr))
+            if ws_id and ws_id in self._workspace_items:
+                ws_item = self._workspace_items[ws_id]
+                ws_dict = self.results_dict.get(id(ws_item))
+                if is_workspace_dict(ws_dict):
+                    return ws_item, ws_dict
+            acq = (getattr(lyr, "metadata", None) or {}).get("acquisition") or {}
+            src_p = acq.get("source_path")
+            if src_p:
+                for ws_item in self._workspace_items.values():
+                    ws_dict = self.results_dict.get(id(ws_item))
+                    if is_workspace_dict(ws_dict):
+                        ws_src = (ws_dict.get("_attrs") or {}).get("source_path")
+                        if ws_src and os.path.abspath(str(ws_src)) == os.path.abspath(str(src_p)):
+                            self._layer_to_ws_id[id(lyr)] = ws_dict["_attrs"]["workspace_id"]
+                            return ws_item, ws_dict
+        return None, None
+
+    def _attach_step_to_workspace(
+        self,
+        ws_item: QTreeWidgetItem,
+        ws_dict: dict,
+        *,
+        label: str,
+        summary: str,
+        step_type: str,
+        step_name: str,
+        params: Optional[dict],
+        data_key: str,
+        data_value: Any,
+        kind: str = "stage",
+        overwrite_key: bool = False,
+        populate_children: bool = True,
+        new_layers: Optional[list] = None,
+    ) -> QTreeWidgetItem:
+        """Append a computed result & provenance step as a WYSIWYG child node under `ws_item`."""
+        ws_id = ws_dict["_attrs"]["workspace_id"]
+        sid, resolved_key = append_workspace_step(
+            ws_dict,
+            step_type=step_type,
+            name=step_name,
+            params=params or {},
+            kind=kind,
+            data_key=data_key,
+            data_value=data_value,
+            overwrite_key=overwrite_key,
+        )
+        child_item = QTreeWidgetItem(ws_item)
+        child_item.setText(0, label)
+        child_item.setText(1, summary)
+        self.results_dict[id(child_item)] = data_value
+        self._item_step_meta[id(child_item)] = {
+            "ws_id": ws_id,
+            "step_id": sid,
+            "data_key": resolved_key,
+        }
+        if populate_children and isinstance(data_value, dict):
+            self.populate_tree(child_item, data_value)
+        if new_layers:
+            for nl in new_layers:
+                if nl is not None:
+                    self._layer_to_ws_id[id(nl)] = ws_id
+        self._refresh_workspace_summary(ws_item)
+        ws_item.setExpanded(True)
+        child_item.setExpanded(False)
+        self.results_tree.setCurrentItem(child_item)
+        return child_item
+
     def _get_selected_result_entry(self):
-        """Return `(root_name, data)` for the currently selected Results History entry (or latest entry)."""
+        """Return `(name, data)` for the selected Results History entry (resolving Workspace children cleanly)."""
         item = self.results_tree.currentItem()
         if item is None and self.results_tree.topLevelItemCount() > 0:
             item = self.results_tree.topLevelItem(self.results_tree.topLevelItemCount() - 1)
         if item is None:
             return None, None
-        root = item
-        while root.parent() is not None:
-            root = root.parent()
-        return root.text(0), self.results_dict.get(id(root))
+
+        # Walk up to check if inside a Workspace Session
+        chain = []
+        curr = item
+        while curr is not None:
+            chain.append(curr)
+            curr = curr.parent()
+        root = chain[-1]
+        root_data = self.results_dict.get(id(root))
+
+        if is_workspace_dict(root_data):
+            # If user selected a direct step child (or leaf inside a step child), return that step's dict/df
+            if len(chain) >= 2:
+                step_item = chain[-2]
+                step_val = self.results_dict.get(id(step_item))
+                if step_val is not None:
+                    return step_item.text(0), step_val
+            # Workspace root selected directly -> prefer most recent spectral result dict inside it
+            for i in range(root.childCount() - 1, -1, -1):
+                ch_it = root.child(i)
+                ch_val = self.results_dict.get(id(ch_it))
+                if isinstance(ch_val, dict) and not is_workspace_dict(ch_val):
+                    t_low = ch_it.text(0).lower()
+                    if any(tok in t_low for tok in ("fft", "cwt", "stft")):
+                        return ch_it.text(0), ch_val
+            return root.text(0), root_data
+
+        return root.text(0), root_data
 
     def set_gpu_enabled(self, enabled: bool) -> None:
         """Enable or disable GPU acceleration (CUDA / Apple MPS) live across all plugin widgets."""
@@ -1041,7 +1287,7 @@ class SpectralWidget(QWidget):
             self.open_smart_movie(file_path, mode=mode)
 
     def open_smart_movie(self, path: str, mode: Optional[str] = None, **kwargs):
-        """Route a movie file or SPIM directory to In-Memory, Lazy Stream, or 3D SPIM crop loader."""
+        """Route a movie file or SPIM directory to In-Memory, Lazy Stream, 3D SPIM, or Ingest-to-Zarr loader."""
         mode_eff = (mode or (self.load_mode_combo.currentText() if hasattr(self, "load_mode_combo") else "Auto")).strip()
         if mode_eff == "In-Memory":
             return self.load_image(path, **kwargs)
@@ -1049,6 +1295,8 @@ class SpectralWidget(QWidget):
             return self.load_lazy_stream(path, **kwargs)
         if mode_eff == "3D / SPIM":
             return self.load_volumetric_stream(path, **kwargs)
+        if mode_eff == "Ingest to Zarr":
+            return self.ingest_movie_to_zarr(path, **kwargs)
 
         # Auto dispatch from lightweight file metadata
         from cellstream.io import plan_memory_strategy
@@ -1061,6 +1309,53 @@ class SpectralWidget(QWidget):
         if int(meta.sizes.get("T", 1)) >= 1500 or int(plan.output_float32_bytes) >= 500 * 1024 * 1024:
             return self.load_lazy_stream(path, **kwargs)
         return self.load_image(path, **kwargs)
+
+    def ingest_movie_to_zarr(
+        self,
+        path: str,
+        output_dir: Optional[str] = None,
+        z_policy: str = "max",
+        masks_path: Optional[str] = None,
+    ):
+        """Immediately ingest a movie into a disk-backed CellStream `.zarr` store and open it as a Workspace."""
+        from cellstream.stages import run_ingest_stage
+
+        if not output_dir:
+            default_dir = os.path.join(os.path.dirname(os.path.abspath(str(path))), "cellstream_zarr")
+            chosen = QFileDialog.getExistingDirectory(
+                self, "Select Output Folder for Ingested Zarr Store", default_dir
+            )
+            if not chosen:
+                return None
+            output_dir = chosen
+
+        res = run_ingest_stage(
+            images_directory=str(path),
+            masks_directory=masks_path,
+            output=str(output_dir),
+            z_policy=str(z_policy),
+        )
+        stores = res.get("stores") or []
+        if not stores:
+            raise RuntimeError(f"Ingest produced no Zarr store for: {path}")
+        store_path = stores[0]
+        _, zdata = self.load_result_from_zarr(store_path, show_dialog=False)
+        layer = None
+        if isinstance(zdata, dict) and ("raw_timeseries" in zdata or "processed" in zdata):
+            arr = zdata.get("processed", zdata.get("raw_timeseries"))
+            acq = ((zdata.get("_attrs") or {}).get("acquisition")) or {}
+            stem = os.path.splitext(os.path.basename(store_path))[0]
+            add_kw = {"name": stem, "metadata": {"acquisition": acq, "zarr_store_path": store_path}}
+            sc = self._resolve_napari_scale(arr, acq)
+            if sc is not None:
+                add_kw["scale"] = sc
+            layer = self.viewer.add_image(arr, **add_kw)
+            self._sync_dt_spin_from_active_layer()
+            ws_id = ((zdata.get("_attrs") or {}).get("workspace_id"))
+            if ws_id:
+                self._layer_to_ws_id[id(layer)] = ws_id
+        self.status_label.setText(f"Ingested to Zarr: {os.path.basename(store_path)}")
+        return layer
 
     def _sync_dt_spin_from_active_layer(self, event=None):
         if not hasattr(self, "dt_spin"):
@@ -1185,6 +1480,14 @@ class SpectralWidget(QWidget):
             f"Streaming long movie '{layer_name}' shape={lazy.shape} dtype={lazy.dtype} "
             f"dt_s={acq_dict.get('dt_s')} contrast=({lo:.1f}, {hi:.1f})"
         )
+        self._register_workspace(
+            source_path=acq_dict["source_path"],
+            raw_data=lazy,
+            acq_meta=acq_dict,
+            layer=layer,
+            load_mode="Lazy Stream",
+            z_policy=z_policy,
+        )
         return layer
 
     def load_volumetric_stream(
@@ -1271,6 +1574,14 @@ class SpectralWidget(QWidget):
                 self.fft_gui.max_bin.value = nyq_bins
         logger.info(
             f"Loaded volumetric layer '{layer_name}' shape={vol.shape} dtype={vol.dtype} pool_xy={eff_pool} crop={crop_box}"
+        )
+        self._register_workspace(
+            source_path=acq_dict["source_path"],
+            raw_data=vol,
+            acq_meta=acq_dict,
+            layer=layer,
+            load_mode="3D / SPIM",
+            z_policy="keep",
         )
         return layer
     
@@ -1376,6 +1687,19 @@ class SpectralWidget(QWidget):
                 self.fft_gui.max_bin.max = nyq_bins
             if int(self.fft_gui.max_bin.value) < nyq_bins:
                 self.fft_gui.max_bin.value = nyq_bins
+        ws_item, ws_dict = self._register_workspace(
+            source_path=acq_meta["source_path"],
+            raw_data=image,
+            acq_meta=acq_meta,
+            layer=layer,
+            load_mode="In-Memory",
+            z_policy=z_policy,
+        )
+        if ds_by is not None:
+            for st in ws_dict.get("_pipeline_log") or []:
+                if isinstance(st, dict) and st.get("type") == "ingest":
+                    st.setdefault("params", {})["downsample_by"] = float(ds_by)
+                    break
         return layer
     
     def save_timeseries(self):
@@ -1488,22 +1812,17 @@ class SpectralWidget(QWidget):
             logger.error("FFT did not return a valid result")
             return
 
-        # Add to results tree
+        # Add to results tree (nested under active Workspace Session if present)
         self.fft_count += 1
         attrs = result.get("_attrs", {}) if isinstance(result.get("_attrs"), dict) else {}
         tag = "Vocoder" if attrs.get("vocoder") else ("LockIn" if attrs.get("return_lock_in") else "Result")
         root_name = f"FFT_{tag}_{self.fft_count}"
-        root_item = QTreeWidgetItem(self.results_tree)
-        root_item.setText(0, root_name)
         n_keys = sum(1 for k in result.keys() if k != "_attrs")
-        root_item.setText(1, f"Dict ({n_keys} keys)")
-        self.populate_tree(root_item, result)
-        self.results_dict[id(root_item)] = result
-        root_item.setExpanded(True)
-        self.results_tree.setCurrentItem(root_item)
+        ws_item, ws_dict = self._resolve_active_workspace()
 
         skip_viewer_keys = {"_attrs", "lock_in_x", "lock_in_y", "lock_in_null_sigma", "argmaxes", "frequencies"}
         fft_acq = attrs.get("acquisition") or {}
+        added_layers = []
         for key, data in result.items():
             if key in skip_viewer_keys:
                 continue
@@ -1520,7 +1839,62 @@ class SpectralWidget(QWidget):
                 add_kw["colormap"] = "twilight"
             elif key in ("lock_in", "queried_amplitude"):
                 add_kw["colormap"] = "magma"
-            self.viewer.add_image(arr, **add_kw)
+            added_layers.append(self.viewer.add_image(arr, **add_kw))
+
+        if ws_item is not None and ws_dict is not None:
+            fft_params = {
+                "process_full_field": True,
+                "save_full_spectra": False,
+                "save_cell_table": True,
+                "carrier_channel": int(attrs.get("carrier_index", 0) or 0),
+                "cutoff_frequency_bin": max(1, int(attrs.get("min_bin", 1) or 1)),
+                "max_bin": int(attrs.get("max_bin", 128) or 128),
+                "normalize_histogram": bool(attrs.get("normalize_histogram", False)),
+                "channel_names": "auto",
+            }
+            if float(attrs.get("min_freq_mhz", 0.0) or 0.0) > 0.0:
+                fft_params["min_freq_mhz"] = float(attrs["min_freq_mhz"])
+            if float(attrs.get("max_freq_mhz", 0.0) or 0.0) > 0.0:
+                fft_params["max_freq_mhz"] = float(attrs["max_freq_mhz"])
+            if attrs.get("detrend_degree") is not None and int(attrs.get("detrend_degree", 0)) > 0:
+                fft_params["detrend_degree"] = int(attrs["detrend_degree"])
+            if attrs.get("window") and str(attrs["window"]).lower() != "none":
+                fft_params["window"] = str(attrs["window"]).lower()
+            if attrs.get("vocoder"):
+                fft_params["vocoder"] = True
+            if attrs.get("return_lock_in"):
+                fft_params["lock_in"] = True
+                pm = str(attrs.get("phase_mode", "dual_phase"))
+                fft_params["phase_mode"] = pm
+                if pm in ("custom_angle", "seat_angle"):
+                    fft_params["phase_offset_deg"] = float(attrs.get("phase_offset_deg", 0.0))
+                fft_params["spatial_weight"] = "carrier"
+            if attrs.get("use_gpu") is not None:
+                fft_params["use_gpu"] = bool(attrs["use_gpu"])
+
+            self._attach_step_to_workspace(
+                ws_item,
+                ws_dict,
+                label=root_name,
+                summary=f"Dict ({n_keys} keys)",
+                step_type="fft",
+                step_name=f"fft_{tag.lower()}",
+                params=fft_params,
+                data_key="fft",
+                data_value=result,
+                kind="stage",
+                overwrite_key=False,
+                populate_children=True,
+                new_layers=added_layers,
+            )
+        else:
+            root_item = QTreeWidgetItem(self.results_tree)
+            root_item.setText(0, root_name)
+            root_item.setText(1, f"Dict ({n_keys} keys)")
+            self.populate_tree(root_item, result)
+            self.results_dict[id(root_item)] = result
+            root_item.setExpanded(True)
+            self.results_tree.setCurrentItem(root_item)
 
     ###CWT widget components
     def propagate_wavelet_params_to_cwt_widget(self):
@@ -1545,19 +1919,13 @@ class SpectralWidget(QWidget):
             self._process_cwt_result(results)
 
     def _process_cwt_result(self, results):
-        # Add to results tree
+        # Add to results tree (nested under active Workspace Session if present)
         self.cwt_count += 1
         wavelet_name = self.cwt_gui.wavelet_choice.value
         nv_val = self.cwt_gui.nv.value
         root_name = f"CWT_Result_{self.cwt_count} (wavelet={wavelet_name}, nv={nv_val})"
-        root_item = QTreeWidgetItem(self.results_tree)
-        root_item.setText(0, root_name)
         n_ch = sum(1 for k in results.keys() if k != "_attrs")
-        root_item.setText(1, f"Dict ({n_ch} channels)")
-        self.populate_tree(root_item, results)
-        self.results_dict[id(root_item)] = results
-        root_item.setExpanded(True)
-        self.results_tree.setCurrentItem(root_item)
+        ws_item, ws_dict = self._resolve_active_workspace()
 
         #reorganize spectra (preserve canonical 4D/5D tensors inside results_dict for Zarr/downstream tools)
         consolidated = {}
@@ -1584,6 +1952,7 @@ class SpectralWidget(QWidget):
         cwt_acq = attrs.get("acquisition")
 
         # Add clean 4D (T, C, Y, X) overlays when num_filter_banks == 1 (5D only when banks > 1)
+        added_layers = []
         for feature, array in consolidated.items():
             stacked = array.swapaxes(0, 1)  # (T_out, C, banks, Y, X)
             if stacked.ndim == 5 and stacked.shape[2] == 1:
@@ -1598,7 +1967,63 @@ class SpectralWidget(QWidget):
             }
             if feature in ("phase", "lock_in_phase", "phase_difference"):
                 add_cwt_kw["colormap"] = "twilight"
-            self.viewer.add_image(stacked, **add_cwt_kw)
+            added_layers.append(self.viewer.add_image(stacked, **add_cwt_kw))
+
+        if ws_item is not None and ws_dict is not None:
+            w_choice = str(attrs.get("wavelet_choice", wavelet_name))
+            w_params = attrs.get("wavelet_parameters")
+            w_str = f"('{w_choice}', {repr(w_params)})" if w_params is not None else w_choice
+            cwt_params = {
+                "process_full_field": True,
+                "save_cell_table": True,
+                "carrier_channel": int(attrs.get("carrier_channel", 0) or 0),
+                "min_scale": int(attrs.get("min_scale", 80) or 80),
+                "max_scale": int(attrs.get("max_scale", 180) or 180),
+                "num_filter_banks": int(attrs.get("num_filter_banks", 1) or 1),
+                "freq_unit": str(attrs.get("freq_unit", "hz")),
+                "normalize_histogram": bool(attrs.get("normalize_histogram", True)),
+                "mean_center": bool(attrs.get("mean_center", False)),
+                "wavelet": w_str,
+                "nv": int(attrs.get("nv", nv_val) or nv_val),
+            }
+            if bool(attrs.get("use_mhz_band", False)):
+                cwt_params["min_freq_mhz"] = float(attrs.get("min_freq_mhz", 12.0))
+                cwt_params["max_freq_mhz"] = float(attrs.get("max_freq_mhz", 65.0))
+            if int(attrs.get("temporal_stride", 1) or 1) > 1:
+                cwt_params["temporal_stride"] = int(attrs["temporal_stride"])
+            if int(attrs.get("detrend_window", 0) or 0) >= 3:
+                cwt_params["detrend_window"] = int(attrs["detrend_window"])
+            if int(attrs.get("split_at_frame", 0) or 0) > 0:
+                cwt_params["split_at"] = int(attrs["split_at_frame"])
+            if bool(attrs.get("return_lock_in", False)):
+                cwt_params["lock_in"] = True
+                pm = str(attrs.get("phase_mode", "dual_phase"))
+                cwt_params["phase_mode"] = pm
+                if pm in ("custom_angle", "seat_angle"):
+                    cwt_params["phase_offset_deg"] = float(attrs.get("phase_offset_deg", 0.0))
+            self._attach_step_to_workspace(
+                ws_item,
+                ws_dict,
+                label=root_name,
+                summary=f"Dict ({n_ch} channels)",
+                step_type="cwt",
+                step_name="cwt_features",
+                params=cwt_params,
+                data_key="cwt",
+                data_value=results,
+                kind="stage",
+                overwrite_key=False,
+                populate_children=True,
+                new_layers=added_layers,
+            )
+        else:
+            root_item = QTreeWidgetItem(self.results_tree)
+            root_item.setText(0, root_name)
+            root_item.setText(1, f"Dict ({n_ch} channels)")
+            self.populate_tree(root_item, results)
+            self.results_dict[id(root_item)] = results
+            root_item.setExpanded(True)
+            self.results_tree.setCurrentItem(root_item)
 
     def handle_stft_result(self, results):
         if results is None:
@@ -1617,14 +2042,8 @@ class SpectralWidget(QWidget):
         n_fft_val = attrs.get("n_fft", self.stft_gui.n_fft.value)
         hop_val = int(attrs.get("hop_length", self.stft_gui.hop_length.value))
         root_name = f"STFT_Result_{self.stft_count} (n_fft={n_fft_val}, hop={hop_val})"
-        root_item = QTreeWidgetItem(self.results_tree)
-        root_item.setText(0, root_name)
         n_ch = sum(1 for k in results.keys() if k != "_attrs")
-        root_item.setText(1, f"Dict ({n_ch} channels)")
-        self.populate_tree(root_item, results)
-        self.results_dict[id(root_item)] = results
-        root_item.setExpanded(True)
-        self.results_tree.setCurrentItem(root_item)
+        ws_item, ws_dict = self._resolve_active_workspace()
 
         consolidated = {}
         for channel_key, ch_data in results.items():
@@ -1642,6 +2061,7 @@ class SpectralWidget(QWidget):
                 consolidated[key].append(arr)
 
         stft_acq = attrs.get("acquisition")
+        added_layers = []
         for feature, chunks in consolidated.items():
             stacked = np.stack(chunks, axis=0).swapaxes(0, 1)  # (T_out, C, banks, Y, X)
             if stacked.ndim == 5 and stacked.shape[2] == 1:
@@ -1660,7 +2080,48 @@ class SpectralWidget(QWidget):
                 add_kw["colormap"] = "turbo"
             elif feature in ("phase", "lock_in_phase", "phase_difference"):
                 add_kw["colormap"] = "twilight"
-            self.viewer.add_image(stacked, **add_kw)
+            added_layers.append(self.viewer.add_image(stacked, **add_kw))
+
+        if ws_item is not None and ws_dict is not None:
+            stft_params = {
+                "n_fft": int(n_fft_val),
+                "hop_length": int(hop_val),
+                "detrend_window": int(attrs.get("detrend_window", 15) or 0),
+                "min_freq_mhz": float(attrs.get("min_freq_mhz", 8.0)),
+                "max_freq_mhz": float(attrs.get("max_freq_mhz", 65.0)),
+                "normalize_histogram": bool(attrs.get("normalize_histogram", False)),
+                "mean_center": bool(attrs.get("mean_center", True)),
+                "carrier_channel": int(attrs.get("carrier_channel", 0) or 0),
+            }
+            if bool(attrs.get("return_lock_in", False)):
+                stft_params["lock_in"] = True
+                pm = str(attrs.get("phase_mode", "dual_phase"))
+                stft_params["phase_mode"] = pm
+                if pm in ("custom_angle", "seat_angle"):
+                    stft_params["phase_offset_deg"] = float(attrs.get("phase_offset_deg", 0.0))
+            self._attach_step_to_workspace(
+                ws_item,
+                ws_dict,
+                label=root_name,
+                summary=f"Dict ({n_ch} channels)",
+                step_type="stft",
+                step_name="stft_features",
+                params=stft_params,
+                data_key="stft",
+                data_value=results,
+                kind="stage",
+                overwrite_key=False,
+                populate_children=True,
+                new_layers=added_layers,
+            )
+        else:
+            root_item = QTreeWidgetItem(self.results_tree)
+            root_item.setText(0, root_name)
+            root_item.setText(1, f"Dict ({n_ch} channels)")
+            self.populate_tree(root_item, results)
+            self.results_dict[id(root_item)] = results
+            root_item.setExpanded(True)
+            self.results_tree.setCurrentItem(root_item)
 
     ### Image Tools unified handler
     def handle_image_tool_result(self, result, tool_name, parent_item=None):
@@ -1729,12 +2190,48 @@ class SpectralWidget(QWidget):
             if 'metadata' in result:
                 kwargs['metadata'] = result['metadata']
                 
-            self.viewer.add_image(image_data, **kwargs)
-            
-            item_parent = parent_item if parent_item is not None else self.results_tree.invisibleRootItem()
-            child_item = QTreeWidgetItem([name, f"Array {image_data.shape}"])
-            item_parent.addChild(child_item)
-            self.results_dict[id(child_item)] = image_data
+            new_img_lyr = self.viewer.add_image(image_data, **kwargs)
+
+            ws_item, ws_dict = (None, None) if parent_item is not None else self._resolve_active_workspace()
+            pstep = result.get("pipeline_step") if isinstance(result.get("pipeline_step"), dict) else None
+            if ws_item is not None and ws_dict is not None:
+                if pstep is not None:
+                    self._attach_step_to_workspace(
+                        ws_item,
+                        ws_dict,
+                        label=name,
+                        summary=f"Array {image_data.shape}",
+                        step_type=str(pstep.get("type", "preprocess")),
+                        step_name=str(pstep.get("name", tool_name)),
+                        params=pstep.get("params") or {},
+                        data_key=str(pstep.get("data_key", "processed")),
+                        data_value=image_data,
+                        kind=str(pstep.get("kind", "stage")),
+                        overwrite_key=bool(pstep.get("overwrite_key", True)),
+                        populate_children=False,
+                        new_layers=[new_img_lyr],
+                    )
+                else:
+                    self._attach_step_to_workspace(
+                        ws_item,
+                        ws_dict,
+                        label=name,
+                        summary=f"Array {image_data.shape}",
+                        step_type="gui_viz",
+                        step_name=str(tool_name),
+                        params={"layer": name},
+                        data_key=str(name).replace(" ", "_"),
+                        data_value=image_data,
+                        kind="note",
+                        overwrite_key=False,
+                        populate_children=False,
+                        new_layers=[new_img_lyr],
+                    )
+            else:
+                item_parent = parent_item if parent_item is not None else self.results_tree.invisibleRootItem()
+                child_item = QTreeWidgetItem([name, f"Array {image_data.shape}"])
+                item_parent.addChild(child_item)
+                self.results_dict[id(child_item)] = image_data
             if hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin") and getattr(image_data, "ndim", 0) >= 3:
                 nyq_bins = max(128, int(image_data.shape[0] // 2 + 1))
                 if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
@@ -1756,35 +2253,108 @@ class SpectralWidget(QWidget):
                 add_kw['scale'] = result['scale']
             if result.get('contrast_limits') is not None:
                 add_kw['contrast_limits'] = result['contrast_limits']
-            self.viewer.add_image(reg_vol, **add_kw)
+            new_reg3d_lyr = self.viewer.add_image(reg_vol, **add_kw)
             set_viewer_5d_cache(self.viewer, reg_vol, acq_meta, scale=result.get("scale"))
 
             self.reg3d_count += 1
             shifts_df = result.get('shifts_df')
-            root = self.results_tree.invisibleRootItem()
-            reg_item = QTreeWidgetItem([f"Reg3D_Shifts_{self.reg3d_count} ({name})", f"DataFrame {shifts_df.shape}"])
-            root.addChild(reg_item)
-            self.results_dict[id(reg_item)] = shifts_df
-            reg_item.setExpanded(True)
-            self.results_tree.setCurrentItem(reg_item)
+            ws_item, ws_dict = self._resolve_active_workspace()
+            reg_lbl = f"Reg3D_Shifts_{self.reg3d_count} ({name})"
+            if ws_item is not None and ws_dict is not None:
+                ws_dict["processed"] = reg_vol
+                self._attach_step_to_workspace(
+                    ws_item,
+                    ws_dict,
+                    label=reg_lbl,
+                    summary=f"DataFrame {shifts_df.shape}",
+                    step_type="register_3d",
+                    step_name="register_3d",
+                    params={},
+                    data_key="reg3d_shifts",
+                    data_value=shifts_df,
+                    kind="stage",
+                    overwrite_key=False,
+                    populate_children=False,
+                    new_layers=[new_reg3d_lyr],
+                )
+            else:
+                root = self.results_tree.invisibleRootItem()
+                reg_item = QTreeWidgetItem([reg_lbl, f"DataFrame {shifts_df.shape}"])
+                root.addChild(reg_item)
+                self.results_dict[id(reg_item)] = shifts_df
+                reg_item.setExpanded(True)
+                self.results_tree.setCurrentItem(reg_item)
             return
 
         if isinstance(result, dict) and result.get('action') == 'add_single_cell_table':
             df = result['dataframe']
             tname = str(result.get('name') or tool_name)
-            root = self.results_tree.invisibleRootItem()
-            tbl_item = QTreeWidgetItem([tname, f"DataFrame {df.shape}"])
-            root.addChild(tbl_item)
-            self.results_dict[id(tbl_item)] = df
-            tbl_item.setExpanded(True)
-            self.results_tree.setCurrentItem(tbl_item)
-
+            ws_item, ws_dict = self._resolve_active_workspace()
+            extra_lyrs = []
             for lspec in result.get('viewer_layers') or []:
                 l_kw = {"name": lspec["name"]}
                 for opt in ("scale", "translate", "colormap", "contrast_limits", "opacity", "rgb", "metadata"):
                     if opt in lspec and lspec[opt] is not None:
                         l_kw[opt] = lspec[opt]
-                self.viewer.add_image(lspec["data"], **l_kw)
+                extra_lyrs.append(self.viewer.add_image(lspec["data"], **l_kw))
+
+            if ws_item is not None and ws_dict is not None:
+                # Attach mask array + external disk mask path (if loaded from disk) onto ingest step
+                if result.get("labels_data") is not None:
+                    attach_external_mask_to_workspace(
+                        ws_dict,
+                        result["labels_data"],
+                        mask_path=result.get("labels_source_path"),
+                        mask_layer_name=result.get("labels_layer_name"),
+                    )
+                # Sync spatial_weight back onto the most recent fft/cwt step in _pipeline_log
+                sw_val = result.get("spatial_weight")
+                if sw_val:
+                    for st in reversed(ws_dict.get("_pipeline_log") or []):
+                        if isinstance(st, dict) and st.get("type") in ("fft", "cwt"):
+                            st.setdefault("params", {})["spatial_weight"] = str(sw_val)
+                            st["params"]["save_cell_table"] = True
+                            break
+                dp_step = result.get("dual_phase_step")
+                tbl_key = "fft_cells" if "fft" in tname.lower() else ("cwt_cells" if "cwt" in tname.lower() else "cells")
+                ws_dict.setdefault("tables", {})[tbl_key] = df
+                if isinstance(dp_step, dict):
+                    self._attach_step_to_workspace(
+                        ws_item,
+                        ws_dict,
+                        label=tname,
+                        summary=f"DataFrame {df.shape}",
+                        step_type=str(dp_step.get("type", "dual_phase_unmix")),
+                        step_name=str(dp_step.get("name", "unmix_dual_phase")),
+                        params=dp_step.get("params") or {},
+                        data_key=tbl_key,
+                        data_value=df,
+                        kind="stage",
+                        overwrite_key=False,
+                        populate_children=False,
+                        new_layers=extra_lyrs,
+                    )
+                else:
+                    # Standard single-cell table (already produced by `fft`/`cwt` `save_cell_table=true`)
+                    child_tbl = QTreeWidgetItem(ws_item)
+                    child_tbl.setText(0, tname)
+                    child_tbl.setText(1, f"DataFrame {df.shape}")
+                    self.results_dict[id(child_tbl)] = df
+                    self._item_step_meta[id(child_tbl)] = {
+                        "ws_id": ws_dict["_attrs"]["workspace_id"],
+                        "step_id": "",
+                        "data_key": tbl_key,
+                    }
+                    self._refresh_workspace_summary(ws_item)
+                    ws_item.setExpanded(True)
+                    self.results_tree.setCurrentItem(child_tbl)
+            else:
+                root = self.results_tree.invisibleRootItem()
+                tbl_item = QTreeWidgetItem([tname, f"DataFrame {df.shape}"])
+                root.addChild(tbl_item)
+                self.results_dict[id(tbl_item)] = df
+                tbl_item.setExpanded(True)
+                self.results_tree.setCurrentItem(tbl_item)
 
             n_cells = int(df["cell_id"].nunique()) if ("cell_id" in df.columns and len(df) > 0) else len(df)
             self.status_label.setText(
@@ -1793,8 +2363,8 @@ class SpectralWidget(QWidget):
             if bool(result.get("open_in_cell_explorer", False)) and len(df) > 0:
                 ce = self.open_cell_explorer(
                     df=df,
-                    root_data=None,
-                    root_name=tname,
+                    root_data=ws_dict if ws_dict is not None else None,
+                    root_name=ws_item.text(0) if ws_item is not None else tname,
                     table_key=tname,
                 )
                 lbl_pref = result.get("labels_layer_name")
@@ -1817,13 +2387,7 @@ class SpectralWidget(QWidget):
                 root_name = f"FM_Timeseries_Masks_{self.fm_seg_count} ({info.get('n_windows', '?')} win)"
             else:
                 root_name = f"FM_Auto_Segment_{self.fm_seg_count} ({n_obj} cells)"
-            root_item = QTreeWidgetItem(self.results_tree)
-            root_item.setText(0, root_name)
-            root_item.setText(1, f"Dict ({sum(1 for k in rdict if k != '_attrs')} items)")
-            self.populate_tree(root_item, rdict)
-            self.results_dict[id(root_item)] = rdict
-            root_item.setExpanded(True)
-            self.results_tree.setCurrentItem(root_item)
+            ws_item, ws_dict = self._resolve_active_workspace()
 
             base_meta = {
                 'acquisition': result.get('acq_meta') or {},
@@ -1836,6 +2400,7 @@ class SpectralWidget(QWidget):
             if result.get('translate') is not None:
                 lyr_kw['translate'] = result['translate']
 
+            added_fm_lyrs = []
             if result.get('fm_rgb') is not None:
                 rgb_kw = {'metadata': dict(base_meta)}
                 if is_ts and not result.get('rgb_is_timeseries', False):
@@ -1849,11 +2414,13 @@ class SpectralWidget(QWidget):
                     if result.get('translate') is not None:
                         rgb_kw['translate'] = result['translate']
                 rgb_name = f"FM_Timeseries_RGB_{self.fm_seg_count}" if is_ts else f"FM_Barcode_RGB_{self.fm_seg_count}"
-                self.viewer.add_image(
-                    result['fm_rgb'],
-                    name=rgb_name,
-                    rgb=True,
-                    **rgb_kw,
+                added_fm_lyrs.append(
+                    self.viewer.add_image(
+                        result['fm_rgb'],
+                        name=rgb_name,
+                        rgb=True,
+                        **rgb_kw,
+                    )
                 )
             if result.get('masks') is not None:
                 mask_name = (
@@ -1861,10 +2428,12 @@ class SpectralWidget(QWidget):
                     if (is_ts and is_trk)
                     else (f"FM_Timeseries_Masks_{self.fm_seg_count}" if is_ts else f"FM_Auto_Masks_{self.fm_seg_count}")
                 )
-                self.viewer.add_labels(
-                    result['masks'],
-                    name=mask_name,
-                    **lyr_kw,
+                added_fm_lyrs.append(
+                    self.viewer.add_labels(
+                        result['masks'],
+                        name=mask_name,
+                        **lyr_kw,
+                    )
                 )
             if is_ts and is_trk and result.get('tracks_napari') is not None and len(result['tracks_napari']) > 0:
                 try:
@@ -1876,6 +2445,45 @@ class SpectralWidget(QWidget):
                     self.viewer.add_tracks(result['tracks_napari'], **trk_kw)
                 except Exception as exc:
                     logger.debug(f"Skipping optional napari Tracks overlay: {exc}")
+
+            if ws_item is not None and ws_dict is not None:
+                fm_attrs = rdict.get("_attrs") if isinstance(rdict.get("_attrs"), dict) else {}
+                if result.get("masks") is not None:
+                    ws_dict["masks"] = result["masks"]
+                seg_params = {
+                    "segment_method": "isofreq",
+                    "carrier_channel": int(fm_attrs.get("carrier_channel", 0) or 0),
+                    "z_thresh": fm_attrs.get("z_thresh", "auto"),
+                    "freq_cliff_mhz": fm_attrs.get("freq_cliff_mhz", "auto"),
+                    "min_area_px": fm_attrs.get("min_area_px", "auto"),
+                    "fill_holes": bool(fm_attrs.get("fill_holes", True)),
+                    "save_masks_tif": True,
+                }
+                if float(fm_attrs.get("min_object_radius_px", 0.0) or 0.0) > 0:
+                    seg_params["min_object_radius_px"] = float(fm_attrs["min_object_radius_px"])
+                self._attach_step_to_workspace(
+                    ws_item,
+                    ws_dict,
+                    label=root_name,
+                    summary=f"Dict ({sum(1 for k in rdict if k != '_attrs')} items)",
+                    step_type="track_4d" if (is_ts and is_trk) else "segment_domains",
+                    step_name="fm_track_timeseries" if (is_ts and is_trk) else "fm_auto_segment",
+                    params=seg_params,
+                    data_key="masks" if (not is_ts) else "fm_timeseries",
+                    data_value=rdict,
+                    kind="stage",
+                    overwrite_key=False,
+                    populate_children=True,
+                    new_layers=added_fm_lyrs,
+                )
+            else:
+                root_item = QTreeWidgetItem(self.results_tree)
+                root_item.setText(0, root_name)
+                root_item.setText(1, f"Dict ({sum(1 for k in rdict if k != '_attrs')} items)")
+                self.populate_tree(root_item, rdict)
+                self.results_dict[id(root_item)] = rdict
+                root_item.setExpanded(True)
+                self.results_tree.setCurrentItem(root_item)
 
             if is_ts and is_trk:
                 self.status_label.setText(
@@ -1895,13 +2503,36 @@ class SpectralWidget(QWidget):
             vdict = result['vocoder_dict']
             self.vocoder3d_count += 1
             root_name = f"Vocoder_3D_Result_{self.vocoder3d_count}"
-            root_item = QTreeWidgetItem(self.results_tree)
-            root_item.setText(0, root_name)
-            root_item.setText(1, f"Dict ({len(vdict)} keys)")
-            self.populate_tree(root_item, vdict)
-            self.results_dict[id(root_item)] = vdict
-            root_item.setExpanded(True)
-            self.results_tree.setCurrentItem(root_item)
+            ws_item, ws_dict = self._resolve_active_workspace()
+            if ws_item is not None and ws_dict is not None:
+                v_attrs = vdict.get("_attrs") if isinstance(vdict.get("_attrs"), dict) else {}
+                self._attach_step_to_workspace(
+                    ws_item,
+                    ws_dict,
+                    label=root_name,
+                    summary=f"Dict ({len(vdict)} keys)",
+                    step_type="vocoder",
+                    step_name="vocoder_3d",
+                    params={
+                        "min_freq_mhz": float(result.get("min_freq_mhz", 15.0)),
+                        "max_freq_mhz": float(result.get("max_freq_mhz", 52.0)),
+                        "z_thresh": float(result.get("z_thresh", 4.5)),
+                        "carrier_channel": int(v_attrs.get("carrier_channel", 0) or 0),
+                    },
+                    data_key="vocoder",
+                    data_value=vdict,
+                    kind="stage",
+                    overwrite_key=False,
+                    populate_children=True,
+                )
+            else:
+                root_item = QTreeWidgetItem(self.results_tree)
+                root_item.setText(0, root_name)
+                root_item.setText(1, f"Dict ({len(vdict)} keys)")
+                self.populate_tree(root_item, vdict)
+                self.results_dict[id(root_item)] = vdict
+                root_item.setExpanded(True)
+                self.results_tree.setCurrentItem(root_item)
 
             vox = result.get('voxel_um', (2.5, 0.8, 0.8))
             scale_3d = tuple(float(v) for v in vox)
@@ -2041,55 +2672,169 @@ class SpectralWidget(QWidget):
             viewer_layers = attrs.get("_viewer_layers") if isinstance(attrs, dict) else None
             n_entries = sum(1 for k in result.keys() if k != "_attrs")
             desc = f"Dict ({n_entries} items)"
-            root = self.results_tree.invisibleRootItem()
-            tool_item = QTreeWidgetItem([tool_name, desc])
-            root.addChild(tool_item)
-            self.results_dict[id(tool_item)] = result
+            ws_item, ws_dict = self._resolve_active_workspace()
 
+            added_dict_lyrs = []
             if viewer_layers:
-                self.populate_tree(tool_item, result)
                 for lspec in viewer_layers:
                     l_arr = lspec["data"]
                     l_kw = {"name": lspec["name"]}
                     for opt in ("scale", "translate", "colormap", "contrast_limits", "opacity", "rgb", "metadata"):
                         if opt in lspec and lspec[opt] is not None:
                             l_kw[opt] = lspec[opt]
-                    self.viewer.add_image(l_arr, **l_kw)
-            else:
-                for key, array in result.items():
-                    if key == "_attrs":
-                        continue
-                    if isinstance(array, pd.DataFrame):
-                        child_item = QTreeWidgetItem([str(key), f"DataFrame {array.shape}"])
+                    added_dict_lyrs.append(self.viewer.add_image(l_arr, **l_kw))
+
+            if ws_item is not None and ws_dict is not None:
+                jt = str(attrs.get("job_type", "")).lower().strip()
+                if jt == "dual_phase_unmix":
+                    s2_mode = str(attrs.get("seat_2_source", "fixed"))
+                    dp_params = {
+                        "source": str(attrs.get("unmix_source_kind", "fft")),
+                        "readout_channel": int(attrs.get("readout_channel", 1)),
+                        "seat_1_angle_deg": float(attrs.get("seat_1_angle_deg", 0.0)),
+                        "seat_2_source": s2_mode,
+                        "min_sep_deg": float(attrs.get("min_sep_deg", 10.0)),
+                    }
+                    if s2_mode == "carrier_channel":
+                        dp_params["seat_2_channel"] = int(attrs.get("seat_2_channel", 2))
+                        dp_params["seat_2_offset_deg"] = float(attrs.get("seat_2_offset_deg", 0.0))
+                    else:
+                        dp_params["seat_2_angle_deg"] = float(attrs.get("seat_2_angle_deg", -34.0))
+                    tool_item = self._attach_step_to_workspace(
+                        ws_item,
+                        ws_dict,
+                        label=tool_name,
+                        summary=desc,
+                        step_type="dual_phase_unmix",
+                        step_name="dual_phase_unmix_pixels",
+                        params=dp_params,
+                        data_key="dual_phase",
+                        data_value=result,
+                        kind="stage",
+                        overwrite_key=False,
+                        populate_children=True,
+                        new_layers=added_dict_lyrs,
+                    )
+                elif jt in ("windowed_vocoder", "track_4d", "phase", "pixels"):
+                    st_params = {
+                        k: v for k, v in attrs.items()
+                        if k not in ("job_type", "acquisition", "_viewer_layers")
+                        and isinstance(v, (bool, int, float, str))
+                    }
+                    tool_item = self._attach_step_to_workspace(
+                        ws_item,
+                        ws_dict,
+                        label=tool_name,
+                        summary=desc,
+                        step_type=jt,
+                        step_name=jt,
+                        params=st_params,
+                        data_key=jt,
+                        data_value=result,
+                        kind="stage",
+                        overwrite_key=False,
+                        populate_children=bool(viewer_layers),
+                        new_layers=added_dict_lyrs,
+                    )
+                else:
+                    tool_item = self._attach_step_to_workspace(
+                        ws_item,
+                        ws_dict,
+                        label=tool_name,
+                        summary=desc,
+                        step_type="gui_viz",
+                        step_name=str(tool_name),
+                        params={},
+                        data_key=str(tool_name).replace(" ", "_").lower(),
+                        data_value=result,
+                        kind="note",
+                        overwrite_key=False,
+                        populate_children=bool(viewer_layers),
+                        new_layers=added_dict_lyrs,
+                    )
+                if not viewer_layers:
+                    for key, array in result.items():
+                        if key == "_attrs":
+                            continue
+                        if isinstance(array, pd.DataFrame):
+                            child_item = QTreeWidgetItem([str(key), f"DataFrame {array.shape}"])
+                            tool_item.addChild(child_item)
+                            self.results_dict[id(child_item)] = array
+                            continue
+                        if isinstance(array, torch.Tensor):
+                            array = array.cpu().numpy()
+                        elif hasattr(array, 'numpy'):
+                            array = array.numpy()
+                        self.viewer.add_image(
+                            array,
+                            name=f"{tool_name} [{key}]",
+                            metadata={"source": tool_name, "channel": key}
+                        )
+                        child_item = QTreeWidgetItem([str(key), f"Array {array.shape}"])
                         tool_item.addChild(child_item)
                         self.results_dict[id(child_item)] = array
-                        continue
-                    if isinstance(array, torch.Tensor):
-                        array = array.cpu().numpy()
-                    elif hasattr(array, 'numpy'):
-                        array = array.numpy()
+                return
+            else:
+                root = self.results_tree.invisibleRootItem()
+                tool_item = QTreeWidgetItem([tool_name, desc])
+                root.addChild(tool_item)
+                self.results_dict[id(tool_item)] = result
 
-                    self.viewer.add_image(
-                        array,
-                        name=f"{tool_name} [{key}]",
-                        metadata={"source": tool_name, "channel": key}
-                    )
+                if viewer_layers:
+                    self.populate_tree(tool_item, result)
+                else:
+                    for key, array in result.items():
+                        if key == "_attrs":
+                            continue
+                        if isinstance(array, pd.DataFrame):
+                            child_item = QTreeWidgetItem([str(key), f"DataFrame {array.shape}"])
+                            tool_item.addChild(child_item)
+                            self.results_dict[id(child_item)] = array
+                            continue
+                        if isinstance(array, torch.Tensor):
+                            array = array.cpu().numpy()
+                        elif hasattr(array, 'numpy'):
+                            array = array.numpy()
 
-                    child_item = QTreeWidgetItem([str(key), f"Array {array.shape}"])
-                    tool_item.addChild(child_item)
-                    self.results_dict[id(child_item)] = array
+                        self.viewer.add_image(
+                            array,
+                            name=f"{tool_name} [{key}]",
+                            metadata={"source": tool_name, "channel": key}
+                        )
+
+                        child_item = QTreeWidgetItem([str(key), f"Array {array.shape}"])
+                        tool_item.addChild(child_item)
+                        self.results_dict[id(child_item)] = array
                 
         else:
             desc = f"Array {result.shape}"
-            self.viewer.add_image(
+            new_arr_lyr = self.viewer.add_image(
                 result,  
                 name=f"{tool_name} Result",
                 metadata={"source": tool_name}
             )
-            root = self.results_tree.invisibleRootItem()
-            tool_item = QTreeWidgetItem([tool_name, desc])
-            root.addChild(tool_item)
-            self.results_dict[id(tool_item)] = result
+            ws_item, ws_dict = self._resolve_active_workspace()
+            if ws_item is not None and ws_dict is not None:
+                tool_item = self._attach_step_to_workspace(
+                    ws_item,
+                    ws_dict,
+                    label=tool_name,
+                    summary=desc,
+                    step_type="gui_filter",
+                    step_name=str(tool_name),
+                    params={},
+                    data_key=str(tool_name).replace(" ", "_").lower(),
+                    data_value=result,
+                    kind="note",
+                    overwrite_key=False,
+                    populate_children=False,
+                    new_layers=[new_arr_lyr],
+                )
+            else:
+                root = self.results_tree.invisibleRootItem()
+                tool_item = QTreeWidgetItem([tool_name, desc])
+                root.addChild(tool_item)
+                self.results_dict[id(tool_item)] = result
         
         # Expand and select
         tool_item.setExpanded(True)
@@ -3040,6 +3785,8 @@ class SpectralWidget(QWidget):
 
         if isinstance(data, dict):
             for k, v in data.items():
+                if k == "_pipeline_log":
+                    continue
                 child = QTreeWidgetItem(root_item)
                 child.setText(0, str(k))
                 self.populate_tree(child, v)
@@ -3238,19 +3985,99 @@ class SpectralWidget(QWidget):
                 f"Selected item value is: {val}\n(Only arrays, tensors, and DataFrames can be opened)"
             )
 
-    def save_result_to_zarr(self):
-        """Save the selected result or the root ancestor of the selected item to a Zarr store."""
+    def save_result_to_zarr(
+        self,
+        file_path: Optional[str] = None,
+        *,
+        include_raw_timeseries: Optional[bool] = None,
+        include_full_spectra: bool = False,
+        show_dialog: bool = True,
+    ):
+        """Save the selected Workspace Session or result root to a Zarr store (with optional raw-data pruning)."""
+        # Guard against QPushButton.clicked passing boolean `checked`
+        if not isinstance(file_path, (str, os.PathLike)) or not str(file_path).strip():
+            file_path = None
+        else:
+            file_path = str(file_path)
+
         current_item = self.results_tree.currentItem()
+        if current_item is None and self.results_tree.topLevelItemCount() > 0:
+            current_item = self.results_tree.topLevelItem(self.results_tree.topLevelItemCount() - 1)
         if current_item is None:
-            from qtpy.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "No Selection", "Please select a result or item from the tree.")
-            return
+            if show_dialog:
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "No Selection", "Please select a result or Workspace from the tree.")
+            return None
 
         root_item, data, path, selected_val = self._resolve_tree_item_value(current_item)
         if data is None:
-            from qtpy.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "No Data", "Could not find the data associated with the selected item.")
-            return
+            if show_dialog:
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "No Data", "Could not find the data associated with the selected item.")
+            return None
+
+        # Dedicated Workspace Session writer (supports raw-movie pruning + full-spectra toggle)
+        if is_workspace_dict(data):
+            inc_raw = include_raw_timeseries
+            inc_4d = bool(include_full_spectra)
+            if file_path is None:
+                if show_dialog and inc_raw is None:
+                    from qtpy.QtWidgets import QDialog, QDialogButtonBox
+
+                    dlg = QDialog(self)
+                    dlg.setWindowTitle("Save Workspace to Zarr")
+                    dlay = QVBoxLayout(dlg)
+                    dlay.addWidget(QLabel(f"<b>{root_item.text(0)}</b>"))
+                    cb_raw = QCheckBox("Include raw movie timeseries (uncheck for compact results-only Zarr)")
+                    cb_raw.setChecked(True)
+                    cb_4d = QCheckBox("Include full 4D FFT spectra cubes (large)")
+                    cb_4d.setChecked(bool(include_full_spectra))
+                    dlay.addWidget(cb_raw)
+                    dlay.addWidget(cb_4d)
+                    bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+                    bb.accepted.connect(dlg.accept)
+                    bb.rejected.connect(dlg.reject)
+                    dlay.addWidget(bb)
+                    if dlg.exec_() != QDialog.Accepted:
+                        return None
+                    inc_raw = bool(cb_raw.isChecked())
+                    inc_4d = bool(cb_4d.isChecked())
+                safe_stem = (
+                    root_item.text(0)
+                    .replace("Workspace:", "")
+                    .strip()
+                    .replace(" ", "_")
+                    .replace("=", "-")
+                    .replace(",", "")
+                )
+                file_path, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "Save Workspace Zarr Store",
+                    f"{safe_stem or 'workspace'}.zarr",
+                    "Zarr Store (*.zarr);;All Files (*)",
+                )
+                if not file_path:
+                    return None
+            if inc_raw is None:
+                inc_raw = True
+            try:
+                out_z = save_workspace_to_zarr(
+                    data,
+                    file_path,
+                    include_raw_timeseries=bool(inc_raw),
+                    include_full_spectra=bool(inc_4d),
+                )
+                self.status_label.setText(f"Saved Workspace Zarr -> {os.path.basename(out_z)}")
+                if show_dialog:
+                    from qtpy.QtWidgets import QMessageBox
+                    QMessageBox.information(self, "Save Successful", f"Successfully saved Workspace Zarr to:\n{out_z}")
+                return out_z
+            except Exception as e:
+                logger.error(f"Error writing Workspace to zarr: {e}")
+                if show_dialog:
+                    from qtpy.QtWidgets import QMessageBox
+                    QMessageBox.critical(self, "Save Failed", f"Failed to save Workspace to Zarr:\n{str(e)}")
+                raise
 
         import pandas as pd
         target_df = selected_val if isinstance(selected_val, pd.DataFrame) else (data if isinstance(data, pd.DataFrame) else None)
@@ -3407,16 +4234,30 @@ class SpectralWidget(QWidget):
             QMessageBox.critical(self, "Export Failed", f"Failed to export table:\n{exc}")
             return None
 
-    def export_result_to_toml(self):
-        """Export the selected Results History entry as a runnable `cellstream` .toml pipeline."""
-        from qtpy.QtWidgets import QMessageBox
+    def export_result_to_toml(
+        self,
+        file_path: Optional[str] = None,
+        *,
+        batch_folder_mode: bool = False,
+        keep_raw_timeseries: bool = True,
+        show_dialog: bool = True,
+    ) -> Optional[str]:
+        """Preview and export the selected Workspace Session or result as a runnable `cellstream` .toml pipeline."""
+        from qtpy.QtWidgets import QDialog, QDialogButtonBox, QMessageBox, QPlainTextEdit
+
+        # Guard against QPushButton.clicked passing boolean `checked`
+        if not isinstance(file_path, (str, os.PathLike)) or not str(file_path).strip():
+            file_path = None
+        else:
+            file_path = str(file_path)
 
         current_item = self.results_tree.currentItem()
         if current_item is None and self.results_tree.topLevelItemCount() > 0:
             current_item = self.results_tree.topLevelItem(self.results_tree.topLevelItemCount() - 1)
         if current_item is None:
-            QMessageBox.warning(self, "No Selection", "Please select a result from Results History first.")
-            return
+            if show_dialog:
+                QMessageBox.warning(self, "No Selection", "Please select a Workspace or result from Results History first.")
+            return None
 
         root_item = current_item
         while root_item.parent() is not None:
@@ -3425,8 +4266,9 @@ class SpectralWidget(QWidget):
         root_name = root_item.text(0)
         data = self.results_dict.get(id(root_item))
         if data is None:
-            QMessageBox.warning(self, "No Data", "Could not find metadata for the selected result.")
-            return
+            if show_dialog:
+                QMessageBox.warning(self, "No Data", "Could not find metadata for the selected result.")
+            return None
 
         fallback_src = None
         for lyr in [self.last_layer, self.viewer.layers.selection.active]:
@@ -3436,31 +4278,93 @@ class SpectralWidget(QWidget):
                     fallback_src = acq["source_path"]
                     break
 
-        toml_text = build_pipeline_toml_for_result(root_name, data, fallback_source_path=fallback_src)
-        safe_stem = root_name.split("(")[0].strip().replace(" ", "_").lower()
-        suggested_name = f"{safe_stem}_pipeline.toml"
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Cellstream TOML Pipeline",
-            suggested_name,
-            "TOML Pipeline (*.toml);;All Files (*)",
-        )
-        if not file_path:
-            return
-        if not file_path.lower().endswith(".toml"):
-            file_path = f"{file_path}.toml"
-
-        try:
-            with open(file_path, "w", encoding="utf-8") as fh:
-                fh.write(toml_text)
-            QMessageBox.information(
-                self,
-                "Export Successful",
-                f"Exported runnable cellstream pipeline to:\n{file_path}",
+        def _render(batch_m: bool, keep_raw: bool) -> str:
+            return build_pipeline_toml_for_result(
+                root_name,
+                data,
+                fallback_source_path=fallback_src,
+                batch_folder_mode=batch_m,
+                keep_raw_timeseries=keep_raw,
             )
-        except Exception as exc:
-            logger.error(f"Error exporting TOML pipeline: {exc}")
-            QMessageBox.critical(self, "Export Failed", f"Failed to write TOML file:\n{exc}")
+
+        toml_text = _render(bool(batch_folder_mode), bool(keep_raw_timeseries))
+
+        if file_path is None and show_dialog:
+            dlg = QDialog(self)
+            dlg.setWindowTitle(f"Export CellStream .toml Pipeline — {root_name}")
+            dlg.resize(680, 520)
+            dlay = QVBoxLayout(dlg)
+
+            cb_keep_raw = QCheckBox(
+                "Keep raw movie timeseries in output Zarr (uncheck to prune raw_timeseries/processed after run)"
+            )
+            cb_keep_raw.setChecked(bool(keep_raw_timeseries))
+            cb_batch = QCheckBox(
+                "Batch folder mode (replace single movie/mask path with parent folder for multi-FOV CLI runs)"
+            )
+            cb_batch.setChecked(bool(batch_folder_mode))
+            dlay.addWidget(cb_keep_raw)
+            dlay.addWidget(cb_batch)
+
+            preview = QPlainTextEdit()
+            preview.setReadOnly(True)
+            preview.setStyleSheet("font-family: monospace; font-size: 11px;")
+            preview.setPlainText(toml_text)
+            dlay.addWidget(preview, 1)
+
+            def _refresh_preview(*_):
+                preview.setPlainText(_render(cb_batch.isChecked(), cb_keep_raw.isChecked()))
+
+            cb_keep_raw.toggled.connect(_refresh_preview)
+            cb_batch.toggled.connect(_refresh_preview)
+
+            bb = QDialogButtonBox()
+            save_btn = bb.addButton("Save .toml...", QDialogButtonBox.AcceptRole)
+            bb.addButton(QDialogButtonBox.Cancel)
+            save_btn.clicked.connect(dlg.accept)
+            bb.rejected.connect(dlg.reject)
+            dlay.addWidget(bb)
+
+            if dlg.exec_() != QDialog.Accepted:
+                return None
+            toml_text = preview.toPlainText()
+
+            safe_stem = (
+                root_name.replace("Workspace:", "")
+                .split("(")[0]
+                .strip()
+                .replace(" ", "_")
+                .lower()
+            )
+            suggested_name = f"{safe_stem or 'cellstream'}_pipeline.toml"
+            file_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export Cellstream TOML Pipeline",
+                suggested_name,
+                "TOML Pipeline (*.toml);;All Files (*)",
+            )
+            if not file_path:
+                return None
+
+        if file_path is not None:
+            if not file_path.lower().endswith(".toml"):
+                file_path = f"{file_path}.toml"
+            try:
+                with open(file_path, "w", encoding="utf-8") as fh:
+                    fh.write(toml_text)
+                self.status_label.setText(f"Exported TOML pipeline -> {os.path.basename(file_path)}")
+                if show_dialog:
+                    QMessageBox.information(
+                        self,
+                        "Export Successful",
+                        f"Exported runnable cellstream pipeline to:\n{file_path}",
+                    )
+            except Exception as exc:
+                logger.error(f"Error exporting TOML pipeline: {exc}")
+                if show_dialog:
+                    QMessageBox.critical(self, "Export Failed", f"Failed to write TOML file:\n{exc}")
+                return None
+        return toml_text
 
     def load_result_from_zarr(self, dir_path: Optional[str] = None, show_dialog: bool = True):
         """Load a saved Zarr store directory (and any companion single-cell tables) into Results History."""
@@ -3494,23 +4398,33 @@ class SpectralWidget(QWidget):
             dir_name = os.path.basename(norm_dir)
             if not dir_name:
                 dir_name = os.path.basename(os.path.dirname(norm_dir))
-            
+
             root_name = f"Loaded_{dir_name}"
-            
-            # Create root item in the tree
-            root_item = QTreeWidgetItem(self.results_tree)
-            root_item.setText(0, root_name)
-            
+
             if isinstance(data, dict):
-                n_keys = sum(1 for k in data.keys() if k != "_attrs")
-                root_item.setText(1, f"Dict ({n_keys} keys)")
+                z_attrs = data.get("_attrs") if isinstance(data.get("_attrs"), dict) else {}
+                acq_z = z_attrs.get("acquisition") if isinstance(z_attrs.get("acquisition"), dict) else {}
+                src_p = str(acq_z.get("source_path") or os.path.abspath(dir_path))
+                prev_log = z_attrs.get("cellstream_pipeline_log") if isinstance(z_attrs.get("cellstream_pipeline_log"), list) else None
+                root_item, data = self._register_workspace(
+                    source_path=src_p,
+                    raw_data=data.get("raw_timeseries"),
+                    acq_meta=acq_z,
+                    load_mode="Load Zarr",
+                    masks_data=data.get("masks"),
+                    existing_pipeline_log=prev_log,
+                    zarr_disk_path=os.path.abspath(dir_path),
+                    existing_dict=data,
+                    title_override=root_name,
+                )
             else:
+                root_item = QTreeWidgetItem(self.results_tree)
+                root_item.setText(0, root_name)
                 root_item.setText(1, "Zarr Array")
-                
-            self.populate_tree(root_item, data)
-            self.results_dict[id(root_item)] = data
-            root_item.setExpanded(True)
-            self.results_tree.setCurrentItem(root_item)
+                self.populate_tree(root_item, data)
+                self.results_dict[id(root_item)] = data
+                root_item.setExpanded(True)
+                self.results_tree.setCurrentItem(root_item)
             
             if show_dialog:
                 from qtpy.QtWidgets import QMessageBox
@@ -3525,18 +4439,45 @@ class SpectralWidget(QWidget):
             raise
 
     def delete_selected_result(self):
-        """Delete the selected result from the tree and purge it from memory/viewer."""
+        """Delete the selected result (or Workspace step, updating its WYSIWYG TOML log) from tree & memory."""
         current_item = self.results_tree.currentItem()
         if current_item is None:
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.warning(self, "No Selection", "Please select a result to delete.")
             return
 
+        # WYSIWYG: if deleting a child step inside a Workspace Session, remove its step from `_pipeline_log`
+        parent = current_item.parent()
+        ws_item_to_refresh = None
+        step_meta = self._item_step_meta.pop(id(current_item), None)
+        if parent is not None and step_meta is not None:
+            ws_id = step_meta.get("ws_id")
+            ws_item = self._workspace_items.get(ws_id)
+            if ws_item is not None:
+                ws_dict = self.results_dict.get(id(ws_item))
+                if is_workspace_dict(ws_dict):
+                    remove_workspace_step(
+                        ws_dict,
+                        step_id=step_meta.get("step_id") or None,
+                        data_key=step_meta.get("data_key") or None,
+                    )
+                    ws_item_to_refresh = ws_item
+        elif parent is None:
+            # Deleting an entire Workspace root: clean up registries
+            root_obj = self.results_dict.get(id(current_item))
+            if is_workspace_dict(root_obj):
+                ws_id = (root_obj.get("_attrs") or {}).get("workspace_id")
+                if ws_id:
+                    self._workspace_items.pop(ws_id, None)
+                    for lid in [k for k, v in self._layer_to_ws_id.items() if v == ws_id]:
+                        self._layer_to_ws_id.pop(lid, None)
+
         # Gather all numpy arrays we are deleting to check if they're in the viewer
         data_objects = []
 
         def collect_and_remove(item):
             item_id = id(item)
+            self._item_step_meta.pop(item_id, None)
             if item_id in self.results_dict:
                 obj = self.results_dict.pop(item_id)
                 if isinstance(obj, (np.ndarray, torch.Tensor)):
@@ -3570,12 +4511,14 @@ class SpectralWidget(QWidget):
             self.viewer.layers.remove(layer)
 
         # Remove from tree
-        parent = current_item.parent()
         if parent is not None:
             parent.removeChild(current_item)
         else:
             index = self.results_tree.indexOfTopLevelItem(current_item)
             self.results_tree.takeTopLevelItem(index)
+
+        if ws_item_to_refresh is not None:
+            self._refresh_workspace_summary(ws_item_to_refresh)
 
         # Force garbage collection to free memory immediately
         import gc
