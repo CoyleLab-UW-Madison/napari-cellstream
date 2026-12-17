@@ -59,6 +59,7 @@ from ._image_tools_widgets import (
     image_registration_widget,
     pixel_profile_widget,
     landscape_generation_widget,
+    sync_landscape_columns_from_df,
     hann_filter_widget,
     temporal_convolution_widget,
     phase_features_widget
@@ -618,6 +619,7 @@ class SpectralWidget(QWidget):
             "• Highlight a result before running `Masks & Aggregate -> Extract Single-Cell Data` or `Spectral -> Dual-Phase Unmix (Pixels)`."
         )
         self.results_tree.itemDoubleClicked.connect(self.on_tree_item_double_clicked)
+        self.results_tree.currentItemChanged.connect(self._on_results_tree_current_changed)
         results_layout.addWidget(self.results_tree)
 
         # Buttons under the tree
@@ -2613,8 +2615,12 @@ class SpectralWidget(QWidget):
             
             df = self.results_dict.get(id(current_item))
             if not isinstance(df, pd.DataFrame):
+                _, _, _, resolved_val = self._resolve_tree_item_value(current_item)
+                if isinstance(resolved_val, pd.DataFrame):
+                    df = resolved_val
+            if not isinstance(df, pd.DataFrame):
                 from qtpy.QtWidgets import QMessageBox
-                QMessageBox.warning(self, "Invalid Selection", "Selected item is not a Pixel Profile DataFrame.")
+                QMessageBox.warning(self, "Invalid Selection", "Selected item is not a DataFrame.")
                 return
             
             plot_config = result
@@ -2626,6 +2632,17 @@ class SpectralWidget(QWidget):
                 x_col = plot_config['x_col']
                 y_col = plot_config['y_col']
                 z_col = plot_config['z_col']
+                missing = [c for c in (x_col, y_col, z_col) if c not in df.columns]
+                if missing:
+                    from qtpy.QtWidgets import QMessageBox
+                    sync_landscape_columns_from_df(df)
+                    QMessageBox.warning(
+                        self,
+                        "Column Not Found",
+                        f"Selected DataFrame does not contain column(s): {', '.join(missing)}.\n"
+                        f"Dropdowns have been refreshed from this table's columns; choose X/Y/Z and run again.",
+                    )
+                    return
                 
                 stats = compute_2d_landscape(
                     df, 
@@ -3921,6 +3938,21 @@ class SpectralWidget(QWidget):
         self.cell_explorer.raise_()
         self.cell_explorer.activateWindow()
         return self.cell_explorer
+
+    def _on_results_tree_current_changed(self, current, previous=None):
+        """Sync DataFrame-dependent widget dropdowns (e.g. 2D Landscape) to the highlighted table."""
+        if current is None:
+            return
+        try:
+            import pandas as pd
+            val = self.results_dict.get(id(current))
+            if not isinstance(val, pd.DataFrame):
+                _, _, _, resolved = self._resolve_tree_item_value(current)
+                val = resolved
+            if isinstance(val, pd.DataFrame):
+                sync_landscape_columns_from_df(val)
+        except Exception:
+            pass
 
     def on_tree_item_double_clicked(self, item, column):
         """Handle double clicks on leaf tree items to add layers to canvas or open Single-Cell Explorer."""

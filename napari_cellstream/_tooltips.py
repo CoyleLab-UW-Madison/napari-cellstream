@@ -27,13 +27,13 @@ IMAGE_TOOL_TOOLTIPS: dict[str, dict[str, str]] = {
     },
     "lag_align_channels_widget": {
         "channel_delays_s": (
-            "Comma-separated sub-frame acquisition midpoint delays per channel in seconds (e.g. '0.025, 0.091, 0.182' for Nikon sequential LED exposure), "
-            "or 'auto' to read from ND2/OME metadata.\n"
-            "Default: '0.025, 0.091, 0.182'. Removes sequential camera/turret phase lag in Fourier space before lock-in."
+            "Use 'auto' to read per-channel exposure/timestamp delays directly from ND2/SPIM/OME metadata, "
+            "or enter comma-separated delays in seconds (e.g. '0.0, 0.066, 0.157') for custom hardware calibration.\n"
+            "Default: 'auto'. Removes sequential camera/turret phase lag in Fourier space before lock-in."
         ),
         "align_to_channel": (
             "Reference channel index that all other channels are shifted onto in time.\n"
-            "Default: 0 (primary MinD carrier channel)."
+            "Default: 0 (primary carrier channel)."
         ),
     },
     "false_color_widget": {
@@ -128,12 +128,12 @@ IMAGE_TOOL_TOOLTIPS: dict[str, dict[str, str]] = {
             "Default: 'auto'."
         ),
         "c_val": (
-            "Threshold cutoff applied by `filter_method` (e.g. Z-score >= 4.0) to keep only genuinely oscillating pixels.\n"
-            "Default: 4.0. Raise to keep only high-SNR cortical wave pixels."
+            "Spectral Z-score cutoff applied by `filter_method` to keep genuinely oscillating pixels.\n"
+            "Default: 4.5 (for 'channel' mode; use ~25–35 if switching to multi-channel Z 'product' mode)."
         ),
         "filter_method": (
-            "Feature used to gate oscillating foreground pixels (`z_score`, `normalized_amplitude`, or `full_amplitude`).\n"
-            "Default: 'z_score' (scale-invariant spectral SNR)."
+            "How spectral Z-scores are combined across channels (`channel`, `product`, `min`, or `max`).\n"
+            "Default: 'channel' (evaluates `filter_channel` directly, safe for 1-, 2-, and 3-channel movies)."
         ),
         "filter_channel": (
             "Channel index (usually 0 = MinD carrier) evaluated against `c_val` to decide whether a pixel is oscillating.\n"
@@ -326,10 +326,10 @@ LONG_MOVIE_TOOLTIPS: dict[str, dict[str, str]] = {
         "use_gpu": "Run windowed scout FFT on GPU when available. Default: follows hardware pill.",
     },
     "extract_stream_roi_widget": {
-        "y_start": "Top Y pixel coordinate of the ROI crop to materialize into RAM (click `Grab Bounds from Shapes / View` to auto-fill).",
-        "y_end": "Bottom Y pixel coordinate (exclusive) of the ROI crop.",
-        "x_start": "Left X pixel coordinate of the ROI crop.",
-        "x_end": "Right X pixel coordinate (exclusive) of the ROI crop.",
+        "y_start": "Top Y pixel coordinate of the ROI crop to materialize into RAM (0 = top edge; click `Grab Bounds from Shapes / View` to auto-fill). Default: 0.",
+        "y_end": "Bottom Y pixel coordinate (exclusive; -1 = full image height). Default: -1.",
+        "x_start": "Left X pixel coordinate of the ROI crop (0 = left edge). Default: 0.",
+        "x_end": "Right X pixel coordinate (exclusive; -1 = full image width). Default: -1.",
         "t_start": "First frame index to extract from the lazy multi-hour movie stream. Default: 0.",
         "t_stride": "Temporal stride when materializing frames (1 = every frame; 2 = every 2nd frame). Default: 1.",
         "downsample_by": "Optional spatial XY downsampling applied during ROI materialization (1.0 = native resolution). Default: 1.0.",

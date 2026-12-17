@@ -244,19 +244,19 @@ def wave_navigator_scout_widget(
 @magicgui(
     call_button="Extract Stream ROI",
     y_start={"min": 0, "max": 8192},
-    y_end={"min": 1, "max": 8192},
+    y_end={"min": -1, "max": 8192, "tooltip": "-1 extracts to full image height"},
     x_start={"min": 0, "max": 8192},
-    x_end={"min": 1, "max": 8192},
+    x_end={"min": -1, "max": 8192, "tooltip": "-1 extracts to full image width"},
     t_start={"min": 0, "max": 1000000},
     t_end={"min": -1, "max": 1000000, "tooltip": "-1 extracts to final frame"},
     t_stride={"min": 1, "max": 64},
     downsample_by={"step": 0.05, "min": 0.1, "max": 1.0},
 )
 def extract_stream_roi_widget(
-    y_start: int = 36,
-    y_end: int = 180,
-    x_start: int = 44,
-    x_end: int = 188,
+    y_start: int = 0,
+    y_end: int = -1,
+    x_start: int = 0,
+    x_end: int = -1,
     t_start: int = 0,
     t_end: int = -1,
     t_stride: int = 1,
@@ -279,9 +279,9 @@ def extract_stream_roi_widget(
     Y_tot = int(raw_data.shape[-2])
     X_tot = int(raw_data.shape[-1])
     ry0 = max(0, min(Y_tot - 1, int(y_start)))
-    ry1 = max(ry0 + 1, min(Y_tot, int(y_end)))
+    ry1 = Y_tot if int(y_end) <= 0 else max(ry0 + 1, min(Y_tot, int(y_end)))
     rx0 = max(0, min(X_tot - 1, int(x_start)))
-    rx1 = max(rx0 + 1, min(X_tot, int(x_end)))
+    rx1 = X_tot if int(x_end) <= 0 else max(rx0 + 1, min(X_tot, int(x_end)))
     ts0 = max(0, min(T_tot - 1, int(t_start)))
     ts1 = T_tot if int(t_end) <= 0 else max(ts0 + 1, min(T_tot, int(t_end)))
     stride = max(1, int(t_stride))

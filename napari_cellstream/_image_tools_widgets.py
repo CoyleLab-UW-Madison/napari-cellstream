@@ -668,13 +668,21 @@ def _on_registration_mode_changed(value: str):
 _on_registration_mode_changed(image_registration_widget.registration_mode.value)
 
 # 7. Pixel Spectrum Profiling Tool
-@magicgui(call_button="Profile Pixel Spectra", c_val={"step": 0.000001})
+@magicgui(
+    call_button="Profile Pixel Spectra",
+    min_bin={"min": 1, "max": 4096},
+    max_bin={"min": 2, "max": 8192},
+    c_val={"step": 0.5, "min": 0.0, "max": 1000.0},
+    filter_method={"choices": ["channel", "product", "min", "max"]},
+    filter_channel={"min": 0, "max": 16},
+    peak_constraint={"choices": ["exactly_one", "at_least_one"]},
+)
 def pixel_profile_widget(
-    min_bin: int = 4,
-    max_bin: int = 40,
+    min_bin: int = 2,
+    max_bin: int = 128,
     fft_batch_size: str = 'auto',
-    c_val: float = 35.0,
-    filter_method: str = 'product',
+    c_val: float = 4.5,
+    filter_method: str = 'channel',
     filter_channel: int = 0,
     peak_constraint: str = 'exactly_one'
 ):
@@ -720,23 +728,29 @@ def pixel_profile_widget(
     return worker
 
 # 8. Landscape Generation Tool
-_pixel_choices = ['E_amp', 'D_amp', 'E_norm_amp', 'D_norm_amp', 'E_z', 'D_z', 'E', 'D', 'E_sd', 'D_sd', 'F_bin']
+_default_landscape_choices = [
+    'ch0_mean_adu', 'ch1_mean_adu', 'ch2_mean_adu',
+    'ch0_freq_mhz', 'ch0_z_score', 'ch1_lock_in_z', 'ch1_lock_in_amp',
+    'ch1_pct_dFF', 'seat_1_amp', 'seat_2_amp',
+    'E', 'D', 'E_amp', 'D_amp', 'E_norm_amp', 'D_norm_amp',
+    'E_z', 'D_z', 'E_sd', 'D_sd', 'F_bin',
+]
 
 @magicgui(
     call_button="Generate 2D Landscape",
-    x_col={"choices": _pixel_choices},
-    y_col={"choices": _pixel_choices},
-    z_col={"choices": _pixel_choices},
+    x_col={"choices": _default_landscape_choices},
+    y_col={"choices": _default_landscape_choices},
+    z_col={"choices": _default_landscape_choices},
     landscape_cmap={"choices": ['viridis', 'turbo', 'plasma', 'inferno', 'magma', 'cividis', 'coolwarm']},
-    percentile_min={"step": 0.000001},
-    percentile_max={"step": 0.000001}
+    percentile_min={"step": 0.5, "min": 0.0, "max": 49.9},
+    percentile_max={"step": 0.5, "min": 50.1, "max": 100.0},
 )
 def landscape_generation_widget(
-    x_col: str = 'E',
-    y_col: str = 'D',
-    z_col: str = 'E_amp',
+    x_col: str = 'ch0_mean_adu',
+    y_col: str = 'ch1_mean_adu',
+    z_col: str = 'ch0_freq_mhz',
     landscape_cmap: str = 'viridis',
-    landscape_bins: int = 100,
+    landscape_bins: int = 50,
     min_count: int = 10,
     percentile_min: float = 1.0,
     percentile_max: float = 99.0
@@ -751,6 +765,43 @@ def landscape_generation_widget(
         'min_count': min_count,
         'percentiles': (percentile_min, percentile_max)
     }
+
+
+def sync_landscape_columns_from_df(df) -> None:
+    """Populate `landscape_generation_widget` X/Y/Z dropdowns from a selected DataFrame."""
+    try:
+        num_cols = [
+            str(c) for c in df.columns
+            if np.issubdtype(df[c].dtype, np.number) and str(c) not in ("cell_id", "label_id", "x", "y")
+        ]
+        if not num_cols:
+            num_cols = [str(c) for c in df.columns if np.issubdtype(df[c].dtype, np.number)]
+        if not num_cols:
+            return
+
+        def _pick(preferred, fallback_idx):
+            for cand in preferred:
+                if cand in num_cols:
+                    return cand
+            return num_cols[min(fallback_idx, len(num_cols) - 1)]
+
+        cur_x = str(landscape_generation_widget.x_col.value)
+        cur_y = str(landscape_generation_widget.y_col.value)
+        cur_z = str(landscape_generation_widget.z_col.value)
+
+        new_x = cur_x if cur_x in num_cols else _pick(["ch0_mean_adu", "D", "E", "D_mean"], 0)
+        new_y = cur_y if cur_y in num_cols else _pick(["ch1_mean_adu", "E", "D", "E_mean"], 1)
+        new_z = cur_z if cur_z in num_cols else _pick(["ch0_freq_mhz", "ch1_lock_in_z", "seat_1_amp", "E_amp", "F_bin"], 2)
+
+        for ctrl, val in (
+            (landscape_generation_widget.x_col, new_x),
+            (landscape_generation_widget.y_col, new_y),
+            (landscape_generation_widget.z_col, new_z),
+        ):
+            ctrl.choices = num_cols
+            ctrl.value = val
+    except Exception:
+        pass
 
 # 9. Hann Filter Tool
 @magicgui(call_button="Apply Hann Filter")
@@ -1660,7 +1711,7 @@ _sync_fm_segment_2d_ui()
     },
 )
 def lag_align_channels_widget(
-    channel_delays_s: str = "0.025, 0.091, 0.182",
+    channel_delays_s: str = "auto",
     align_to_channel: int = 0,
 ):
     """Shift multi-channel frames in Fourier space to remove sub-frame sequential exposure / turret delays."""
@@ -1681,12 +1732,21 @@ def lag_align_channels_widget(
     clims = tuple(float(v) for v in layer.contrast_limits) if getattr(layer, "contrast_limits", None) is not None else None
 
     raw_str = str(channel_delays_s or "").strip()
-    if raw_str.lower() in ("", "auto"):
+    is_auto = raw_str.lower() in ("", "auto")
+    if is_auto:
         delays = [float(x) for x in (acq.get("channel_delays_s") or [])]
+        ref_chk = min(max(0, int(align_to_channel)), max(0, len(delays) - 1)) if delays else 0
+        if not delays or not any(abs(d - delays[ref_chk]) > 1e-6 for d in delays):
+            if layer_meta.get("source") == "lag_align":
+                raise ValueError("Active layer is already lag-aligned (channel_delays_s are all 0.0 s).")
+            raise ValueError(
+                "No non-zero channel_delays_s found in layer metadata (channels appear simultaneous or file lacks timing headers). "
+                "Enter comma-separated channel delays in seconds (e.g. '0.0, 0.066, 0.157') to apply manual lag alignment."
+            )
     else:
         delays = [float(tok.strip()) for tok in raw_str.strip("[]() ").split(",") if tok.strip()]
-    if not delays:
-        raise ValueError("Specify comma-separated channel midpoint delays in seconds (e.g. '0.025, 0.091, 0.182').")
+        if not delays:
+            raise ValueError("Specify 'auto' or comma-separated channel delays in seconds (e.g. '0.0, 0.066, 0.157').")
 
     lag_align_channels_widget._abort_flag = False
     pbar, emitter, _ = _setup_progress(lag_align_channels_widget, "Lag-aligning channels...")
@@ -1712,6 +1772,9 @@ def lag_align_channels_widget(
 
             acq_out = dict(acq)
             acq_out["channel_delays_s"] = [0.0] * C
+            step_params = {"align_to_channel": int(ref_ch)}
+            if not is_auto:
+                step_params["channel_delays_s"] = [float(d) for d in eff_delays]
             out = {
                 "action": "add_image",
                 "name": f"{layer_name}_lag_aligned",
@@ -1721,6 +1784,7 @@ def lag_align_channels_widget(
                     "acquisition": acq_out,
                     "source": "lag_align",
                     "compensated_delays_s": eff_delays,
+                    "delays_source": "auto_metadata" if is_auto else "manual",
                 },
                 "pipeline_step": {
                     "type": "lag_align",
@@ -1728,10 +1792,7 @@ def lag_align_channels_widget(
                     "kind": "stage",
                     "data_key": "processed",
                     "overwrite_key": True,
-                    "params": {
-                        "channel_delays_s": [float(d) for d in eff_delays],
-                        "align_to_channel": int(ref_ch),
-                    },
+                    "params": step_params,
                 },
             }
             if layer_scale is not None:

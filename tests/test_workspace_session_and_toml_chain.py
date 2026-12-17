@@ -266,6 +266,7 @@ def test_workspace_session_wysiwyg_delete_compact_zarr_and_toml_cli_roundtrip(tm
         sw.fft_gui.query_carrier_peaks.value = False
         sw.extract_cells_gui.include_dual_phase_unmix.value = False
         sw.extract_cells_gui.open_in_cell_explorer.value = True
+        tools_mod.lag_align_channels_widget.channel_delays_s.value = "auto"
         sw.close()
         app.processEvents()
 
@@ -300,5 +301,101 @@ def test_ingest_to_zarr_load_mode_and_batch_folder_toml(tmp_path):
         assert f'images = "{tmp_path}"' in toml_batch
         assert 'keep_raw_timeseries = false' in toml_batch
     finally:
+        sw.close()
+        app.processEvents()
+
+
+def test_auto_lag_align_and_generalized_widget_defaults(tmp_path):
+    """Verify 'auto' lag-align default, full-frame ROI defaults (-1), and dynamic 2D landscape columns."""
+    import pandas as pd
+    import pytest
+    from qtpy.QtWidgets import QTreeWidgetItem
+    from napari._qt.qt_event_loop import get_qapp
+    import napari_cellstream._long_movie_widgets as long_mod
+
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        # 1. Check generalized widget defaults (no Prime 95B or H9 colony box hardcoding!)
+        import inspect
+
+        lg = tools_mod.lag_align_channels_widget
+        assert inspect.signature(lg._function).parameters["channel_delays_s"].default == "auto"
+        lg.channel_delays_s.value = "auto"
+
+        roi_w = long_mod.extract_stream_roi_widget
+        roi_sig = inspect.signature(roi_w._function).parameters
+        assert (
+            roi_sig["y_start"].default,
+            roi_sig["y_end"].default,
+            roi_sig["x_start"].default,
+            roi_sig["x_end"].default,
+        ) == (0, -1, 0, -1)
+        roi_w.y_start.value, roi_w.y_end.value = 0, -1
+        roi_w.x_start.value, roi_w.x_end.value = 0, -1
+        roi_w.t_start.value, roi_w.t_end.value = 0, -1
+        roi_w.t_stride.value, roi_w.downsample_by.value = 1, 1.0
+        roi_w.name_suffix.value = "ROI"
+
+        assert inspect.signature(tools_mod.pixel_profile_widget._function).parameters["filter_method"].default == "channel"
+        assert inspect.signature(tools_mod.landscape_generation_widget._function).parameters["x_col"].default == "ch0_mean_adu"
+
+        # 2. Auto lag-align succeeds when layer metadata carries non-zero channel_delays_s
+        arr = np.random.RandomState(0).randn(32, 3, 12, 12).astype(np.float32) + 50.0
+        lyr = vm.add_image(
+            arr,
+            name="auto_nd2_mov",
+            metadata={"acquisition": {"dt_s": 2.0, "fs_hz": 0.5, "channel_delays_s": [0.0, 0.0659, 0.1569]}},
+        )
+        vm.layers.selection.active = lyr
+        lg()
+        _await(app, lambda: any(l.name == "auto_nd2_mov_lag_aligned" for l in vm.layers))
+        out_lyr = next(l for l in vm.layers if l.name == "auto_nd2_mov_lag_aligned")
+        assert out_lyr.metadata["delays_source"] == "auto_metadata"
+        assert out_lyr.metadata["acquisition"]["channel_delays_s"] == [0.0, 0.0, 0.0]
+
+        # Re-running 'auto' on an already lag-aligned layer raises a clear ValueError
+        vm.layers.selection.active = out_lyr
+        with pytest.raises(ValueError, match="already lag-aligned"):
+            lg()
+
+        # Running 'auto' on a layer with no timing metadata raises a clear ValueError
+        bare_lyr = vm.add_image(arr, name="bare_tif", metadata={"acquisition": {"dt_s": 2.0, "channel_delays_s": [0.0, 0.0, 0.0]}})
+        vm.layers.selection.active = bare_lyr
+        with pytest.raises(ValueError, match="No non-zero channel_delays_s"):
+            lg()
+
+        # 3. Extract Stream ROI with default (0, -1, 0, -1) extracts full spatial extent
+        vm.layers.selection.active = bare_lyr
+        roi_w()
+        _await(app, lambda: any(l.name == "bare_tif_ROI" for l in vm.layers))
+        roi_lyr = next(l for l in vm.layers if l.name == "bare_tif_ROI")
+        assert tuple(roi_lyr.data.shape) == (32, 3, 12, 12)
+
+        # 4. Selecting a DataFrame in Results tree auto-syncs landscape_generation_widget dropdowns
+        df_legacy = pd.DataFrame({"E": [1.0, 2.0], "D": [3.0, 4.0], "E_amp": [5.0, 6.0]})
+        it_leg = QTreeWidgetItem(["Legacy Pixel Profile", "DataFrame (2, 3)"])
+        sw.results_tree.addTopLevelItem(it_leg)
+        sw.results_dict[id(it_leg)] = df_legacy
+        sw.results_tree.setCurrentItem(it_leg)
+        app.processEvents()
+        assert list(tools_mod.landscape_generation_widget.x_col.choices) == ["E", "D", "E_amp"]
+        assert tools_mod.landscape_generation_widget.x_col.value == "D"
+        assert tools_mod.landscape_generation_widget.y_col.value == "E"
+        assert tools_mod.landscape_generation_widget.z_col.value == "E_amp"
+
+        df_mod = pd.DataFrame({"cell_id": [1, 2], "ch0_mean_adu": [10.0, 20.0], "ch1_mean_adu": [5.0, 8.0], "ch0_freq_mhz": [30.0, 42.0]})
+        it_mod = QTreeWidgetItem(["Single-Cell Data", "DataFrame (2, 4)"])
+        sw.results_tree.addTopLevelItem(it_mod)
+        sw.results_dict[id(it_mod)] = df_mod
+        sw.results_tree.setCurrentItem(it_mod)
+        app.processEvents()
+        assert tools_mod.landscape_generation_widget.x_col.value == "ch0_mean_adu"
+        assert tools_mod.landscape_generation_widget.y_col.value == "ch1_mean_adu"
+        assert tools_mod.landscape_generation_widget.z_col.value == "ch0_freq_mhz"
+    finally:
+        tools_mod.lag_align_channels_widget.channel_delays_s.value = "auto"
         sw.close()
         app.processEvents()
