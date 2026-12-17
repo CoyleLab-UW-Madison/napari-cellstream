@@ -4078,7 +4078,19 @@ class SpectralWidget(QWidget):
                     table_key=path[-1],
                 )
             if isinstance(root_data, dict):
-                for pref_key in ("fft_cell_data", "cell_data", "cells_df", "gated_cell_data", "tracks_df", "tracks_data"):
+                for pref_key in (
+                    "fft_cell_data",
+                    "fft_cells",
+                    "dual_phase_cells",
+                    "cwt_cell_data",
+                    "cwt_cells",
+                    "stft_cells",
+                    "cell_data",
+                    "cells_df",
+                    "gated_cell_data",
+                    "tracks_df",
+                    "tracks_data",
+                ):
                     if isinstance(root_data.get(pref_key), pd.DataFrame):
                         return self.open_cell_explorer(
                             df=root_data[pref_key],
@@ -4087,7 +4099,12 @@ class SpectralWidget(QWidget):
                             table_key=pref_key,
                         )
                 if isinstance(root_data.get("tables"), dict):
-                    for k_tbl, v_tbl in root_data["tables"].items():
+                    tbls = root_data["tables"]
+                    ordered_tbl_keys = [
+                        k for k in ("fft_cells", "dual_phase_cells", "cwt_cells", "stft_cells", "cells") if k in tbls
+                    ] + [k for k in tbls.keys() if k not in ("fft_cells", "dual_phase_cells", "cwt_cells", "stft_cells", "cells")]
+                    for k_tbl in ordered_tbl_keys:
+                        v_tbl = tbls[k_tbl]
                         if isinstance(v_tbl, pd.DataFrame):
                             return self.open_cell_explorer(
                                 df=v_tbl,
@@ -5154,7 +5171,7 @@ class SpectralWidget(QWidget):
             if isinstance(data, dict):
                 z_attrs = data.get("_attrs") if isinstance(data.get("_attrs"), dict) else {}
                 acq_z = z_attrs.get("acquisition") if isinstance(z_attrs.get("acquisition"), dict) else {}
-                src_p = str(acq_z.get("source_path") or os.path.abspath(dir_path))
+                src_p = str(acq_z.get("source_path") or z_attrs.get("source_path") or os.path.abspath(dir_path))
                 prev_log = z_attrs.get("cellstream_pipeline_log") if isinstance(z_attrs.get("cellstream_pipeline_log"), list) else None
                 root_item, data = self._register_workspace(
                     source_path=src_p,
