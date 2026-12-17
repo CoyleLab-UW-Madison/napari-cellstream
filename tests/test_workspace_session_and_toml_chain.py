@@ -399,3 +399,110 @@ def test_auto_lag_align_and_generalized_widget_defaults(tmp_path):
         tools_mod.lag_align_channels_widget.channel_delays_s.value = "auto"
         sw.close()
         app.processEvents()
+
+
+def test_double_click_workspace_results_restores_layers_and_explorer(tmp_path):
+    """Double-clicking ANY leaf inside a Workspace (raw/lazy movie, Lag Aligned, FFT leaf, masks, table) restores it."""
+    import torch
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        img_p, msk_p, mask_arr = _write_synthetic_3ch_tif_and_mask(tmp_path, T=32, H=16, W=16)
+
+        # Open as LazyMovieStream so we also verify double-clicking lazy `raw_timeseries`
+        lyr = sw.load_lazy_stream(str(img_p))
+        app.processEvents()
+        assert sw.results_tree.topLevelItemCount() == 1
+        ws_item = sw.results_tree.topLevelItem(0)
+        ws_dict = sw.results_dict[id(ws_item)]
+
+        # Attach masks, a Lag Aligned array child, an FFT dict child, and a Single-Cell DataFrame child
+        sw._attach_step_to_workspace(
+            ws_item,
+            ws_dict,
+            label="Lag Aligned",
+            summary="Array [32x3x16x16]",
+            step_type="lag_align",
+            step_name="lag_align_channels",
+            params={"align_to_channel": 0},
+            data_key="processed",
+            data_value=np.zeros((32, 3, 16, 16), dtype=np.float32),
+            overwrite_key=True,
+        )
+        sw._attach_step_to_workspace(
+            ws_item,
+            ws_dict,
+            label="FFT_Result (Vocoder)",
+            summary="Dict (2 keys)",
+            step_type="fft",
+            step_name="fft_vocoder",
+            params={},
+            data_key="fft",
+            data_value={
+                "queried_amplitude": torch.ones((3, 16, 16), dtype=torch.float32),
+                "masks": mask_arr.copy(),
+            },
+        )
+        import pandas as pd
+
+        sw._attach_step_to_workspace(
+            ws_item,
+            ws_dict,
+            label="Single-Cell Data",
+            summary="DataFrame (2 rows)",
+            step_type="extract_cells",
+            step_name="extract_cells",
+            params={},
+            data_key="tables",
+            data_value=pd.DataFrame(
+                {"cell_id": [1, 2], "ch0_freq_mhz": [32.0, 44.0], "ch1_lock_in_z": [8.0, 12.0]}
+            ),
+        )
+
+        # Remove all layers from canvas to simulate user clearing canvas and restoring via double-click
+        vm.layers.clear()
+        assert len(vm.layers) == 0
+
+        def _find_child(parent, text):
+            for i in range(parent.childCount()):
+                ch = parent.child(i)
+                if ch.text(0) == text:
+                    return ch
+            raise AssertionError(f"Missing tree child {text!r}")
+
+        # 1. Double-click lazy `raw_timeseries` -> restores LazyMovieStream image layer
+        raw_it = _find_child(ws_item, "raw_timeseries")
+        sw.on_tree_item_double_clicked(raw_it, 0)
+        assert any(l.name.endswith("raw_timeseries") and getattr(l.data, "is_lazy", False) for l in vm.layers)
+
+        # 2. Double-click `Lag Aligned` (label != dict key 'processed') -> restores ndarray layer
+        lag_it = _find_child(ws_item, "Lag Aligned")
+        sw.on_tree_item_double_clicked(lag_it, 0)
+        assert any(l.name.endswith("Lag Aligned") and l.data.shape == (32, 3, 16, 16) for l in vm.layers)
+
+        # 3. Double-click nested `FFT_Result (Vocoder) -> queried_amplitude` -> restores Tensor as ndarray layer
+        fft_it = _find_child(ws_item, "FFT_Result (Vocoder)")
+        amp_it = _find_child(fft_it, "queried_amplitude")
+        sw.on_tree_item_double_clicked(amp_it, 0)
+        assert any(l.name.endswith("queried_amplitude") and l.data.shape == (3, 16, 16) for l in vm.layers)
+
+        # 4. Double-click nested `FFT_Result (Vocoder) -> masks` -> restores as napari Labels layer
+        msk_it = _find_child(fft_it, "masks")
+        sw.on_tree_item_double_clicked(msk_it, 0)
+        msk_lyr = next(l for l in vm.layers if l.name.endswith("masks"))
+        assert type(msk_lyr).__name__ == "Labels"
+
+        # 5. Double-click `Single-Cell Data` -> opens CellExplorerWidget with the table
+        tbl_it = _find_child(ws_item, "Single-Cell Data")
+        sw.on_tree_item_double_clicked(tbl_it, 0)
+        assert sw.cell_explorer is not None
+        assert len(sw.cell_explorer.df) == 2
+    finally:
+        if sw.cell_explorer is not None:
+            sw.cell_explorer.close()
+        sw.close()
+        app.processEvents()

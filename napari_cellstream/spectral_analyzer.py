@@ -3824,33 +3824,43 @@ class SpectralWidget(QWidget):
 
     def _resolve_tree_item_value(self, item):
         """Return `(root_item, root_data, path, leaf_value)` for a `QTreeWidgetItem`."""
-        path = []
+        chain = []
         curr = item
         while curr is not None:
-            path.append(curr.text(0))
+            chain.append(curr)
             curr = curr.parent()
-        path.reverse()
+        chain.reverse()
 
-        root_item = item
-        while root_item.parent() is not None:
-            root_item = root_item.parent()
-
-        data = self.results_dict.get(id(root_item))
-        if data is None:
+        path = [node.text(0) for node in chain]
+        root_item = chain[0]
+        root_data = self.results_dict.get(id(root_item))
+        if root_data is None:
             return root_item, None, path, None
 
-        val = data
-        for key in path[1:]:
+        # Anchor at the deepest node registered directly in `results_dict`
+        # (essential for Workspace children whose display label differs from their dict key,
+        # e.g. `Workspace -> FFT_Result -> queried_amplitude`, `Workspace -> Lag Aligned`,
+        # or `Workspace -> Single-Cell Data`).
+        anchor_idx = 0
+        val = root_data
+        for idx in range(len(chain) - 1, 0, -1):
+            cand = self.results_dict.get(id(chain[idx]))
+            if cand is not None:
+                anchor_idx = idx
+                val = cand
+                break
+
+        for key in path[anchor_idx + 1 :]:
             if isinstance(val, dict):
                 if key in val:
                     val = val[key]
                 elif key.isdigit() and int(key) in val:
                     val = val[int(key)]
                 else:
-                    return root_item, data, path, None
+                    return root_item, root_data, path, None
             else:
-                return root_item, data, path, None
-        return root_item, data, path, val
+                return root_item, root_data, path, None
+        return root_item, root_data, path, val
 
     def open_cell_explorer(
         self,
@@ -3906,6 +3916,15 @@ class SpectralWidget(QWidget):
                             root_name=root_name,
                             table_key=pref_key,
                         )
+                if isinstance(root_data.get("tables"), dict):
+                    for k_tbl, v_tbl in root_data["tables"].items():
+                        if isinstance(v_tbl, pd.DataFrame):
+                            return self.open_cell_explorer(
+                                df=v_tbl,
+                                root_data=root_data,
+                                root_name=root_name,
+                                table_key=str(k_tbl),
+                            )
                 for k_sub, v_sub in root_data.items():
                     if isinstance(v_sub, pd.DataFrame):
                         return self.open_cell_explorer(
@@ -3977,16 +3996,62 @@ class SpectralWidget(QWidget):
             logger.info(f"Opened Single-Cell Explorer for {path[0]} -> {path[-1]} ({len(val)} rows).")
             return
 
-        # Add to canvas if it's a tensor or array
-        if isinstance(val, (torch.Tensor, np.ndarray)):
+        # Add to canvas if it's a LazyMovieStream, tensor, numpy array, or array-like (e.g. Zarr array)
+        is_lazy = bool(getattr(val, "is_lazy", False))
+        val_shape = getattr(val, "shape", None)
+        has_2d_shape = isinstance(val_shape, tuple) and len(val_shape) >= 2
+        is_array_like = (
+            is_lazy
+            or (isinstance(val, (torch.Tensor, np.ndarray)) and has_2d_shape)
+            or (has_2d_shape and hasattr(val, "dtype") and hasattr(val, "__getitem__"))
+        )
+        if is_array_like:
+            # Form a clean layer name by joining the path elements (strip verbose 'Workspace: ' prefix)
+            clean_parts = [
+                p[len("Workspace: "):].strip() if str(p).startswith("Workspace: ") else str(p)
+                for p in path
+            ]
+            layer_name = "_".join(p for p in clean_parts if p)
+
+            # Resolve acquisition metadata from deepest step dict first, falling back to root Workspace
+            layer_meta = {}
+            curr_anc = item.parent()
+            while curr_anc is not None:
+                anc_obj = self.results_dict.get(id(curr_anc))
+                if isinstance(anc_obj, dict) and isinstance(anc_obj.get("_attrs"), dict) and "acquisition" in anc_obj["_attrs"]:
+                    layer_meta["acquisition"] = anc_obj["_attrs"]["acquisition"]
+                    break
+                curr_anc = curr_anc.parent()
+            if "acquisition" not in layer_meta and isinstance(data, dict) and isinstance(data.get("_attrs"), dict) and "acquisition" in data["_attrs"]:
+                layer_meta["acquisition"] = data["_attrs"]["acquisition"]
+
+            ws_id_link = (
+                data["_attrs"].get("workspace_id")
+                if (is_workspace_dict(data) and isinstance(data.get("_attrs"), dict))
+                else None
+            )
+
+            if is_lazy:
+                layer_meta["is_lazy_stream"] = True
+                add_kw = {"name": layer_name, "colormap": "gray", "metadata": layer_meta}
+                try:
+                    lo, hi = val.sample_contrast_limits(1.0, 99.6, n_samples=5)
+                    add_kw["contrast_limits"] = (lo, hi)
+                except Exception:
+                    pass
+                scale = self._resolve_napari_scale(val, layer_meta.get("acquisition"))
+                if scale is not None:
+                    add_kw["scale"] = scale
+                added_lyr = self.viewer.add_image(val, **add_kw)
+                if ws_id_link:
+                    self._layer_to_ws_id[id(added_lyr)] = ws_id_link
+                logger.info(f"Added LazyMovieStream {layer_name} back to napari canvas.")
+                return
+
             if isinstance(val, torch.Tensor):
                 val = val.detach().cpu().numpy()
-
-            # Form layer name by joining the path elements
-            layer_name = "_".join(path)
-            layer_meta = {}
-            if isinstance(data, dict) and isinstance(data.get("_attrs"), dict) and "acquisition" in data["_attrs"]:
-                layer_meta["acquisition"] = data["_attrs"]["acquisition"]
+            elif not isinstance(val, np.ndarray):
+                val = np.asarray(val)
 
             leaf_key = path[-1] if path else ""
             if is_mask_key_or_array(leaf_key, val):
@@ -3995,20 +4060,24 @@ class SpectralWidget(QWidget):
                 scale = self._resolve_napari_scale(val_lbl, layer_meta.get("acquisition"))
                 if scale is not None:
                     add_kw["scale"] = scale
-                self.viewer.add_labels(val_lbl, **add_kw)
+                added_lyr = self.viewer.add_labels(val_lbl, **add_kw)
+                if ws_id_link:
+                    self._layer_to_ws_id[id(added_lyr)] = ws_id_link
                 logger.info(f"Added mask Labels layer {layer_name} to napari canvas.")
                 return
 
             # Static full-field FFT maps saved as (1, C, Y, X) in Zarr align across all T frames when squeezed to (C, Y, X)
             val_disp = val
-            if val_disp.ndim == 4 and val_disp.shape[0] == 1 and any(str(p).lower() == "fft" for p in path):
+            if val_disp.ndim == 4 and val_disp.shape[0] == 1 and any("fft" in str(p).lower() for p in path):
                 val_disp = val_disp[0]
 
             add_kw = {"name": layer_name, "metadata": layer_meta}
             scale = self._resolve_napari_scale(val_disp, layer_meta.get("acquisition"))
             if scale is not None:
                 add_kw["scale"] = scale
-            self.viewer.add_image(val_disp, **add_kw)
+            added_lyr = self.viewer.add_image(val_disp, **add_kw)
+            if ws_id_link:
+                self._layer_to_ws_id[id(added_lyr)] = ws_id_link
             logger.info(f"Added {layer_name} to napari canvas.")
         else:
             from qtpy.QtWidgets import QMessageBox
@@ -4226,10 +4295,18 @@ class SpectralWidget(QWidget):
             QMessageBox.warning(self, "No Selection", "Select a DataFrame in Results History first.")
             return None
 
-        data = self.results_dict.get(id(current_item))
+        _, root_data, _, resolved_val = self._resolve_tree_item_value(current_item)
+        data = resolved_val if resolved_val is not None else self.results_dict.get(id(current_item))
         if isinstance(data, dict):
             df_cand = next((v for v in data.values() if isinstance(v, pd.DataFrame)), None)
+            if df_cand is None and isinstance(data.get("tables"), dict):
+                df_cand = next((v for v in data["tables"].values() if isinstance(v, pd.DataFrame)), None)
             data = df_cand
+        if not isinstance(data, pd.DataFrame) and isinstance(root_data, dict):
+            if isinstance(root_data.get("tables"), dict):
+                df_cand = next((v for v in root_data["tables"].values() if isinstance(v, pd.DataFrame)), None)
+                if df_cand is not None:
+                    data = df_cand
         if not isinstance(data, pd.DataFrame):
             QMessageBox.warning(
                 self,
