@@ -504,6 +504,8 @@ def execute_workflow_on_workspace_data(
     existing_masks: Optional[np.ndarray],
     parsed: Dict[str, Any],
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    read_progress_cb: Optional[Callable[[int, int], None]] = None,
+    substage_cb: Optional[Callable[[str, int], None]] = None,
     abort_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """
@@ -523,9 +525,18 @@ def execute_workflow_on_workspace_data(
     stages: List[Dict[str, Any]] = list(parsed.get("stages") or [])
     total = len(stages)
     if progress_cb:
-        progress_cb(0, max(1, total), "Preparing Workspace movie...")
+        progress_cb(0, max(1, total), f"Preparing movie ({total} stages)")
+    if substage_cb:
+        substage_cb("Reading movie frames", 0)
 
-    img_raw = materialize_layer_source(raw_movie, downsample_by=None, keep_compact=True)
+    img_raw = materialize_layer_source(
+        raw_movie,
+        downsample_by=None,
+        keep_compact=True,
+        progress_cb=read_progress_cb,
+    )
+    if abort_check and abort_check():
+        raise RuntimeError("Workflow replay cancelled by user.")
     work_t = img_raw.float() if isinstance(img_raw, torch.Tensor) else torch.from_numpy(np.asarray(img_raw, dtype=np.float32))
     if work_t.dim() == 3:
         work_t = work_t.unsqueeze(1)
@@ -556,7 +567,9 @@ def execute_workflow_on_workspace_data(
         use_gpu = bool(p.get("use_gpu", (parsed.get("defaults") or {}).get("use_gpu", True)))
         dev = get_compute_device(use_gpu=use_gpu)
         if progress_cb:
-            progress_cb(idx, max(1, total), f"[{idx + 1}/{total}] Running {sname} ({stype})...")
+            progress_cb(idx, max(1, total), f"Stage {idx + 1}/{total}: {sname} ({stype})")
+        if substage_cb:
+            substage_cb(f"[{idx + 1}/{total}] Starting {sname}", 0)
 
         C_len = int(work_t.shape[2] if work_t.dim() == 5 else work_t.shape[1])
         T_len = int(work_t.shape[0])
@@ -569,7 +582,11 @@ def execute_workflow_on_workspace_data(
             delays = [float(x) for x in (cur_acq.get("channel_delays_s") or [])] if is_auto else [float(x) for x in raw_delays]
             if not delays or not any(abs(d - delays[min(ref_ch, len(delays) - 1)]) > 1e-6 for d in delays[:C_len]):
                 skipped_notes.append(f"Skipped `{sname}` (channels already aligned / zero channel_delays_s).")
+                if progress_cb:
+                    progress_cb(idx + 1, max(1, total), f"Stage {idx + 1}/{total}: {sname} (already aligned)")
                 continue
+            if substage_cb:
+                substage_cb(f"[{idx + 1}/{total}] Lag-aligning {C_len} ch", 0)
             eff_delays = list(delays[:C_len]) + [0.0] * max(0, C_len - len(delays))
             work_t = shift_channel_lag_fourier(work_t, dt_s=dt_s, channel_delays_s=eff_delays, align_to_channel=ref_ch)
             aligned_np = work_t.detach().cpu().numpy().astype(np.float32, copy=False)
@@ -602,6 +619,8 @@ def execute_workflow_on_workspace_data(
 
         # ---- 2. REGISTER ----
         elif stype == "register":
+            if substage_cb:
+                substage_cb(f"[{idx + 1}/{total}] Wave-safe registration", 0)
             rch = min(max(0, int(p.get("reg_channel", p.get("carrier_channel", 0)))), max(0, C_len - 1))
             ups = int(p.get("upsample_factor", 8))
             if work_t.dim() == 5:
@@ -692,6 +711,11 @@ def execute_workflow_on_workspace_data(
                 "full_amplitude": torch.zeros((max_bin_eff, int(img4.shape[1]), 1, 1)),
                 "_attrs": {"n_frames": T_len},
             }
+            if substage_cb:
+                substage_cb(
+                    f"[{idx + 1}/{total}] {'Phase Vocoder & Lock-In' if use_voc else 'Querying FFT peaks'}",
+                    0,
+                )
             queried = query_fft_features(
                 seed_fft,
                 cutoff_frequency_bin=min_bin_eff,
@@ -787,6 +811,8 @@ def execute_workflow_on_workspace_data(
 
             want_tbl = bool(p.get("save_cell_table", True))
             if want_tbl and cur_masks is not None and not has_later_unmix:
+                if substage_cb:
+                    substage_cb(f"[{idx + 1}/{total}] Single-cell aggregation", 0)
                 df_cells = build_single_cell_table_from_fft(
                     out_fft, cur_masks, carrier_channel=car_ch, spatial_weight=sw_val
                 )
@@ -812,6 +838,8 @@ def execute_workflow_on_workspace_data(
 
         # ---- 4. SEGMENT DOMAINS (FM AUTO-SEGMENT) ----
         elif stype == "segment_domains":
+            if substage_cb:
+                substage_cb(f"[{idx + 1}/{total}] FM auto-segmentation", 0)
             img4 = normalize_dims(work_t, 1, z_policy="max")
             car_ch = min(max(0, int(p.get("carrier_channel", last_fft_car))), max(0, int(img4.shape[1]) - 1))
             px_um = (cur_acq.get("voxel_um") or {}).get("x")
@@ -864,6 +892,8 @@ def execute_workflow_on_workspace_data(
                 }
             )
             if pending_fft_table and last_fft is not None and not has_later_unmix:
+                if substage_cb:
+                    substage_cb(f"[{idx + 1}/{total}] Single-cell aggregation", 0)
                 df_cells = build_single_cell_table_from_fft(
                     last_fft, cur_masks, carrier_channel=last_fft_car, spatial_weight=last_fft_sw
                 )
@@ -888,6 +918,8 @@ def execute_workflow_on_workspace_data(
 
         # ---- 5. DUAL-PHASE UNMIX ----
         elif stype == "dual_phase_unmix":
+            if substage_cb:
+                substage_cb(f"[{idx + 1}/{total}] 2x2 Dual-Phase unmix", 0)
             if last_fft is None or "lock_in_x" not in last_fft or "lock_in_y" not in last_fft:
                 raise ValueError("Stage `dual_phase_unmix` requires a preceding `fft` stage with `lock_in = true`.")
             if cur_masks is not None:
@@ -953,6 +985,8 @@ def execute_workflow_on_workspace_data(
 
         # ---- 6. STFT ----
         elif stype == "stft":
+            if substage_cb:
+                substage_cb(f"[{idx + 1}/{total}] Computing Dynamic STFT", 0)
             img4 = normalize_dims(work_t, 1, z_policy="max")
             car_ch = min(max(0, int(p.get("carrier_channel", 0))), max(0, int(img4.shape[1]) - 1))
             n_fft = int(p.get("n_fft", min(128, max(16, T_len // 2))))
@@ -1025,6 +1059,9 @@ def execute_workflow_on_workspace_data(
 
         else:
             skipped_notes.append(f"Skipped CLI-only / unsupported GUI stage `{sname}` (`type = {stype}`).")
+
+        if progress_cb:
+            progress_cb(idx + 1, max(1, total), f"Finished {idx + 1}/{total}: {sname}")
 
     if progress_cb:
         progress_cb(max(1, total), max(1, total), "Workflow replay complete!")

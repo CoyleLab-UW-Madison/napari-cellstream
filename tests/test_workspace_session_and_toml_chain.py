@@ -812,8 +812,58 @@ seat_2_offset_deg = 0.0
         _await(app, lambda: "masks" in ws_c_dict and "tables" in ws_c_dict and "fft_cells" in ws_c_dict["tables"], timeout_s=45.0)
         assert int(np.sum(np.unique(ws_c_dict["masks"]) > 0)) >= 1
         assert len(ws_c_dict["tables"]["fft_cells"]) >= 1
+        _await(app, lambda: sw.apply_workflow_button.text() == "Load / Apply .toml", timeout_s=5.0)
+        assert sw.apply_workflow_button.menu() is sw.apply_workflow_menu
+        assert "Applied workflow:" in sw.status_label.text()
     finally:
         if sw.cell_explorer is not None:
             sw.cell_explorer.close()
         sw.close()
+        app.processEvents()
+
+
+def test_workflow_nested_progress_indeterminate_and_cancel():
+    """Verify nested Napari progress bars support indeterminate pulse (total=0), determinate ETA, and native Cancel."""
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+
+    class _AbortBox:
+        _abort_flag = False
+
+    box = _AbortBox()
+    cancelled = []
+    p_parent, em_parent, _ = tools_mod._setup_progress(
+        box, "Workflow (0/3)", cancel_cb=lambda: cancelled.append(True)
+    )
+    p_child, em_child, MockTqdm = tools_mod._setup_progress(
+        box, "Preparing movie", nest_under=p_parent
+    )
+    try:
+        assert p_child.nest_under is p_parent
+        seen_totals = []
+        seen_etas = []
+        p_child.events.total.connect(lambda e: seen_totals.append(e.value))
+        p_child.events.eta.connect(lambda e: seen_etas.append(e.value))
+
+        # 1. Indeterminate busy pulse when total=0
+        em_child.stage_signal.emit("[1/3] FM auto-segmentation", 0)
+        app.processEvents()
+        assert seen_totals[-1] == 0
+        assert seen_etas[-1] == "working..."
+
+        # 2. Smooth transition to determinate batched ETA via MockTqdm
+        for _ in MockTqdm(range(4), desc="[2/3] Vocoder batches"):
+            pass
+        app.processEvents()
+        assert seen_totals[-1] == 4
+        assert "4/4" in seen_etas[-1] and "100%" in seen_etas[-1]
+
+        # 3. Native Napari cancelable_progress cancel triggers callback
+        if hasattr(p_parent, "cancel"):
+            p_parent.cancel()
+            assert cancelled == [True]
+    finally:
+        p_child.close()
+        p_parent.close()
         app.processEvents()

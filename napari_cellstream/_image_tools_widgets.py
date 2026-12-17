@@ -174,18 +174,48 @@ class ProgressEmitter(QObject):
     desc_signal = Signal(str)
 
 
-def _setup_progress(widget_obj, description="Processing..."):
-    pbar = progress(total=1)
+def _setup_progress(widget_obj, description="Processing...", nest_under=None, cancel_cb=None):
+    pbar = None
+    if cancel_cb is not None:
+        try:
+            from napari.utils.progress import cancelable_progress
+
+            class _CallbackCancelProgress(cancelable_progress):
+                def cancel(self_prog) -> None:
+                    super().cancel()
+                    try:
+                        cancel_cb()
+                    except Exception:
+                        pass
+
+            pbar = _CallbackCancelProgress(total=1, desc=description, nest_under=nest_under)
+        except Exception:
+            pbar = None
+    if pbar is None:
+        try:
+            pbar = progress(total=1, desc=description, nest_under=nest_under)
+        except TypeError:
+            pbar = progress(total=1)
     emitter = ProgressEmitter()
     state = {"desc": description, "total": 1, "done": 0, "t0": time.perf_counter()}
 
     def _apply_stage(desc: str, total_val: int):
-        tot = max(1, int(total_val))
+        raw_tot = int(total_val)
         state["desc"] = str(desc)
-        state["total"] = tot
         state["done"] = 0
         state["t0"] = time.perf_counter()
         pbar.n = 0
+        if raw_tot <= 0:
+            # Indeterminate pulsing mode (QProgressBar.setRange(0, 0))
+            state["total"] = 0
+            pbar._total = 0
+            pbar.events.description(value=state["desc"])
+            pbar.events.total(value=0)
+            pbar.events.value(value=0)
+            pbar.events.eta(value="working...")
+            return
+        tot = max(1, raw_tot)
+        state["total"] = tot
         pbar._total = tot
         pbar.events.description(value=state["desc"])
         pbar.events.total(value=tot)
@@ -201,6 +231,8 @@ def _setup_progress(widget_obj, description="Processing..."):
 
     def advance(delta: int):
         tot = state["total"]
+        if tot <= 0:
+            return
         done = min(tot, state["done"] + max(0, int(delta)))
         state["done"] = done
         left = max(0, tot - done)
@@ -233,7 +265,7 @@ def _setup_progress(widget_obj, description="Processing..."):
 
             self.n = 0
             stage_desc = str(desc) if desc else state["desc"]
-            emitter.stage_signal.emit(stage_desc, max(1, int(self.total)))
+            emitter.stage_signal.emit(stage_desc, max(0, int(self.total)))
 
         def update(self, n=1):
             if getattr(widget_obj, '_abort_flag', False):

@@ -1866,18 +1866,29 @@ class SpectralWidget(QWidget):
     def _show_activity_dock(self):
         restore_funcs = []
         try:
-            # Modern napari (>=0.4.16)
+            # Older dockActivity layout
             if hasattr(self.viewer.window, '_qt_viewer') and hasattr(self.viewer.window._qt_viewer, 'dockActivity'):
                 dock = self.viewer.window._qt_viewer.dockActivity
                 if not dock.isVisible():
                     dock.show()
+                    dock.raise_()
                     restore_funcs.append(lambda: dock.setVisible(False))
-            # Older napari
+            # Napari QtActivityDialog overlay (0.4.18 – 0.7+)
             elif hasattr(self.viewer.window, '_qt_window') and hasattr(self.viewer.window._qt_window, '_activity_dialog'):
-                dialog = self.viewer.window._qt_window._activity_dialog
-                if not dialog.isVisible():
-                    dialog.setVisible(True)
-                    restore_funcs.append(lambda: dialog.setVisible(False))
+                qwin = self.viewer.window._qt_window
+                dialog = qwin._activity_dialog
+                status_bar = getattr(qwin, '_status_bar', None)
+                was_visible = bool(dialog.isVisible())
+                if not was_visible:
+                    if status_bar is not None and hasattr(status_bar, '_toggle_activity_dock'):
+                        status_bar._toggle_activity_dock(True)
+                        restore_funcs.append(lambda: status_bar._toggle_activity_dock(False))
+                    else:
+                        dialog.show()
+                        restore_funcs.append(lambda: dialog.hide())
+                if hasattr(dialog, 'move_to_bottom_right'):
+                    dialog.move_to_bottom_right()
+                dialog.raise_()
         except Exception as e:
             logger.debug(f"Could not show activity dock: {e}")
 
@@ -4826,23 +4837,148 @@ class SpectralWidget(QWidget):
             open_explorer = bool(cb_open_exp.isChecked())
 
         parsed = parse_workflow_toml(str(toml_text))
+        n_stages = max(1, len(parsed["stages"]))
+        wf_title = str(source_label or "Workflow")
+        from ._image_tools_widgets import _setup_progress
+
+        class _WfAbortBox:
+            _abort_flag = False
+
+        abort_box = _WfAbortBox()
+        cancel_holder = {"fn": None}
+
+        def _invoke_cancel():
+            fn = cancel_holder.get("fn")
+            if fn is not None:
+                fn()
+            else:
+                abort_box._abort_flag = True
+
+        pbar_overall, em_overall, _ = _setup_progress(
+            abort_box,
+            f"Workflow (0/{n_stages})",
+            cancel_cb=_invoke_cancel,
+        )
+        pbar_sub, em_sub, MockTqdm = _setup_progress(
+            abort_box,
+            "Preparing movie",
+            nest_under=pbar_overall,
+        )
+        em_overall.stage_signal.emit(f"Workflow (0/{n_stages})", n_stages)
+        em_sub.stage_signal.emit("Preparing movie", 0)
+
+        # Keep the inline status bar synchronized on the Qt main thread as stages & sub-steps run
+        em_overall.desc_signal.connect(lambda d: self.status_label.setText(f"{wf_title} • {d}"))
+        em_sub.stage_signal.connect(lambda d, _t: self.status_label.setText(f"{wf_title} • {d}"))
+
         restore_dock = self._show_activity_dock()
-        self.status_label.setText(f"Applying workflow ({len(parsed['stages'])} stages) -> {ws_item.text(0)}...")
+        self.status_label.setText(f"Workflow ({wf_title}): starting {n_stages} stage(s)...")
+
+        stage_ctx = {"prefix": f"[0/{n_stages}]"}
+        overall_done = {"n": 0}
 
         @thread_worker
         def _replay_worker():
-            def _prog(done: int, tot: int, msg: str):
-                logger.info(msg)
+            import cellstream.fft.utils as fft_utils
+            import cellstream.spectral as cs_spec
+            import cellstream.stft.utils as stft_utils
 
-            return execute_workflow_on_workspace_data(
-                raw_movie=raw_movie,
-                acq_meta=ws_acq,
-                existing_masks=existing_masks,
-                parsed=parsed,
-                progress_cb=_prog,
-            )
+            orig_fft_tqdm = getattr(fft_utils, "tqdm", None)
+            orig_spec_tqdm = getattr(cs_spec, "tqdm", None)
+            orig_stft_tqdm = getattr(stft_utils, "tqdm", None)
+
+            def _wrapped_tqdm(iterable=None, total=None, desc=None, **kwargs):
+                lbl = f"{stage_ctx['prefix']} {desc}" if desc else f"{stage_ctx['prefix']} Computing batches"
+                return MockTqdm(iterable=iterable, total=total, desc=lbl, **kwargs)
+
+            fft_utils.tqdm = _wrapped_tqdm
+            cs_spec.tqdm = _wrapped_tqdm
+            stft_utils.tqdm = _wrapped_tqdm
+
+            read_state = {"init": False, "last": 0}
+
+            def _read_prog(done: int, total: int):
+                if abort_box._abort_flag:
+                    raise RuntimeError("Workflow replay cancelled by user.")
+                if not read_state["init"]:
+                    em_sub.stage_signal.emit("Reading movie frames", max(1, int(total)))
+                    read_state["init"] = True
+                delta = max(0, int(done) - read_state["last"])
+                read_state["last"] = int(done)
+                if delta > 0:
+                    em_sub.update_signal.emit(delta)
+
+            def _stage_prog(done: int, tot: int, msg: str):
+                cur_n = min(int(tot), max(0, int(done)))
+                stage_ctx["prefix"] = f"[{min(cur_n + 1, int(tot))}/{int(tot)}]"
+                em_overall.desc_signal.emit(str(msg))
+                delta = cur_n - overall_done["n"]
+                if delta > 0:
+                    em_overall.update_signal.emit(delta)
+                    overall_done["n"] = cur_n
+
+            def _substage_prog(desc: str, tot: int):
+                em_sub.stage_signal.emit(str(desc), int(tot))
+
+            try:
+                return execute_workflow_on_workspace_data(
+                    raw_movie=raw_movie,
+                    acq_meta=ws_acq,
+                    existing_masks=existing_masks,
+                    parsed=parsed,
+                    progress_cb=_stage_prog,
+                    read_progress_cb=_read_prog,
+                    substage_cb=_substage_prog,
+                    abort_check=lambda: bool(abort_box._abort_flag),
+                )
+            finally:
+                if orig_fft_tqdm is not None:
+                    fft_utils.tqdm = orig_fft_tqdm
+                if orig_spec_tqdm is not None:
+                    cs_spec.tqdm = orig_spec_tqdm
+                if orig_stft_tqdm is not None:
+                    stft_utils.tqdm = orig_stft_tqdm
 
         worker = _replay_worker()
+
+        # Morph `Load / Apply .toml` into a live red `Cancel Workflow` button during execution
+        orig_btn_text = self.apply_workflow_button.text()
+        orig_btn_style = self.apply_workflow_button.styleSheet()
+
+        def _cancel_workflow():
+            if abort_box._abort_flag:
+                return
+            abort_box._abort_flag = True
+            self.apply_workflow_button.setText("Cancelling...")
+            self.apply_workflow_button.setEnabled(False)
+            self.status_label.setText(f"Cancelling workflow ({wf_title})...")
+            worker.quit()
+
+        cancel_holder["fn"] = _cancel_workflow
+
+        self.apply_workflow_button.setMenu(None)
+        self.apply_workflow_button.setText("Cancel Workflow")
+        self.apply_workflow_button.setStyleSheet("color: #ff6b6b; font-weight: 600;")
+        self.apply_workflow_button.clicked.connect(_cancel_workflow)
+
+        def _cleanup_workflow():
+            try:
+                self.apply_workflow_button.clicked.disconnect(_cancel_workflow)
+            except Exception:
+                pass
+            self.apply_workflow_button.setText(orig_btn_text)
+            self.apply_workflow_button.setStyleSheet(orig_btn_style)
+            self.apply_workflow_button.setMenu(self.apply_workflow_menu)
+            self.apply_workflow_button.setEnabled(True)
+            try:
+                pbar_sub.close()
+            except Exception:
+                pass
+            try:
+                pbar_overall.close()
+            except Exception:
+                pass
+            restore_dock()
 
         def _on_done(replay_out: dict) -> None:
             self._apply_workflow_replay_results(
@@ -4854,13 +4990,13 @@ class SpectralWidget(QWidget):
 
         def _on_err(exc: Exception) -> None:
             logger.error(f"Workflow replay failed: {exc}")
-            self.status_label.setText(f"Workflow replay failed: {exc}")
-            if show_dialog:
+            self.status_label.setText(f"Workflow replay stopped: {exc}")
+            if show_dialog and not abort_box._abort_flag:
                 QMessageBox.critical(self, "Workflow Replay Failed", f"Could not complete workflow replay:\n{exc}")
 
         worker.returned.connect(_on_done)
         worker.errored.connect(_on_err)
-        worker.finished.connect(restore_dock)
+        worker.finished.connect(_cleanup_workflow)
         worker.start()
         return worker
 
