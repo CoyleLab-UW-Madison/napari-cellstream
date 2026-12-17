@@ -520,6 +520,29 @@ def save_workspace_to_zarr(
             else:
                 _write_arr(grp, str(k), v)
 
+    # If saving a compact Zarr (omitting raw_timeseries) and masks + movie exist without precomputed cell_traces,
+    # staple the compact 4-mode Pixel Inspector trace bank automatically so offline inspection works instantly!
+    if (not include_raw_timeseries) and ("cell_traces" not in ws) and ("masks" in ws):
+        ts_cand = ws.get("processed") if ws.get("processed") is not None else ws.get("raw_timeseries")
+        if ts_cand is not None and not getattr(ts_cand, "is_lazy", False):
+            try:
+                from cellstream.spectral import extract_cell_inspector_trace_bank
+
+                car_c = 0
+                for st in reversed(ws.get("_pipeline_log") or []):
+                    if isinstance(st, dict) and st.get("type") in ("fft", "segment_domains"):
+                        sp = st.get("params") or {}
+                        if sp.get("carrier_channel") is not None or sp.get("carrier_index") is not None:
+                            car_c = int(sp.get("carrier_channel", sp.get("carrier_index", 0)))
+                            break
+                dt_v = (attrs.get("acquisition") or {}).get("dt_s")
+                tb = extract_cell_inspector_trace_bank(ts_cand, ws["masks"], carrier_channel=car_c, dt_s=dt_v)
+                if tb and "cell_ids" in tb:
+                    ct_g = root.require_group("cell_traces")
+                    _write_nested(ct_g, tb, is_spectral=False)
+            except Exception:
+                pass
+
     for key, val in ws.items():
         if key in ("_attrs", "_pipeline_log"):
             continue

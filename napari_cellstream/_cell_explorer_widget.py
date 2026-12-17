@@ -911,6 +911,13 @@ class CellExplorerWidget(QWidget):
         self.source_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         top_bar.addWidget(self.source_label, 1)
 
+        self.load_video_btn = QPushButton("Load Video")
+        self.load_video_btn.setToolTip("Zero-copy stream the linked raw movie (.nd2 / .tif) onto the Napari canvas (or locate it if moved)")
+        self.load_video_btn.setStyleSheet("QPushButton { color: #79c0ff; font-weight: 600; }")
+        self.load_video_btn.clicked.connect(self._on_load_linked_video_clicked)
+        self.load_video_btn.setVisible(False)
+        top_bar.addWidget(self.load_video_btn, 0)
+
         self.dock_btn = QPushButton("Dock")
         self.dock_btn.setToolTip("Dock or float this explorer inside the Napari viewer window")
         self.dock_btn.clicked.connect(self.toggle_napari_dock)
@@ -1430,9 +1437,52 @@ class CellExplorerWidget(QWidget):
         self.hide_sd_check.blockSignals(False)
 
         self._rebuild_column_combos(pick_smart_defaults=True)
+        self._update_load_video_button()
         self._update_gate_status_label()
         self.update_plot()
         self.update_histogram()
+
+    def _resolve_linked_video_path(self) -> Optional[str]:
+        if not isinstance(self.root_data, dict):
+            return None
+        spec_a = self._resolve_workspace_spectral_attrs()
+        raw_p = str(
+            spec_a.get("source_path")
+            or ((spec_a.get("acquisition") or {}).get("source_path") if isinstance(spec_a.get("acquisition"), dict) else "")
+            or ""
+        ).strip()
+        if not raw_p or raw_p.lower().rstrip("/\\").endswith(".zarr"):
+            return None
+        return raw_p
+
+    def _update_load_video_button(self) -> None:
+        if not hasattr(self, "load_video_btn"):
+            return
+        if self.spectral_widget is None or not hasattr(self.spectral_widget, "load_linked_raw_video_for_workspace"):
+            self.load_video_btn.setVisible(False)
+            return
+        src_p = self._resolve_linked_video_path()
+        has_live_layer = self._match_workspace_timeseries_layer() is not None
+        if src_p and not has_live_layer:
+            fname = os.path.basename(src_p)
+            exists_hint = "on disk" if os.path.isfile(src_p) else "not found at saved path — click to locate"
+            self.load_video_btn.setVisible(True)
+            self.load_video_btn.setToolTip(
+                f"Stream linked raw video onto Napari canvas (zero-copy LazyStream):\n{src_p}\nStatus: {exists_hint}"
+            )
+            self.load_video_btn.setText("Load Video" if os.path.isfile(src_p) else "Locate Video")
+        else:
+            self.load_video_btn.setVisible(False)
+
+    def _on_load_linked_video_clicked(self) -> None:
+        if self.spectral_widget is None or not hasattr(self.spectral_widget, "load_linked_raw_video_for_workspace"):
+            return
+        lyr = self.spectral_widget.load_linked_raw_video_for_workspace(ws_dict=self.root_data, show_dialog=True)
+        if lyr is not None:
+            self._timeseries_layer = lyr
+            self._update_load_video_button()
+            if self.selected_cell_id is not None and self.sync_inspector_check.isChecked():
+                self._on_inspector_mode_changed()
 
     def _match_workspace_timeseries_layer(self) -> Optional[Any]:
         """Match an existing Napari movie Image layer belonging specifically to `self.root_data`."""
@@ -1546,6 +1596,7 @@ class CellExplorerWidget(QWidget):
                 if movie_cands:
                     self._timeseries_layer = movie_cands[-1]
                 elif not existing_images:
+                    bg_added = False
                     for img_key in ("structural", "z_score"):
                         if img_key in self.root_data:
                             arr = _to_numpy(self.root_data[img_key])
@@ -1556,7 +1607,26 @@ class CellExplorerWidget(QWidget):
                                     if sc is not None:
                                         kw["scale"] = sc
                                 self._timeseries_layer = self.viewer.add_image(arr, **kw)
+                                bg_added = True
                                 break
+                    if not bg_added and isinstance(self.root_data.get("fft"), dict):
+                        fft_d = self.root_data["fft"]
+                        ml_arr = None
+                        for fk in ("processed", "raw_timeseries"):
+                            if isinstance(fft_d.get(fk), dict) and "mean_levels" in fft_d[fk]:
+                                ml_arr = _to_numpy(fft_d[fk]["mean_levels"])
+                                break
+                        if ml_arr is None and "mean_levels" in fft_d:
+                            ml_arr = _to_numpy(fft_d["mean_levels"])
+                        if ml_arr is not None and ml_arr.ndim >= 2:
+                            if ml_arr.ndim == 4 and ml_arr.shape[0] == 1:
+                                ml_arr = ml_arr[0]
+                            kw = {"name": f"{self.root_name}_mean_levels", "metadata": dict(layer_meta)}
+                            if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
+                                sc = self.spectral_widget._resolve_napari_scale(ml_arr, acq)
+                                if sc is not None:
+                                    kw["scale"] = sc
+                            self.viewer.add_image(ml_arr, **kw)
 
         # 2. Bind specifically to THIS Workspace's `masks` Labels layer (match by identity or exact label content!)
         mask_raw = None
@@ -2510,6 +2580,52 @@ class CellExplorerWidget(QWidget):
                 car_ch = 0
         return int(np.clip(car_ch, 0, max(0, int(n_channels) - 1)))
 
+    def _lookup_precomputed_cell_trace(self, cell_id: int, mode: str) -> Optional[Dict[str, Any]]:
+        """Instant O(1) lookup from pre-stapled `root_data['cell_traces']` (works offline on compact `.zarr`s!)."""
+        if not isinstance(self.root_data, dict):
+            return None
+        ct = self.root_data.get("cell_traces")
+        if not isinstance(ct, dict) or "cell_ids" not in ct:
+            return None
+
+        mode_low = str(mode).strip().lower()
+        if mode_low.startswith("peak"):
+            tkey, mode_short, slug = "peak_px", "Peak px", "peak_px"
+        elif mode_low.startswith("pole"):
+            tkey, mode_short, slug = "pole_ab", "Pole A-B", "pole_ab"
+        elif mode_low.startswith("cell mean"):
+            tkey, mode_short, slug = "cell_mean", "Cell Mean", "cell_mean"
+        else:
+            tkey, mode_short, slug = "phase_aligned", "Phase-Aligned", "phase_aligned"
+
+        arr = ct.get(tkey)
+        if arr is None:
+            return None
+
+        cache_key = id(ct)
+        if getattr(self, "_cell_traces_cache_id", None) != cache_key:
+            cids = np.asarray(ct["cell_ids"]).reshape(-1).astype(np.int64)
+            self._cell_traces_id_map = {int(c): i for i, c in enumerate(cids.tolist())}
+            self._cell_traces_cache_id = cache_key
+
+        row_i = self._cell_traces_id_map.get(int(cell_id))
+        if row_i is None:
+            return None
+        try:
+            traces_tc = np.asarray(arr[row_i], dtype=np.float64)
+        except Exception:
+            return None
+        if traces_tc.ndim == 1:
+            traces_tc = traces_tc[:, None]
+        if traces_tc.ndim != 2 or traces_tc.shape[0] < 2:
+            return None
+        return {
+            "traces_tc": traces_tc,
+            "mode_short": mode_short,
+            "save_slug": slug,
+            "ct_attrs": ct.get("_attrs") if isinstance(ct.get("_attrs"), dict) else {},
+        }
+
     def _sync_pixel_inspector_for_cell(
         self,
         cell_id: int,
@@ -2520,6 +2636,40 @@ class CellExplorerWidget(QWidget):
         """Populate `SpectralWidget`'s Inspector according to the active cell trace sync mode."""
         if self.spectral_widget is None:
             return
+        mode = self.inspector_mode_combo.currentText() if hasattr(self, "inspector_mode_combo") else "Peak Carrier px"
+
+        # Fast-path: instant (<2 ms) rendering from pre-stapled `cell_traces` bank in compact `.zarr`s
+        # (works seamlessly across Peak px / Phase-Aligned / Pole A-B / Cell Mean without loading raw video!)
+        if hasattr(self.spectral_widget, "plot_timeseries_traces"):
+            pre = self._lookup_precomputed_cell_trace(int(cell_id), mode)
+            if pre is not None:
+                spec_attrs = self._resolve_workspace_spectral_attrs()
+                acq_meta = dict(spec_attrs.get("acquisition") or {}) if isinstance(spec_attrs.get("acquisition"), dict) else {}
+                ct_attrs = pre.get("ct_attrs") or {}
+                if not acq_meta.get("dt_s") and ct_attrs.get("dt_s"):
+                    acq_meta["dt_s"] = float(ct_attrs["dt_s"])
+                    acq_meta["fs_hz"] = 1.0 / float(ct_attrs["dt_s"])
+                traces_tc = pre["traces_tc"]
+                C_out = int(traces_tc.shape[1])
+                ch_names = list(acq_meta.get("channel_names") or [])
+                mode_short = str(pre["mode_short"])
+                titles, clean_names = [], []
+                for ci in range(C_out):
+                    cn = str(ch_names[ci]).strip() if (ci < len(ch_names) and str(ch_names[ci]).strip()) else f"Ch {ci}"
+                    clean_names.append(cn)
+                    titles.append(f"{cn} • Cell {int(cell_id)} ({mode_short})")
+                ts_layer_opt = self._resolve_timeseries_layer()
+                self.spectral_widget.plot_timeseries_traces(
+                    traces_tc,
+                    acq_meta=acq_meta,
+                    channel_titles=titles,
+                    save_stem=f"cell_{int(cell_id)}_{pre['save_slug']}",
+                    channel_names=clean_names,
+                    layer=ts_layer_opt,
+                    is_custom_trace=True,
+                )
+                return
+
         ts_layer = self._resolve_timeseries_layer()
         raw_d = getattr(ts_layer, "data", None) if ts_layer is not None else None
         if raw_d is None and isinstance(self.root_data, dict):
@@ -2561,7 +2711,6 @@ class CellExplorerWidget(QWidget):
                         mask_2d = collapse_mask_to_2d(cand)
                         break
 
-        mode = self.inspector_mode_combo.currentText() if hasattr(self, "inspector_mode_combo") else "Peak Carrier px"
         use_cell_trace = (mode != "Peak Carrier px") and (mask_2d is not None) and hasattr(self.spectral_widget, "plot_timeseries_traces")
 
         if use_cell_trace:

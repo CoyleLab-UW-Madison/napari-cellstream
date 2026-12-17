@@ -1103,6 +1103,35 @@ class SpectralWidget(QWidget):
         if layer is not None:
             self._layer_to_ws_id[id(layer)] = ws_id
 
+        # If this is a compact Zarr Workspace (raw_timeseries pruned/absent) with a linked original movie,
+        # expose a crisp `raw_timeseries (linked)` row that double-clicks to zero-copy lazy-stream the video!
+        src_str = str(source_path or "").strip()
+        is_linked_movie = (
+            "raw_timeseries" not in ws_dict
+            and src_str
+            and not src_str.lower().rstrip("/\\").endswith(".zarr")
+        )
+        if is_linked_movie:
+            link_item = QTreeWidgetItem(ws_item)
+            link_item.setText(0, "raw_timeseries (linked)")
+            link_fname = os.path.basename(os.path.normpath(src_str))
+            link_exists = os.path.isfile(src_str)
+            link_item.setText(
+                1,
+                f"Double-click to stream: {link_fname}" if link_exists else f"Double-click to locate: {link_fname}",
+            )
+            link_tip = (
+                f"Linked raw movie (omitted from compact Zarr to save disk):\n{src_str}\n\n"
+                "Double-click to zero-copy stream into Napari (or locate if moved)."
+            )
+            link_item.setToolTip(0, link_tip)
+            link_item.setToolTip(1, link_tip)
+            self.results_dict[id(link_item)] = {
+                "_linked_raw_video": True,
+                "source_path": src_str,
+                "ws_id": ws_id,
+            }
+
         # Populate initial children cleanly (skip _attrs / _pipeline_log clutter at top level)
         for k, v in ws_dict.items():
             if k in ("_attrs", "_pipeline_log"):
@@ -4172,6 +4201,16 @@ class SpectralWidget(QWidget):
         if data is None or val is None:
             return
 
+        # Load linked raw movie on demand when double-clicking `raw_timeseries (linked)` inside a compact Zarr Workspace
+        if isinstance(val, dict) and val.get("_linked_raw_video"):
+            self.load_linked_raw_video_for_workspace(
+                ws_item=root_item,
+                ws_dict=data if isinstance(data, dict) else None,
+                linked_item=item,
+                show_dialog=True,
+            )
+            return
+
         # Open Single-Cell Scatter & Gating Explorer when double-clicking a DataFrame
         if isinstance(val, pd.DataFrame):
             self.open_cell_explorer(
@@ -5132,6 +5171,114 @@ class SpectralWidget(QWidget):
                 root_name=ws_item.text(0),
                 table_key=last_tbl_key,
             )
+
+    def load_linked_raw_video_for_workspace(
+        self,
+        ws_item: Optional[QTreeWidgetItem] = None,
+        ws_dict: Optional[dict] = None,
+        linked_item: Optional[QTreeWidgetItem] = None,
+        file_path: Optional[str] = None,
+        show_dialog: bool = True,
+    ):
+        """Zero-copy lazy-stream the linked original raw movie (`.nd2`/`.tif`) for a compact `.zarr` Workspace."""
+        from cellstream.io import LazyMovieStream
+
+        # Resolve (ws_item, ws_dict) cleanly from whichever handle was provided
+        if ws_dict is None and ws_item is not None:
+            cand = self.results_dict.get(id(ws_item))
+            if isinstance(cand, dict):
+                ws_dict = cand
+        if ws_item is None and ws_dict is not None:
+            for it in self._workspace_items.values():
+                if self.results_dict.get(id(it)) is ws_dict:
+                    ws_item = it
+                    break
+        if ws_dict is None:
+            ws_item, ws_dict = self._resolve_active_workspace()
+        if not isinstance(ws_dict, dict):
+            return None
+
+        attrs = ws_dict.get("_attrs") if isinstance(ws_dict.get("_attrs"), dict) else {}
+        acq = dict(attrs.get("acquisition") or {}) if isinstance(attrs.get("acquisition"), dict) else {}
+
+        src_p = str(
+            file_path
+            or ((self.results_dict.get(id(linked_item)) or {}).get("source_path") if linked_item is not None else "")
+            or attrs.get("source_path")
+            or acq.get("source_path")
+            or ""
+        ).strip()
+
+        if not src_p or not os.path.isfile(src_p):
+            if not show_dialog:
+                return None
+            hint_dir = os.path.dirname(src_p) if (src_p and os.path.isdir(os.path.dirname(src_p))) else ""
+            picked, _ = QFileDialog.getOpenFileName(
+                self,
+                f"Locate Linked Raw Video ({os.path.basename(src_p) or 'movie'})",
+                hint_dir,
+                "Microscopy Movies (*.nd2 *.tif *.tiff *.ome.tif *.ome.tiff *.lif *.czi);;All Files (*)",
+            )
+            if not picked:
+                return None
+            src_p = str(picked)
+
+        try:
+            lazy_stream = LazyMovieStream(src_p)
+            stream_acq = dict(acq)
+            if hasattr(lazy_stream, "metadata") and isinstance(lazy_stream.metadata, dict):
+                for mk, mv in lazy_stream.metadata.items():
+                    stream_acq.setdefault(mk, mv)
+            elif hasattr(lazy_stream, "metadata") and hasattr(lazy_stream.metadata, "to_dict"):
+                for mk, mv in lazy_stream.metadata.to_dict().items():
+                    stream_acq.setdefault(mk, mv)
+            stream_acq["source_path"] = src_p
+
+            stem = os.path.splitext(os.path.basename(os.path.normpath(src_p)))[0]
+            l_meta = {"acquisition": stream_acq, "source_path": src_p, "is_lazy_stream": True}
+            l_kw: dict = {"name": f"{stem} (Lazy)", "metadata": l_meta}
+            scale = self._resolve_napari_scale(lazy_stream, stream_acq)
+            if scale is not None:
+                l_kw["scale"] = scale
+
+            lyr = self.viewer.add_image(lazy_stream, **l_kw)
+            ws_dict["raw_timeseries"] = lazy_stream
+            attrs["source_path"] = src_p
+            attrs["acquisition"] = stream_acq
+            ws_dict["_attrs"] = attrs
+            ws_id = attrs.get("workspace_id")
+            if ws_id:
+                self._layer_to_ws_id[id(lyr)] = ws_id
+
+            # Update the `raw_timeseries (linked)` tree row in-place (or insert if called from Cell Explorer)
+            if linked_item is None and ws_item is not None:
+                for i in range(ws_item.childCount()):
+                    ch = ws_item.child(i)
+                    ch_val = self.results_dict.get(id(ch))
+                    if ch.text(0).startswith("raw_timeseries") or (isinstance(ch_val, dict) and ch_val.get("_linked_raw_video")):
+                        linked_item = ch
+                        break
+            if linked_item is not None:
+                linked_item.setText(0, "raw_timeseries")
+                shp = "x".join(map(str, lazy_stream.shape))
+                linked_item.setText(1, f"LazyStream [{shp}] ({lazy_stream.dtype})")
+                linked_item.setToolTip(0, f"Zero-copy LazyMovieStream:\n{src_p}")
+                linked_item.setToolTip(1, f"Zero-copy LazyMovieStream:\n{src_p}")
+                self.results_dict[id(linked_item)] = lazy_stream
+
+            if self.cell_explorer is not None and self.cell_explorer.root_data is ws_dict:
+                self.cell_explorer._timeseries_layer = lyr
+                self.cell_explorer._update_load_video_button()
+
+            self.status_label.setText(f"Linked raw movie loaded (zero-copy stream): {os.path.basename(src_p)}")
+            return lyr
+        except Exception as exc:
+            logger.error(f"Could not load linked raw movie '{src_p}': {exc}")
+            if show_dialog:
+                from qtpy.QtWidgets import QMessageBox
+
+                QMessageBox.critical(self, "Could Not Load Linked Video", f"Failed to stream '{src_p}':\n{exc}")
+            return None
 
     def load_result_from_zarr(self, dir_path: Optional[str] = None, show_dialog: bool = True):
         """Load a saved Zarr store directory (and any companion single-cell tables) into Results History."""

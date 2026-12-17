@@ -871,3 +871,130 @@ def test_workflow_nested_progress_indeterminate_and_cancel():
         p_child.close()
         p_parent.close()
         app.processEvents()
+
+
+def test_compact_zarr_offline_cell_traces_and_linked_video_loading(tmp_path):
+    """Compact `.zarr` stores work 100% offline across all 4 Inspector modes via stapled `cell_traces` AND double-click to stream linked raw video on demand."""
+    import shutil
+    import cellstream as cs
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    img_p, _msk_p, _ = _write_synthetic_3ch_tif_and_mask(tmp_path, T=64, H=24, W=24)
+    out_dir = tmp_path / "compact_out"
+    toml_p = tmp_path / "compact_pipe.toml"
+    toml_p.write_text(
+        f"""
+[defaults]
+output = "{out_dir}"
+output_mode = "compact"
+carrier_channel = 0
+use_gpu = false
+
+[[jobs]]
+name = "ingest_movie"
+type = "ingest"
+images = "{img_p}"
+z_policy = "max"
+
+[[jobs]]
+name = "fft_vocoder"
+type = "fft"
+process_full_field = true
+save_full_spectra = false
+save_cell_table = true
+min_freq_mhz = 20.0
+max_freq_mhz = 120.0
+detrend_degree = 1
+window = "hann"
+vocoder = true
+lock_in = true
+phase_mode = "dual_phase"
+spatial_weight = "carrier"
+
+[[jobs]]
+name = "fm_auto_segment"
+type = "segment_domains"
+segment_method = "isofreq"
+z_thresh = "auto"
+freq_cliff_mhz = "auto"
+min_area_px = "auto"
+fill_holes = true
+
+[[jobs]]
+name = "unmix_dual_phase"
+type = "dual_phase_unmix"
+source = "fft"
+readout_channel = 1
+seat_1_angle_deg = 0.0
+seat_2_source = "fixed"
+seat_2_angle_deg = -34.0
+""",
+        encoding="utf-8",
+    )
+    cs.run_pipeline(toml_p)
+    zp = out_dir / "demo_dual_phase.zarr"
+    assert zp.exists()
+
+    # Temporarily move the original raw TIFF away to prove 100% offline inspection works from stapled `cell_traces`!
+    stashed_img = tmp_path / "stashed_raw.tif"
+    shutil.move(str(img_p), str(stashed_img))
+
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        root_item, ws_dict = sw.load_result_from_zarr(str(zp), show_dialog=False)
+        app.processEvents()
+        assert root_item is not None and "cell_traces" in ws_dict
+        assert "raw_timeseries" not in ws_dict
+
+        # Verify `raw_timeseries (linked)` row is present right inside the loaded Workspace tree
+        linked_row = None
+        for i in range(root_item.childCount()):
+            ch = root_item.child(i)
+            if ch.text(0) == "raw_timeseries (linked)":
+                linked_row = ch
+                break
+        assert linked_row is not None
+        assert "locate:" in linked_row.text(1).lower()
+
+        # Open Cell Explorer -> automatically picks `fft_cells` (with seat_1_amp / seat_2_amp!), NOT bare `cells`!
+        ce = sw.open_selected_in_cell_explorer()
+        app.processEvents()
+        assert ce is not None
+        assert ce.x_combo.currentText() == "seat_1_amp"
+        assert ce.y_combo.currentText() == "seat_2_amp"
+        assert ce.load_video_btn.isHidden() is False
+        assert ce.load_video_btn.text() == "Locate Video"
+
+        # Click a cell and toggle ALL 4 Inspector modes with ZERO raw video on disk!
+        first_cid = int(ce.df["cell_id"].iloc[0])
+        for mode_name, expected_tag in [
+            ("Peak Carrier px", "Peak px"),
+            ("Phase-Aligned (Continuous)", "Phase-Aligned"),
+            ("Pole A-B (Carrier-Aligned)", "Pole A-B"),
+            ("Cell Mean", "Cell Mean"),
+        ]:
+            ce.inspector_mode_combo.setCurrentText(mode_name)
+            ce.select_cell(first_cid)
+            app.processEvents()
+            assert sw._last_custom_traces is not None
+            assert sw._last_custom_traces.shape == (64, 3)
+            assert f"Cell {first_cid} ({expected_tag})" in sw._last_custom_trace_meta["channel_titles"][0]
+
+        # Now restore the original TIFF and double-click `raw_timeseries (linked)` to lazy-stream it onto Napari!
+        shutil.move(str(stashed_img), str(img_p))
+        sw.on_tree_item_double_clicked(linked_row, 0)
+        app.processEvents()
+        assert "raw_timeseries" in ws_dict
+        assert getattr(ws_dict["raw_timeseries"], "is_lazy", False) is True
+        assert linked_row.text(0) == "raw_timeseries"
+        assert "LazyStream" in linked_row.text(1)
+        assert any("(Lazy)" in l.name for l in vm.layers)
+        assert ce.load_video_btn.isHidden() is True
+    finally:
+        if sw.cell_explorer is not None:
+            sw.cell_explorer.close()
+        sw.close()
+        app.processEvents()
