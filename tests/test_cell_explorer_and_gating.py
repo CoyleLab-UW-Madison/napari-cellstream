@@ -573,3 +573,110 @@ def test_1d_histogram_live_range_preview_and_chained_gating(tmp_path):
         assert ce.hist_panel.isVisible() is False
     finally:
         sw.close()
+
+
+def test_multi_workspace_mask_movie_and_inspector_mode_sync(tmp_path):
+    """Switching Cell Explorer across multiple Workspaces of identical FOV shape binds each Workspace's own masks, movie, and carrier channel."""
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    vm = ViewerModel()
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        T, H, W = 64, 24, 24
+        t = np.arange(T, dtype=np.float32)
+
+        # Workspace 1 (`fov_A`): 2 cells (IDs 1, 2), carrier on ch0
+        mov_a = np.full((T, 2, H, W), 100.0, dtype=np.float32)
+        masks_a = np.zeros((H, W), dtype=np.int32)
+        masks_a[2:10, 2:10] = 1
+        masks_a[12:20, 12:20] = 2
+        # Bipolar wave on ch0 inside cell 1
+        mov_a[:, 0, 2:6, 2:10] += 30.0 * np.cos(2.0 * np.pi * 0.05 * t)[:, None, None]
+        mov_a[:, 0, 6:10, 2:10] -= 30.0 * np.cos(2.0 * np.pi * 0.05 * t)[:, None, None]
+        mov_a[:, 1, 2:6, 2:10] += 15.0 * np.cos(2.0 * np.pi * 0.05 * t)[:, None, None]
+        mov_a[:, 1, 6:10, 2:10] -= 15.0 * np.cos(2.0 * np.pi * 0.05 * t)[:, None, None]
+
+        # Workspace 2 (`fov_B`): IDENTICAL (24, 24) FOV shape, 3 cells (IDs 1, 2, 3), carrier on ch1!
+        mov_b = np.full((T, 2, H, W), 200.0, dtype=np.float32)
+        masks_b = np.zeros((H, W), dtype=np.int32)
+        masks_b[1:7, 1:7] = 1
+        masks_b[8:14, 8:14] = 2
+        masks_b[15:23, 15:23] = 3
+        # Bipolar wave on ch1 (carrier) and ch0 (readout) inside cell 3 (doesn't exist in Workspace 1!)
+        mov_b[:, 1, 15:19, 15:23] += 40.0 * np.cos(2.0 * np.pi * 0.08 * t)[:, None, None]
+        mov_b[:, 1, 19:23, 15:23] -= 40.0 * np.cos(2.0 * np.pi * 0.08 * t)[:, None, None]
+        mov_b[:, 0, 15:19, 15:23] += 20.0 * np.cos(2.0 * np.pi * 0.08 * t)[:, None, None]
+        mov_b[:, 0, 19:23, 15:23] -= 20.0 * np.cos(2.0 * np.pi * 0.08 * t)[:, None, None]
+
+        lyr_mov_a = vm.add_image(mov_a, name="fov_A_movie", metadata={"acquisition": {"dt_s": 1.0, "channel_names": ["475", "555"]}})
+        lyr_msk_a = vm.add_labels(masks_a, name="fov_A_masks")
+        lyr_mov_b = vm.add_image(mov_b, name="fov_B_movie", metadata={"acquisition": {"dt_s": 1.0, "channel_names": ["475", "555"]}})
+        lyr_msk_b = vm.add_labels(masks_b, name="fov_B_masks")
+
+        ws_a = {
+            "_attrs": {"workspace_name": "fov_A", "acquisition": {"dt_s": 1.0, "channel_names": ["475", "555"]}},
+            "raw_timeseries": mov_a,
+            "masks": masks_a,
+            "fft": {"FFT_Vocoder_1": {"_attrs": {"carrier_index": 0, "min_freq_mhz": 20.0, "max_freq_mhz": 150.0}}},
+            "_pipeline_log": [{"type": "fft", "params": {"carrier_channel": 0}}],
+        }
+        ws_b = {
+            "_attrs": {"workspace_name": "fov_B", "acquisition": {"dt_s": 1.0, "channel_names": ["475", "555"]}},
+            "raw_timeseries": mov_b,
+            "masks": masks_b,
+            "fft": {"FFT_Vocoder_1": {"_attrs": {"carrier_index": 1, "min_freq_mhz": 20.0, "max_freq_mhz": 150.0}}},
+            "_pipeline_log": [{"type": "fft", "params": {"carrier_channel": 1}}],
+        }
+
+        df_a = pd.DataFrame({"cell_id": [1, 2], "x_val": [10.0, 20.0], "y_val": [5.0, 15.0], "area_px": [64, 64]})
+        df_b = pd.DataFrame({"cell_id": [1, 2, 3], "x_val": [1.0, 2.0, 30.0], "y_val": [1.0, 2.0, 40.0], "area_px": [36, 36, 64]})
+
+        # 1. Open Workspace 1 in Cell Explorer
+        ce = sw.open_cell_explorer(df=df_a, root_data=ws_a, root_name="Workspace: fov_A", table_key="fft_cells")
+        app.processEvents()
+        assert ce._masks_layer is lyr_msk_a
+        assert ce._timeseries_layer is lyr_mov_a
+        assert ce.masks_layer_combo.currentText() == "fov_A_masks"
+        assert ce._resolve_carrier_channel(2) == 0
+
+        # 2. Switch to Workspace 2 (same 24x24 shape!) -> MUST switch masks, movie, and carrier_channel=1!
+        ce = sw.open_cell_explorer(df=df_b, root_data=ws_b, root_name="Workspace: fov_B", table_key="fft_cells")
+        app.processEvents()
+        assert ce._masks_layer is lyr_msk_b
+        assert ce._timeseries_layer is lyr_mov_b
+        assert ce.masks_layer_combo.currentText() == "fov_B_masks"
+        assert ce._resolve_carrier_channel(2) == 1
+
+        # 3. Select cell 3 (only exists in Workspace 2!) in Peak Carrier px, then toggle to Phase-Aligned & Pole A-B!
+        ce.inspector_mode_combo.setCurrentText("Peak Carrier px")
+        ce.select_cell(3)
+        app.processEvents()
+        assert sw.last_layer is lyr_mov_b
+
+        ce.inspector_mode_combo.setCurrentText("Phase-Aligned (Continuous)")
+        app.processEvents()
+        assert sw._last_custom_traces is not None
+        assert "Cell 3 (Phase-Aligned)" in sw._last_custom_trace_meta["channel_titles"][0]
+        assert float(np.std(sw._last_custom_traces[:, 1])) > 10.0
+
+        ce.inspector_mode_combo.setCurrentText("Pole A-B (Carrier-Aligned)")
+        app.processEvents()
+        assert "Cell 3 (Pole A-B)" in sw._last_custom_trace_meta["channel_titles"][0]
+        assert float(np.std(sw._last_custom_traces[:, 1])) > 10.0
+
+        ce.inspector_mode_combo.setCurrentText("Cell Mean")
+        app.processEvents()
+        assert "Cell 3 (Cell Mean)" in sw._last_custom_trace_meta["channel_titles"][0]
+
+        # 4. Switch BACK to Workspace 1 -> MUST rebind Workspace 1's masks & movie (not stay stuck on Workspace 2!)
+        ce = sw.open_cell_explorer(df=df_a, root_data=ws_a, root_name="Workspace: fov_A", table_key="fft_cells")
+        app.processEvents()
+        assert ce._masks_layer is lyr_msk_a
+        assert ce._timeseries_layer is lyr_mov_a
+        assert ce.masks_layer_combo.currentText() == "fov_A_masks"
+        assert ce._resolve_carrier_channel(2) == 0
+    finally:
+        if sw.cell_explorer is not None:
+            sw.cell_explorer.close()
+        sw.close()

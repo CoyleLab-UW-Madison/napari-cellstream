@@ -1414,6 +1414,10 @@ class CellExplorerWidget(QWidget):
         self.source_label.setToolTip(src_txt)
 
         if auto_populate_canvas:
+            # Clear stale references from any previously inspected Workspace/FOV so we bind
+            # strictly to THIS dataset's companion movie and masks!
+            self._timeseries_layer = None
+            self._masks_layer = None
             self._ensure_companion_fov_layers()
         self._refresh_masks_layer_combo()
 
@@ -1430,8 +1434,73 @@ class CellExplorerWidget(QWidget):
         self.update_plot()
         self.update_histogram()
 
+    def _match_workspace_timeseries_layer(self) -> Optional[Any]:
+        """Match an existing Napari movie Image layer belonging specifically to `self.root_data`."""
+        from napari.layers import Image
+
+        if self.viewer is None:
+            return None
+        existing_images = [lyr for lyr in self.viewer.layers if isinstance(lyr, Image)]
+        movie_cands = [lyr for lyr in existing_images if _is_raw_movie_layer(lyr)]
+        if not movie_cands:
+            return None
+        if not isinstance(self.root_data, dict):
+            return movie_cands[-1]
+
+        root_attrs = self.root_data.get("_attrs") if isinstance(self.root_data.get("_attrs"), dict) else {}
+        root_src_path = str(root_attrs.get("source_path") or "").strip()
+        ws_stem = self.root_name.replace("Workspace:", "").strip()
+
+        # Priority 1: Match by exact object identity (`processed` preferred over `raw_timeseries`)
+        for img_key in ("processed", "raw_timeseries"):
+            src_obj = self.root_data.get(img_key)
+            if src_obj is None:
+                continue
+            for lyr in reversed(movie_cands):
+                if lyr.data is src_obj:
+                    return lyr
+
+        # Priority 2: Match non-lazy `processed` / `raw_timeseries` by exact shape + first-frame content
+        for img_key in ("processed", "raw_timeseries"):
+            src_obj = self.root_data.get(img_key)
+            if src_obj is None or getattr(src_obj, "is_lazy", False):
+                continue
+            src_arr = _to_numpy(src_obj)
+            if src_arr is None or src_arr.ndim < 3:
+                continue
+            for lyr in reversed(movie_cands):
+                if getattr(lyr.data, "is_lazy", False):
+                    continue
+                try:
+                    if tuple(lyr.data.shape) == tuple(src_arr.shape) and np.array_equal(lyr.data[0], src_arr[0]):
+                        return lyr
+                except Exception:
+                    continue
+
+        # Priority 3: Match `LazyMovieStream` or ingested movie by `source_path`
+        if root_src_path:
+            for lyr in reversed(movie_cands):
+                lmeta = getattr(lyr, "metadata", None) or {}
+                lpath = str(
+                    lmeta.get("source_path")
+                    or getattr(lyr.data, "source_path", "")
+                    or getattr(lyr.data, "_path", "")
+                    or getattr(lyr.data, "path", "")
+                    or ""
+                ).strip()
+                if lpath and lpath == root_src_path:
+                    return lyr
+
+        # Priority 4: Match by Workspace stem appearing in layer name
+        if ws_stem and ws_stem.lower() not in ("result", "workspace"):
+            for lyr in reversed(movie_cands):
+                if ws_stem in str(getattr(lyr, "name", "")):
+                    return lyr
+
+        return None
+
     def _ensure_companion_fov_layers(self) -> None:
-        """Ensure the companion `masks` Labels layer (and an Image layer if canvas is empty) exist in Napari."""
+        """Ensure the companion `masks` Labels layer and matching movie layer for THIS dataset exist in Napari."""
         from napari.layers import Image, Labels
 
         if self.viewer is None or not isinstance(self.root_data, dict):
@@ -1440,60 +1509,82 @@ class CellExplorerWidget(QWidget):
         attrs = self.root_data.get("_attrs") if isinstance(self.root_data.get("_attrs"), dict) else {}
         acq = attrs.get("acquisition") if isinstance((attrs or {}).get("acquisition"), dict) else {}
         layer_meta = {"acquisition": acq} if acq else {}
+        if attrs.get("source_path"):
+            layer_meta["source_path"] = str(attrs["source_path"])
 
-        # 1. Ensure an actual timeseries movie layer is on canvas (even if user already opened a 2D/3D FFT map!)
-        existing_images = [lyr for lyr in self.viewer.layers if isinstance(lyr, Image)]
-        movie_cands = [lyr for lyr in existing_images if _is_raw_movie_layer(lyr)]
-        if movie_cands:
-            self._timeseries_layer = movie_cands[-1]
+        # 1. Bind specifically to THIS Workspace's timeseries movie (never silently reuse another Workspace's movie!)
+        matched_movie = self._match_workspace_timeseries_layer()
+        if matched_movie is not None:
+            self._timeseries_layer = matched_movie
         else:
+            existing_images = [lyr for lyr in self.viewer.layers if isinstance(lyr, Image)]
+            movie_cands = [lyr for lyr in existing_images if _is_raw_movie_layer(lyr)]
             added_movie = False
             for img_key in ("processed", "raw_timeseries"):
-                if img_key in self.root_data:
-                    arr = _to_numpy(self.root_data[img_key])
+                if img_key in self.root_data and self.root_data[img_key] is not None:
+                    raw_obj = self.root_data[img_key]
+                    if getattr(raw_obj, "is_lazy", False):
+                        kw = {"name": f"{self.root_name}_{img_key}", "metadata": dict(layer_meta)}
+                        if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
+                            sc = self.spectral_widget._resolve_napari_scale(raw_obj, acq)
+                            if sc is not None:
+                                kw["scale"] = sc
+                        self._timeseries_layer = self.viewer.add_image(raw_obj, **kw)
+                        added_movie = True
+                        break
+                    arr = _to_numpy(raw_obj)
                     if arr is not None and arr.ndim >= 3:
                         kw = {"name": f"{self.root_name}_{img_key}", "metadata": dict(layer_meta)}
                         if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
                             sc = self.spectral_widget._resolve_napari_scale(arr, acq)
                             if sc is not None:
                                 kw["scale"] = sc
-                        lyr = self.viewer.add_image(arr, **kw)
-                        self._timeseries_layer = lyr
+                        self._timeseries_layer = self.viewer.add_image(arr, **kw)
                         added_movie = True
                         break
-            if not added_movie and not existing_images:
-                for img_key in ("structural", "z_score"):
-                    if img_key in self.root_data:
-                        arr = _to_numpy(self.root_data[img_key])
-                        if arr is not None and arr.ndim >= 2:
-                            kw = {"name": f"{self.root_name}_{img_key}", "metadata": dict(layer_meta)}
-                            if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
-                                sc = self.spectral_widget._resolve_napari_scale(arr, acq)
-                                if sc is not None:
-                                    kw["scale"] = sc
-                            lyr = self.viewer.add_image(arr, **kw)
-                            self._timeseries_layer = lyr
-                            break
+            if not added_movie:
+                if movie_cands:
+                    self._timeseries_layer = movie_cands[-1]
+                elif not existing_images:
+                    for img_key in ("structural", "z_score"):
+                        if img_key in self.root_data:
+                            arr = _to_numpy(self.root_data[img_key])
+                            if arr is not None and arr.ndim >= 2:
+                                kw = {"name": f"{self.root_name}_{img_key}", "metadata": dict(layer_meta)}
+                                if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
+                                    sc = self.spectral_widget._resolve_napari_scale(arr, acq)
+                                    if sc is not None:
+                                        kw["scale"] = sc
+                                self._timeseries_layer = self.viewer.add_image(arr, **kw)
+                                break
 
-        # 2. Ensure a companion Labels layer for `masks` is on the canvas
+        # 2. Bind specifically to THIS Workspace's `masks` Labels layer (match by identity or exact label content!)
+        mask_raw = None
         mask_arr = None
         mask_key_found = None
         for mk in MASK_KEY_CANDIDATES:
             if mk in self.root_data:
                 cand = _to_numpy(self.root_data[mk])
                 if cand is not None and cand.ndim >= 2:
+                    mask_raw = self.root_data[mk]
                     mask_arr = cand
                     mask_key_found = mk
                     break
 
         if mask_arr is not None:
-            # Check if an existing Labels layer already matches shape & max cell_id
             mask_int = mask_arr.astype(np.int32, copy=False)
-            for lyr in self.viewer.layers:
+            # Search newest -> oldest so exact identity / exact array content matches THIS Workspace's masks
+            for lyr in reversed(list(self.viewer.layers)):
                 if isinstance(lyr, Labels) and not lyr.name.endswith("_Gated_Masks"):
-                    if lyr.data.shape[-2:] == mask_int.shape[-2:]:
+                    if lyr.data is mask_raw or lyr.data is mask_arr:
                         self._masks_layer = lyr
                         return
+                    try:
+                        if tuple(lyr.data.shape) == tuple(mask_int.shape) and np.array_equal(lyr.data, mask_int):
+                            self._masks_layer = lyr
+                            return
+                    except Exception:
+                        continue
             kw_lbl = {"name": f"{self.root_name}_{mask_key_found}", "metadata": dict(layer_meta)}
             if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
                 sc = self.spectral_widget._resolve_napari_scale(mask_int, acq)
@@ -1523,8 +1614,8 @@ class CellExplorerWidget(QWidget):
                 self.masks_layer_combo.setCurrentIndex(idx)
                 self._masks_layer = label_layers[idx]
             else:
-                self.masks_layer_combo.setCurrentIndex(0)
-                self._masks_layer = label_layers[0]
+                self.masks_layer_combo.setCurrentIndex(len(label_layers) - 1)
+                self._masks_layer = label_layers[-1]
         self.masks_layer_combo.blockSignals(False)
 
     def _on_masks_layer_combo_changed(self, idx: int) -> None:
@@ -1535,6 +1626,8 @@ class CellExplorerWidget(QWidget):
         name = self.masks_layer_combo.currentText()
         if name in self.viewer.layers and isinstance(self.viewer.layers[name], Labels):
             self._masks_layer = self.viewer.layers[name]
+            if self.selected_cell_id is not None and not self._updating_controls:
+                self.select_cell_by_id(int(self.selected_cell_id), center_camera=False)
 
     def measure_from_viewer_layers(self) -> Optional[pd.DataFrame]:
         """Build a single-cell DataFrame directly from the active Napari Labels + Image layers."""
@@ -2355,17 +2448,66 @@ class CellExplorerWidget(QWidget):
         if self._updating_controls:
             return
         if self.selected_cell_id is not None and self.sync_inspector_check.isChecked():
-            self._sync_pixel_inspector_for_cell(int(self.selected_cell_id))
+            row = None
+            if len(self.df) > 0 and self.id_col in self.df.columns:
+                matches = self.df.index[self.df[self.id_col].astype(int) == int(self.selected_cell_id)].tolist()
+                if matches:
+                    row = self.df.iloc[int(matches[0])]
+            self._sync_pixel_inspector_for_cell(int(self.selected_cell_id), row=row)
+
+    def _resolve_workspace_spectral_attrs(self) -> Dict[str, Any]:
+        """Collect carrier_channel, frequency band, and acquisition metadata from Workspace or spectral root_data."""
+        merged: Dict[str, Any] = {}
+        if not isinstance(self.root_data, dict):
+            return merged
+
+        root_attrs = self.root_data.get("_attrs")
+        if isinstance(root_attrs, dict):
+            merged.update(root_attrs)
+
+        # Workspace sessions store spectral params inside child dicts (`fft`, `stft`, `cwt`, `segment_domains`)
+        for skey in ("segment_domains", "cwt", "stft", "fft"):
+            sub = self.root_data.get(skey)
+            if not isinstance(sub, dict):
+                continue
+            cand_dicts = []
+            if isinstance(sub.get("_attrs"), dict):
+                cand_dicts.append(sub["_attrs"])
+            for v in sub.values():
+                if isinstance(v, dict) and isinstance(v.get("_attrs"), dict):
+                    cand_dicts.append(v["_attrs"])
+            for cd in cand_dicts:
+                for k in ("carrier_index", "carrier_channel", "min_freq_mhz", "max_freq_mhz"):
+                    if cd.get(k) is not None:
+                        merged[k] = cd[k]
+                if not merged.get("acquisition") and isinstance(cd.get("acquisition"), dict):
+                    merged["acquisition"] = dict(cd["acquisition"])
+
+        # Fallback: inspect `_pipeline_log` entries (most recent spectral/segment step wins)
+        plog = self.root_data.get("_pipeline_log")
+        if isinstance(plog, list):
+            for entry in reversed(plog):
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("type") or "").lower() not in ("fft", "cwt", "stft", "segment_domains"):
+                    continue
+                ep = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+                for k in ("carrier_channel", "carrier_index", "min_freq_mhz", "max_freq_mhz"):
+                    if merged.get(k) is None and ep.get(k) is not None:
+                        merged[k] = ep[k]
+                if merged.get("carrier_channel") is not None or merged.get("carrier_index") is not None:
+                    break
+        return merged
 
     def _resolve_carrier_channel(self, n_channels: int) -> int:
         car_ch = 0
-        if isinstance(self.root_data, dict):
-            attrs = self.root_data.get("_attrs") if isinstance(self.root_data.get("_attrs"), dict) else {}
-            if attrs and attrs.get("carrier_channel") is not None:
-                try:
-                    car_ch = int(attrs["carrier_channel"])
-                except (TypeError, ValueError):
-                    car_ch = 0
+        attrs = self._resolve_workspace_spectral_attrs()
+        raw_c = attrs.get("carrier_index", attrs.get("carrier_channel"))
+        if raw_c is not None:
+            try:
+                car_ch = int(raw_c)
+            except (TypeError, ValueError):
+                car_ch = 0
         return int(np.clip(car_ch, 0, max(0, int(n_channels) - 1)))
 
     def _sync_pixel_inspector_for_cell(
@@ -2379,25 +2521,34 @@ class CellExplorerWidget(QWidget):
         if self.spectral_widget is None:
             return
         ts_layer = self._resolve_timeseries_layer()
-        if ts_layer is None:
+        raw_d = getattr(ts_layer, "data", None) if ts_layer is not None else None
+        if raw_d is None and isinstance(self.root_data, dict):
+            for k in ("processed", "raw_timeseries"):
+                if self.root_data.get(k) is not None:
+                    raw_d = self.root_data[k]
+                    break
+        if raw_d is None:
             return
 
         if mask_2d is None and self._masks_layer is not None:
             mask_2d = collapse_mask_to_2d(np.asarray(self._masks_layer.data))
+        if mask_2d is None and isinstance(self.root_data, dict):
+            for mk in MASK_KEY_CANDIDATES:
+                if mk in self.root_data:
+                    cand = _to_numpy(self.root_data[mk])
+                    if cand is not None and cand.ndim >= 2:
+                        mask_2d = collapse_mask_to_2d(cand)
+                        break
 
         mode = self.inspector_mode_combo.currentText() if hasattr(self, "inspector_mode_combo") else "Peak Carrier px"
         use_cell_trace = (mode != "Peak Carrier px") and (mask_2d is not None) and hasattr(self.spectral_widget, "plot_timeseries_traces")
 
         if use_cell_trace:
-            layer_meta = getattr(ts_layer, "metadata", None) or {}
+            layer_meta = (getattr(ts_layer, "metadata", None) or {}) if ts_layer is not None else {}
             acq_meta = dict(layer_meta.get("acquisition") or {}) if isinstance(layer_meta, dict) else {}
-            root_attrs = (
-                self.root_data.get("_attrs")
-                if (isinstance(self.root_data, dict) and isinstance(self.root_data.get("_attrs"), dict))
-                else {}
-            )
-            if not acq_meta and isinstance(root_attrs.get("acquisition"), dict):
-                acq_meta = dict(root_attrs["acquisition"])
+            spec_attrs = self._resolve_workspace_spectral_attrs()
+            if not acq_meta and isinstance(spec_attrs.get("acquisition"), dict):
+                acq_meta = dict(spec_attrs["acquisition"])
 
             dt_s = acq_meta.get("dt_s")
             if dt_s is None and acq_meta.get("fs_hz"):
@@ -2405,10 +2556,9 @@ class CellExplorerWidget(QWidget):
                     dt_s = 1.0 / float(acq_meta["fs_hz"])
                 except (TypeError, ValueError, ZeroDivisionError):
                     dt_s = None
-            min_f = root_attrs.get("min_freq_mhz")
-            max_f = root_attrs.get("max_freq_mhz")
+            min_f = spec_attrs.get("min_freq_mhz")
+            max_f = spec_attrs.get("max_freq_mhz")
 
-            raw_d = ts_layer.data
             n_ch = int(raw_d.shape[2]) if raw_d.ndim == 5 else (int(raw_d.shape[1]) if raw_d.ndim == 4 else 1)
             car_ch = self._resolve_carrier_channel(n_ch)
             z_idx = None
@@ -2448,8 +2598,14 @@ class CellExplorerWidget(QWidget):
                         is_custom_trace=True,
                     )
                     return
+                logger.warning(
+                    f"Cell {cell_id} not found in active Masks layer for '{mode}' trace extraction; check the Masks dropdown."
+                )
             except Exception as exc:
-                logger.debug(f"Cell-level trace extraction failed for cell {cell_id} ({mode}); falling back to peak px: {exc}")
+                logger.warning(f"Cell-level trace extraction failed for cell {cell_id} ({mode}); falling back to peak px: {exc}")
+
+        if ts_layer is None:
+            return
 
         # Single-pixel path (`Peak Carrier px` or fallback)
         if interior_yx is None and mask_2d is not None:
@@ -2533,6 +2689,10 @@ class CellExplorerWidget(QWidget):
         if self._timeseries_layer is not None and self._timeseries_layer in self.viewer.layers:
             if _is_raw_movie_layer(self._timeseries_layer):
                 return self._timeseries_layer
+        matched = self._match_workspace_timeseries_layer()
+        if matched is not None:
+            self._timeseries_layer = matched
+            return matched
         # Prefer raw/processed 4D/5D/lazy movies (skip derived FFT/CWT/STFT spectral maps!)
         movie_lyrs = [lyr for lyr in self.viewer.layers if _is_raw_movie_layer(lyr)]
         if movie_lyrs:
