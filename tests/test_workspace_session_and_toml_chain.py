@@ -217,10 +217,13 @@ def test_workspace_session_wysiwyg_delete_compact_zarr_and_toml_cli_roundtrip(tm
         toml_txt = sw.export_result_to_toml(str(toml_p), show_dialog=False)
         assert toml_txt is not None and toml_p.exists()
         assert 'output_mode = "compact"' in toml_txt
-        assert 'type = "ingest"' in toml_txt
+        assert "images =" in toml_txt
         assert 'type = "lag_align"' in toml_txt
         assert 'type = "fft"' in toml_txt
         assert 'type = "dual_phase_unmix"' in toml_txt
+        # Minimal canonical dialect omits boilerplate defaults (ingest, process_full_field, save_full_spectra=false)
+        assert 'type = "ingest"' not in toml_txt
+        assert "process_full_field" not in toml_txt
 
         # Verify explicit `output_mode="tables"` and `output_mode="full"` exports too
         assert 'output_mode = "tables"' in sw.export_result_to_toml(output_mode="tables", show_dialog=False)
@@ -641,7 +644,8 @@ def test_fft_full_spectra_and_query_section_toggles(tmp_path):
         voc_dict = sw.results_dict[id(voc_item)]
         assert "full_amplitude" not in voc_dict
         assert "queried_amplitude" in voc_dict and voc_dict["queried_amplitude"].ndim == 3
-        assert "save_full_spectra = false" in sw.export_result_to_toml(show_dialog=False)
+        # Default `save_full_spectra = false` is omitted from minimal exported `.toml`
+        assert "save_full_spectra" not in sw.export_result_to_toml(show_dialog=False)
 
         # 3. Turning ON 'Full 4D Spectra' reveals 4D controls and emits 4D stacks + `save_full_spectra = true`
         vm.layers.selection.active = mov_lyr
@@ -809,7 +813,8 @@ seat_2_offset_deg = 0.0
         sw.results_tree.setCurrentItem(ws_c_item)
         app.processEvents()
 
-        preset_toml = next(p["toml"] for p in STARTER_WORKFLOW_PRESETS if p["id"] == "fm_vocoder_autoseg")
+        from napari_cellstream._workflow_replay import get_starter_preset_by_id
+        preset_toml = get_starter_preset_by_id("fm_vocoder_autoseg")["toml"]
         preset_toml = preset_toml.replace("use_gpu = true", "use_gpu = false").replace("max_freq_mhz = 65.0", "max_freq_mhz = 120.0")
         w2 = sw.apply_workflow_toml(toml_text=preset_toml, show_dialog=False, open_explorer=False)
         assert w2 is not None

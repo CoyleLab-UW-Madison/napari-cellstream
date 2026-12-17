@@ -27,13 +27,13 @@ A napari spectral analyzer for interactive pixel-level, 3D/5D, and phase-field s
   - **Pixel Profile Spectra** and **Generate 2D Landscape**.
 - **`3D Tools`:** Wave-safe **3D Z-Stack Registration** (`(dZ, dY, dX)` + Fourier inter-channel lag alignment), memory-slabbed **3D Volumetric FM Barcode**, **3D Raycast & Turntable**, and **3D Cutaway Wave Playback**.
 - **`Long Movie`:** Streaming **Wave Navigator Scout**, interactive **Extract Stream ROI** with **Grab Bounds from Shapes / View**, and ROI **FM Ridge & Flash Tracker**.
-- **Comprehensive Hover Tooltips & Telemetry Footer:** Every parameter control and tab header includes plain-English tooltips explaining physical meaning, defaults, and tuning guidance, paired with a compact bottom `CUDA`/`MPS`/`CPU` & memory bar.
+- **Plain-English Hover Tooltips & Telemetry Footer:** Every parameter control and tab header includes hover tooltips explaining physical meaning, defaults, and tuning guidance, paired with a compact bottom `CUDA`/`MPS`/`CPU` & memory bar.
 
-### 3. Zarr v2/v3 Results History, Single-Cell Explorer, Table Export & CLI `.toml` Export
+### 3. Zarr v2/v3 Results History, Single-Cell Explorer, Table Export & Shared `.toml` Presets
 - **Unified Results Tree:** Browse raw stacks, spectral maps, Zarr crops, DataFrames, embedded `/tables`, and 3D feature volumes from the **Results History** panel.
 - **Interactive Single-Cell Explorer (`Explore Cells`):** Double-click any cell DataFrame (or click **Explore Cells**) to launch interactive scatter plotting, bidirectional FOV cell linking, chained gating, and Continuous Phase-Aligned / Pole A-B / Cell Mean trace sync.
 - **Zarr & Table Export:** Click **Write to Zarr** / **Load Zarr** (Zarr v2/v3 with embedded `/tables`), or click **Export Table** to save any single-cell or tracking DataFrame directly to Parquet or CSV.
-- **Reproducible CLI Workflows (`Export .toml`):** Export any **Results History** entry straight into a `cellstream run` `.toml` pipeline for headless/cluster execution.
+- **Unified `Load / Apply .toml` Dropdown & `Export .toml`:** Apply any of the 7 canonical built-in starter presets (`fm_barcodes_vocoder`, `biosensor_lock_in`, `dual_phase_unmix`, `dual_phase_unmix_live_3ch`, `dynamic_cwt_lock_in`, `long_movie_stft_fm`, `volumetric_3d_waves`) directly from `cellstream.workflows.templates` onto an open Workspace, or click **Export .toml** to export an interactive analysis chain into an identical `cellstream run` CLI pipeline.
 
 ---
 
@@ -65,9 +65,9 @@ pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cel
    - Click **`Sync Band -> Transforms`** to propagate the inspected frequency window directly to FFT, CWT, and STFT widgets.
 5. **Generate Features & Explore Tools:**
    - Run **Generate FFT features**, **Generate CWT features**, **Generate STFT features**, or switch across **Image Toolbox**, **3D Tools**, and **Long Movie** tabs.
-6. **Results History, Zarr & CLI Export:**
-   - Double-click **Results History** entries to add scaled layers to napari, click **Write to Zarr** / **Load Zarr** for Zarr v2/v3 archiving, or click **Export .toml** to export reproducible `cellstream run` CLI pipelines.
-   - See [`TUTORIALS/`](https://github.com/CoyleLab-UW-Madison/cellstream/tree/cellstream2/TUTORIALS) in the `cellstream` repository for four end-to-end GUI video tutorials and matching `.toml` workflows.
+6. **Results History, Zarr & Shared `.toml` Workflows:**
+   - Double-click **Results History** entries to add scaled layers to napari, click **Write to Zarr** / **Load Zarr** for Zarr v2/v3 archiving, select any canonical starter preset in **`Load / Apply .toml`**, or click **Export .toml** to emit reproducible `cellstream run` CLI pipelines.
+   - See the two-category [`TUTORIALS/`](https://github.com/CoyleLab-UW-Madison/cellstream/tree/cellstream2/TUTORIALS) guide in the `cellstream` repository: **6 Base-Case Workflows** (`TUTORIALS/base_cases/01..06`, matching the 7 shared `.toml` presets 1-to-1 with GUI videos, CLI configs, and executed notebooks) plus **5 Extended Biological Case Studies** (`TUTORIALS/case_studies/01..05`).
 
 ---
 

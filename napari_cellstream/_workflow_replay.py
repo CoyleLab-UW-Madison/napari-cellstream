@@ -24,13 +24,26 @@ except ImportError:  # Python 3.10
 logger = logging.getLogger(__name__)
 
 
-STARTER_WORKFLOW_PRESETS: List[Dict[str, str]] = [
-    {
-        "id": "fm_vocoder_autoseg",
-        "label": "FM Auto-Segment + Phase Vocoder (Mask-Free)",
-        "description": "Auto lag-align -> Phase Vocoder + Lock-In -> Mask-free FM barcode segmentation -> Single-Cell table.",
-        "toml": """# Starter Preset: FM Auto-Segment + Phase Vocoder (Mask-Free)
-# Runs directly on raw movies without requiring external Cellpose masks.
+def _load_canonical_starter_presets() -> List[Dict[str, str]]:
+    """
+    Load the single-source-of-truth starter `.toml` presets from `cellstream.workflows.templates`
+    so `napari-cellstream`'s dropdown, `cellstream init`, and `TUTORIALS/base_cases/` stay
+    strictly in sync.
+    """
+    try:
+        from cellstream.workflows.templates import get_gui_starter_presets
+
+        presets = get_gui_starter_presets()
+        if presets:
+            return presets
+    except Exception as exc:
+        logger.debug("Falling back to inline starter presets: %s", exc)
+    return [
+        {
+            "id": "fm_barcodes_vocoder",
+            "label": "01 - Mask-Free FM Barcodes + Phase Vocoder",
+            "description": "Phase Vocoder + Spatial Lock-In -> mask-free iso-frequency FM domain segmentation -> single-cell table.",
+            "toml": """# CellStream Preset: 01 - Mask-Free FM Barcodes + Phase Vocoder
 
 [defaults]
 output_mode = "compact"
@@ -38,194 +51,36 @@ carrier_channel = 0
 use_gpu = true
 
 [[jobs]]
-name = "lag_align_channels"
-type = "lag_align"
-align_to_channel = 0
-
-[[jobs]]
-name = "fft_vocoder"
 type = "fft"
-process_full_field = true
-save_full_spectra = false
-save_cell_table = true
 min_freq_mhz = 8.0
 max_freq_mhz = 65.0
-normalize_histogram = false
-detrend_degree = 1
-window = "hann"
 vocoder = true
 lock_in = true
-phase_mode = "dual_phase"
-spatial_weight = "carrier"
 
 [[jobs]]
-name = "fm_auto_segment"
 type = "segment_domains"
-segment_method = "isofreq"
-z_thresh = "auto"
-freq_cliff_mhz = "auto"
-min_area_px = "auto"
-fill_holes = true
 """,
-    },
-    {
-        "id": "biosensor_lock_in",
-        "label": "Biosensor Lock-In (Phase Vocoder + Masks)",
-        "description": "Auto lag-align -> Phase Vocoder + Spatial Lock-In -> Single-Cell table using attached masks.",
-        "toml": """# Starter Preset: Static Biosensor Lock-In (Phase Vocoder + Attached Masks)
-# Attach Cellpose masks via Masks & Aggregate -> Attach Masks first (or add a segment_domains job).
+        }
+    ]
 
-[defaults]
-output_mode = "compact"
-carrier_channel = 0
-use_gpu = true
 
-[[jobs]]
-name = "lag_align_channels"
-type = "lag_align"
-align_to_channel = 0
+STARTER_WORKFLOW_PRESETS: List[Dict[str, str]] = _load_canonical_starter_presets()
 
-[[jobs]]
-name = "fft_vocoder"
-type = "fft"
-process_full_field = true
-save_full_spectra = false
-save_cell_table = true
-min_freq_mhz = 8.0
-max_freq_mhz = 65.0
-normalize_histogram = false
-detrend_degree = 1
-window = "hann"
-vocoder = true
-lock_in = true
-phase_mode = "dual_phase"
-spatial_weight = "carrier"
-""",
-    },
-    {
-        "id": "dual_phase_unmix_fixed",
-        "label": "Dual-Phase 2x2 Unmix (Fixed Back Seat -34 deg)",
-        "description": "Auto lag-align -> Vocoder + Lock-In -> Closed-form 2x2 unmixing at 0 deg & -34 deg.",
-        "toml": """# Starter Preset: Dual-Phase Multiplexing (2-Channel, Fixed Back Seat = -34 deg)
-# Adjust carrier_channel, readout_channel, or seat_2_angle_deg below to match your construct.
-
-[defaults]
-output_mode = "compact"
-carrier_channel = 0
-use_gpu = true
-
-[[jobs]]
-name = "lag_align_channels"
-type = "lag_align"
-align_to_channel = 0
-
-[[jobs]]
-name = "fft_vocoder"
-type = "fft"
-process_full_field = true
-save_full_spectra = false
-save_cell_table = true
-min_freq_mhz = 8.0
-max_freq_mhz = 65.0
-normalize_histogram = false
-detrend_degree = 1
-window = "hann"
-vocoder = true
-lock_in = true
-phase_mode = "dual_phase"
-spatial_weight = "carrier"
-
-[[jobs]]
-name = "unmix_dual_phase"
-type = "dual_phase_unmix"
-source = "fft"
-readout_channel = 1
-seat_1_angle_deg = 0.0
-seat_2_source = "fixed"
-seat_2_angle_deg = -34.0
-""",
-    },
-    {
-        "id": "dual_phase_unmix_live_3ch",
-        "label": "Dual-Phase 2x2 Unmix (Live 2nd Carrier Ch2)",
-        "description": "Auto lag-align -> Vocoder + Lock-In -> Live per-cell 2x2 unmixing using Ch2 (e.g. EBFP-MinE).",
-        "toml": """# Starter Preset: Dual-Phase Multiplexing (3-Channel, Live 2nd Carrier Ch2)
-# Uses each cell's live Ch2 phase as the trailing back-seat basis vector.
-
-[defaults]
-output_mode = "compact"
-carrier_channel = 0
-use_gpu = true
-
-[[jobs]]
-name = "lag_align_channels"
-type = "lag_align"
-align_to_channel = 0
-
-[[jobs]]
-name = "fft_vocoder"
-type = "fft"
-process_full_field = true
-save_full_spectra = false
-save_cell_table = true
-min_freq_mhz = 8.0
-max_freq_mhz = 65.0
-normalize_histogram = false
-detrend_degree = 1
-window = "hann"
-vocoder = true
-lock_in = true
-phase_mode = "dual_phase"
-spatial_weight = "carrier"
-
-[[jobs]]
-name = "unmix_dual_phase"
-type = "dual_phase_unmix"
-source = "fft"
-readout_channel = 1
-seat_1_angle_deg = 0.0
-seat_2_source = "carrier_channel"
-seat_2_channel = 2
-seat_2_offset_deg = 0.0
-""",
-    },
-    {
-        "id": "dynamic_stft_waves",
-        "label": "Dynamic STFT Frequency + Lock-In",
-        "description": "Auto lag-align -> Time-resolved sliding-window STFT frequency & dual-phase Lock-In.",
-        "toml": """# Starter Preset: Time-Resolved Dynamic STFT Waves + Lock-In
-
-[defaults]
-output_mode = "compact"
-carrier_channel = 0
-use_gpu = true
-
-[[jobs]]
-name = "lag_align_channels"
-type = "lag_align"
-align_to_channel = 0
-
-[[jobs]]
-name = "stft_dynamic"
-type = "stft"
-min_freq_mhz = 8.0
-max_freq_mhz = 65.0
-n_fft = 128
-hop_length = 4
-detrend_window = 15
-mean_center = true
-normalize_histogram = false
-return_lock_in = true
-phase_mode = "dual_phase"
-""",
-    },
-]
+_PRESET_ID_ALIASES: Dict[str, str] = {
+    "fm_vocoder_autoseg": "fm_barcodes_vocoder",
+    "fm_segment": "fm_barcodes_vocoder",
+    "dual_phase_unmix_fixed": "dual_phase_unmix",
+    "dynamic_stft_waves": "long_movie_stft_fm",
+    "dynamic_cwt": "dynamic_cwt_lock_in",
+    "volumetric_3d": "volumetric_3d_waves",
+}
 
 
 def get_starter_preset_by_id(preset_id: str) -> Optional[Dict[str, str]]:
-    """Look up a built-in `.toml` starter workflow preset by its string identifier."""
+    """Look up a built-in `.toml` starter workflow preset by its string identifier or legacy alias."""
+    target = _PRESET_ID_ALIASES.get(str(preset_id).strip(), str(preset_id).strip())
     for p in STARTER_WORKFLOW_PRESETS:
-        if p["id"] == preset_id:
+        if p["id"] == target:
             return p
     return None
 
@@ -1067,6 +922,116 @@ def execute_workflow_on_workspace_data(
                     "params": dict(p),
                     "data_key": "stft",
                     "data_value": stft_res,
+                    "overwrite_key": False,
+                    "viewer_layers": v_layers,
+                }
+            )
+
+        # ---- 7. CWT (Time-Resolved Wavelets + Optional Lock-In & Split-At) ----
+        elif stype == "cwt":
+            import ast
+            from cellstream.cwt import generate_cwt_image_cellstreams
+            from cellstream.metadata import freq_mhz_to_cwt_scales
+
+            if substage_cb:
+                substage_cb(f"[{idx + 1}/{total}] Computing Time-Resolved CWT", 0)
+            img4 = normalize_dims(work_t, 1, z_policy="max")
+            n_ch_c = int(img4.shape[1])
+            car_ch = min(max(0, int(p.get("carrier_channel", 0))), max(0, n_ch_c - 1))
+            wavelet_arg = p.get("wavelet", "gmw")
+            if isinstance(wavelet_arg, str) and wavelet_arg.strip().startswith("("):
+                try:
+                    wavelet_arg = ast.literal_eval(wavelet_arg)
+                except Exception:
+                    pass
+            nv_val = int(p.get("nv", 32))
+            f_lo = p.get("min_freq_mhz")
+            f_hi = p.get("max_freq_mhz")
+            if f_lo is not None or f_hi is not None:
+                min_s, max_s = freq_mhz_to_cwt_scales(
+                    min_freq_mhz=float(f_lo) if f_lo is not None else None,
+                    max_freq_mhz=float(f_hi) if f_hi is not None else None,
+                    fs_hz=fs_hz,
+                    n_frames=T_len,
+                    wavelet=wavelet_arg,
+                    nv=nv_val,
+                )
+                freq_u = str(p.get("freq_unit", "mhz"))
+            else:
+                min_s = int(p.get("min_scale", 80))
+                max_s = int(p.get("max_scale", 180))
+                freq_u = str(p.get("freq_unit", "hz"))
+
+            do_li = bool(p.get("return_lock_in", p.get("lock_in", False)))
+            ch_outs: Dict[int, List[str]] = {}
+            for ch_i in range(n_ch_c):
+                feats = ["amp", "freq", "z_score"] if ch_i == car_ch else ["amp", "z_score"]
+                if do_li:
+                    for lk in ("lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"):
+                        if lk not in feats:
+                            feats.append(lk)
+                ch_outs[ch_i] = feats
+
+            split_at_val = p.get("split_at", p.get("split_at_frame"))
+            if isinstance(split_at_val, (int, float)) and int(split_at_val) <= 0:
+                split_at_val = None
+            det_w = p.get("detrend_window")
+            det_w_eff = int(det_w) if (det_w is not None and int(det_w) > 0) else None
+
+            cwt_res = generate_cwt_image_cellstreams(
+                img=img4,
+                min_scale=int(min_s),
+                max_scale=int(max_s),
+                num_filter_banks=int(p.get("num_filter_banks", 1)),
+                blocks=p.get("blocks", "auto"),
+                use_gpu=use_gpu,
+                downsample_by=None,
+                temporal_stride=int(p.get("temporal_stride", 1)),
+                detrend_window=det_w_eff,
+                normalize_histogram=bool(p.get("normalize_histogram", not do_li)),
+                mean_center=bool(p.get("mean_center", do_li)),
+                carrier_channel=car_ch,
+                channel_outputs=ch_outs,
+                sampling={"fs": fs_hz, "N": T_len},
+                freq_unit=freq_u,
+                wavelet=wavelet_arg,
+                nv=nv_val,
+                split_at=split_at_val,
+                phase_mode=str(p.get("phase_mode", "dual_phase")),
+                phase_offset_deg=float(p.get("phase_offset_deg", 0.0)),
+                lock_in_smooth_frames=int(p.get("lock_in_smooth_frames", 5)),
+                channel_delays_s=list(cur_acq.get("channel_delays_s") or []) or None,
+            )
+            n_ch_out = sum(1 for k in cwt_res if k != "_attrs")
+            v_layers = []
+            for feat in ("freq", "amp", "lock_in", "z_score"):
+                ch_arrs = []
+                for c_k in sorted(k for k in cwt_res if k != "_attrs" and isinstance(cwt_res[k], dict)):
+                    if feat in cwt_res[c_k]:
+                        a = cwt_res[c_k][feat]
+                        ch_arrs.append(a.detach().cpu().numpy() if isinstance(a, torch.Tensor) else np.asarray(a))
+                if ch_arrs:
+                    stk = np.stack(ch_arrs, axis=1)
+                    if stk.ndim == 5 and stk.shape[2] == 1:
+                        stk = stk[:, :, 0]
+                    v_layers.append(
+                        {
+                            "kind": "image",
+                            "name": f"CWT_{feat}",
+                            "data": stk,
+                            "colormap": "turbo" if feat == "freq" else "magma",
+                            "metadata": {"source": "cwt", "feature": feat, "acquisition": dict(cur_acq)},
+                        }
+                    )
+            step_results.append(
+                {
+                    "label": "CWT_Result",
+                    "summary": f"Dict ({n_ch_out} channels)",
+                    "step_type": "cwt",
+                    "step_name": sname,
+                    "params": dict(p),
+                    "data_key": "cwt",
+                    "data_value": cwt_res,
                     "overwrite_key": False,
                     "viewer_layers": v_layers,
                 }

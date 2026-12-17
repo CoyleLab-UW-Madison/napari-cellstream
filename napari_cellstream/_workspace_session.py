@@ -292,6 +292,155 @@ def _resolve_export_output_mode(
     return "compact"
 
 
+# Implicit canonical defaults pruned from minimal `.toml` exports unless overridden
+_CANONICAL_STAGE_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "ingest": {
+        "z_policy": "max",
+        "t_stride": 1,
+        "pool_xy": 1,
+        "auto_crop_tissue": False,
+        "normalize_histogram": False,
+        "mean_center": False,
+    },
+    "lag_align": {
+        "channel_delays_s": "auto",
+    },
+    "register": {
+        "registration_mode": "WAVE_SAFE",
+        "upsample_factor": 8,
+        "suppress_col_fpn": True,
+        "smooth_sigma_frames": 2.0,
+        "drift_threshold_px": 0.0,
+        "drift_threshold_vox": 0.0,
+    },
+    "fft": {
+        "process_full_field": True,
+        "save_full_spectra": False,
+        "save_cell_table": True,
+        "channel_names": "auto",
+        "phase_mode": "dual_phase",
+        "spatial_weight": "carrier",
+        "phase_offset_deg": 0.0,
+    },
+    "cwt": {
+        "process_full_field": True,
+        "save_cell_table": True,
+        "num_filter_banks": 1,
+        "blocks": "auto",
+        "bank_method": "max_pool",
+        "temporal_stride": 1,
+        "phase_mode": "dual_phase",
+        "spatial_weight": "carrier",
+        "compensate_channel_delays": True,
+        "lock_in_smooth_frames": 5,
+    },
+    "stft": {
+        "num_filter_banks": 1,
+        "blocks": "auto",
+        "mean_center": True,
+        "normalize_histogram": False,
+        "phase_mode": "dual_phase",
+        "phase_offset_deg": 0.0,
+        "compensate_channel_delays": True,
+    },
+    "segment_domains": {
+        "segment_method": "isofreq",
+        "z_thresh": "auto",
+        "freq_cliff_mhz": "auto",
+        "min_area_px": "auto",
+        "fill_holes": True,
+        "rag_merge": True,
+        "save_masks_tif": True,
+        "min_object_radius_px": 0.0,
+    },
+    "dual_phase_unmix": {
+        "source": "fft",
+        "seat_1_angle_deg": 0.0,
+        "seat_2_source": "fixed",
+        "seat_2_offset_deg": 0.0,
+        "min_sep_deg": 10.0,
+    },
+}
+
+
+def _is_default_val(val: Any, default_val: Any) -> bool:
+    """Compare a TOML parameter value against its canonical implicit default."""
+    if isinstance(default_val, bool):
+        return isinstance(val, bool) and val is default_val
+    if isinstance(default_val, (int, float)) and isinstance(val, (int, float)) and not isinstance(val, bool):
+        return abs(float(val) - float(default_val)) <= 1e-9
+    if isinstance(default_val, str) and isinstance(val, str):
+        return val.strip().lower() == default_val.strip().lower()
+    return val == default_val
+
+
+def _prune_stage_params(
+    stype: str,
+    params: Dict[str, Any],
+    *,
+    carrier_ch: int,
+    verbose: bool = False,
+) -> Dict[str, Any]:
+    """
+    Remove redundant default-valued knobs and uncalibrated raw bin/scale indices
+    (when physical mHz bounds are present) so exported `.toml` files stay concise
+    and readable for biologists.
+    """
+    cleaned: Dict[str, Any] = {}
+    raw_p = dict(params)
+
+    # Normalize `return_lock_in` alias to canonical `lock_in`
+    if stype in ("fft", "cwt", "stft") and "return_lock_in" in raw_p and "lock_in" not in raw_p:
+        raw_p["lock_in"] = bool(raw_p.pop("return_lock_in"))
+    elif stype in ("fft", "cwt", "stft") and "return_lock_in" in raw_p:
+        raw_p.pop("return_lock_in", None)
+
+    if verbose:
+        for pk, pv in raw_p.items():
+            if pv is None or pk in ("name", "type", "output", "use_gpu", "keep_raw_timeseries", "output_mode"):
+                continue
+            if pk == "carrier_channel" and int(pv) == carrier_ch and stype != "ingest":
+                continue
+            cleaned[pk] = pv
+        return cleaned
+
+    defaults_map = dict(_CANONICAL_STAGE_DEFAULTS.get(stype, {}))
+    has_mhz_band = (raw_p.get("min_freq_mhz") is not None) or (raw_p.get("max_freq_mhz") is not None)
+
+    if stype == "fft" and bool(raw_p.get("vocoder", False)):
+        # Phase Vocoder mode natively preserves physical ADU, linear detrending, and Hann tapering
+        defaults_map.update({"normalize_histogram": False, "detrend_degree": 1, "window": "hann"})
+    if stype == "cwt" and bool(raw_p.get("lock_in", False)):
+        defaults_map.update({"normalize_histogram": False, "mean_center": True})
+
+    for pk, pv in raw_p.items():
+        if pv is None or pk in ("name", "type", "output", "use_gpu", "keep_raw_timeseries", "output_mode"):
+            continue
+        if stype == "ingest" and pk in ("images", "masks"):
+            # `images` and `masks` are lifted into `[defaults]`
+            continue
+        if pk in ("carrier_channel", "carrier_index") and int(pv) == carrier_ch and stype != "ingest":
+            continue
+        if stype == "lag_align" and pk == "align_to_channel" and int(pv) == carrier_ch:
+            continue
+        if stype == "segment_domains" and pk == "segment_method" and str(pv).strip().lower() in ("isofreq", "auto"):
+            continue
+        if stype == "dual_phase_unmix" and pk == "source" and str(pv).strip().lower() in ("fft", "auto"):
+            continue
+        # Prefer physical mHz over brittle movie-length-dependent bin or scale indices
+        if stype == "fft" and has_mhz_band and pk in ("cutoff_frequency_bin", "max_bin"):
+            continue
+        if stype == "cwt" and has_mhz_band and pk in ("min_scale", "max_scale", "freq_unit"):
+            continue
+        if stype == "cwt" and pk == "split_at" and int(pv) == 0 if isinstance(pv, (int, float)) else False:
+            continue
+        if pk in defaults_map and _is_default_val(pv, defaults_map[pk]):
+            continue
+        cleaned[pk] = pv
+
+    return cleaned
+
+
 def build_workspace_chain_toml(
     ws: Dict[str, Any],
     *,
@@ -301,28 +450,35 @@ def build_workspace_chain_toml(
     keep_raw_timeseries: Optional[bool] = None,
     output_dir: str = "./outputs/cellstream_pipeline",
     fallback_source_path: Optional[str] = None,
+    verbose: bool = False,
 ) -> str:
     """
-    Serialize an entire Workspace Session's `_pipeline_log` into a runnable `cellstream run` `.toml` pipeline.
+    Serialize an entire Workspace Session's `_pipeline_log` into a concise, runnable
+    `cellstream run` `.toml` pipeline.
 
-    Preserves every non-deleted step in exact order (so users can keep multiple flavors of an op
-    or delete unwanted trial runs from Results History before exporting).
+    Places `images` (and optional `masks`) in `[defaults]`, prunes implicit default
+    parameters (unless `verbose=True`), prefers physical `mHz` frequency bounds over
+    raw bin/scale indices, and preserves every non-deleted stage in exact order.
     """
     eff_output_mode = _resolve_export_output_mode(output_mode=output_mode, keep_raw_timeseries=keep_raw_timeseries)
     attrs = ws.get("_attrs", {}) if isinstance(ws.get("_attrs"), dict) else {}
     acq = attrs.get("acquisition", {}) if isinstance(attrs.get("acquisition"), dict) else {}
     log = list(ws.get("_pipeline_log") or attrs.get("cellstream_pipeline_log") or [])
 
-    # Determine source path & defaults
+    # Determine source movie path, optional external masks path, and global defaults
     src_path = str(acq.get("source_path") or attrs.get("source_path") or fallback_source_path or "input_movie.tif")
+    masks_path: Optional[str] = str(attrs["masks_source_path"]) if attrs.get("masks_source_path") else None
     carrier_ch = 0
     use_gpu = True
     for st in log:
         if not isinstance(st, dict):
             continue
         p = st.get("params") or {}
-        if st.get("type") == "ingest" and p.get("images"):
-            src_path = str(p["images"])
+        if st.get("type") == "ingest":
+            if p.get("images"):
+                src_path = str(p["images"])
+            if p.get("masks"):
+                masks_path = str(p["masks"])
         if "carrier_channel" in p:
             try:
                 carrier_ch = int(p["carrier_channel"])
@@ -340,15 +496,20 @@ def build_workspace_chain_toml(
         sp_p = Path(src_path)
         if sp_p.suffix:
             src_path = str(sp_p.parent)
+    if batch_folder_mode and masks_path:
+        mp_p = Path(masks_path)
+        if mp_p.suffix:
+            masks_path = str(mp_p.parent)
 
-    stage_steps = [s for s in log if isinstance(s, dict) and s.get("kind", "stage") == "stage"]
-    chain_summary = " -> ".join(str(s.get("type", "?")) for s in stage_steps) if stage_steps else "ingest"
+    raw_stage_steps = [s for s in log if isinstance(s, dict) and s.get("kind", "stage") == "stage"]
+    non_ingest_stages = [s for s in raw_stage_steps if str(s.get("type", "")).lower() != "ingest"]
+    chain_display = [str(s.get("type", "?")) for s in (non_ingest_stages or raw_stage_steps)]
+    chain_summary = " -> ".join(chain_display) if chain_display else "ingest"
 
     lines: List[str] = [
         f"# Exported from napari-cellstream Workspace: {root_name}",
-        f"# Pipeline chain ({len(stage_steps)} stages): {chain_summary}",
-        "# Dry-run:  cellstream run <file>.toml --dry-run",
-        "# Execute:  cellstream run <file>.toml",
+        f"# Pipeline chain: {chain_summary}",
+        "# Run: cellstream run <file>.toml",
     ]
     if not batch_folder_mode:
         lines.append("# Tip: To batch-run an entire experiment folder, replace `images` with your folder path.")
@@ -365,27 +526,29 @@ def build_workspace_chain_toml(
         [
             "",
             "[defaults]",
+            f"images = {_toml_val(src_path)}",
+        ]
+    )
+    if masks_path:
+        lines.append(f"masks = {_toml_val(masks_path)}")
+    lines.extend(
+        [
             f"output = {_toml_val(output_dir)}",
             f"output_mode = {_toml_val(eff_output_mode)}  # compact | tables | full",
             f"carrier_channel = {carrier_ch}",
-            f"use_gpu = {_toml_val(use_gpu)}",
-            "",
         ]
     )
+    if not use_gpu or verbose:
+        lines.append(f"use_gpu = {_toml_val(use_gpu)}")
+    lines.append("")
 
-    # Ensure there is an ingest step if the log only has downstream steps
-    has_ingest = any(isinstance(s, dict) and str(s.get("type", "")).lower() == "ingest" for s in log)
-    if not has_ingest:
-        ingest_stub = {
-            "type": "ingest",
-            "name": "ingest_movie",
-            "kind": "stage",
-            "params": {"images": src_path, "z_policy": "max"},
-        }
-        if attrs.get("masks_source_path"):
-            ingest_stub["params"]["masks"] = str(attrs["masks_source_path"])
-        log = [ingest_stub] + log
+    # Count occurrences of each stage type so `name` is only emitted when disambiguating duplicates
+    type_counts: Dict[str, int] = {}
+    for st in raw_stage_steps:
+        t = str(st.get("type") or "").strip().lower()
+        type_counts[t] = type_counts.get(t, 0) + 1
 
+    emitted_any_job = False
     used_names: Dict[str, int] = {}
     for st in log:
         if not isinstance(st, dict):
@@ -400,30 +563,27 @@ def build_workspace_chain_toml(
             lines.append(f"# [GUI-only note] {sname} ({note_params})" if note_params else f"# [GUI-only note] {sname}")
             continue
 
-        # Deduplicate job name labels for readability while preserving every pipeline step
+        pruned = _prune_stage_params(stype, params, carrier_ch=carrier_ch, verbose=verbose)
+
+        # Omit boilerplate `ingest` job when `[defaults].images` carries the path and no custom ingest flags were set
+        if stype == "ingest" and (not verbose) and len(non_ingest_stages) > 0 and len(pruned) == 0:
+            continue
+
         cnt = used_names.get(sname, 0) + 1
         used_names[sname] = cnt
         emit_name = sname if cnt == 1 else f"{sname}_{cnt}"
 
-        if stype == "ingest":
-            img_val = src_path if batch_folder_mode else str(params.get("images") or src_path)
-            params["images"] = img_val
-            if batch_folder_mode and params.get("masks"):
-                mp = Path(str(params["masks"]))
-                if mp.suffix:
-                    params["masks"] = str(mp.parent)
-
-        # Normalize key order for readability
         lines.append("[[jobs]]")
-        lines.append(f"name = {_toml_val(emit_name)}")
+        if verbose or type_counts.get(stype, 0) > 1:
+            lines.append(f"name = {_toml_val(emit_name)}")
         lines.append(f"type = {_toml_val(stype)}")
-        for pk, pv in params.items():
-            if pv is None or pk in ("name", "type", "output", "use_gpu", "keep_raw_timeseries", "output_mode"):
-                continue
-            if pk == "carrier_channel" and int(pv) == carrier_ch and stype != "ingest":
-                continue
+        for pk, pv in pruned.items():
             lines.append(f"{pk} = {_toml_val(pv)}")
         lines.append("")
+        emitted_any_job = True
+
+    if not emitted_any_job:
+        lines.extend(["[[jobs]]", 'type = "ingest"', ""])
 
     return "\n".join(lines).rstrip() + "\n"
 
