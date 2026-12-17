@@ -940,6 +940,17 @@ class CellExplorerWidget(QWidget):
         self.hist_col_combo.currentIndexChanged.connect(self._on_hist_column_changed)
         hist_hdr.addWidget(self.hist_col_combo, 1)
 
+        hist_hdr.addWidget(QLabel("Bins:"), 0)
+        self.hist_bins_spin = QSpinBox()
+        self.hist_bins_spin.setRange(5, 300)
+        self.hist_bins_spin.setSingleStep(5)
+        self.hist_bins_spin.setValue(50)
+        self.hist_bins_spin.setMinimumWidth(36)
+        self.hist_bins_spin.setMaximumWidth(58)
+        self.hist_bins_spin.setToolTip("Number of bins for the 1D histogram (5–300; default 50)")
+        self.hist_bins_spin.valueChanged.connect(self.update_histogram)
+        hist_hdr.addWidget(self.hist_bins_spin, 0)
+
         self.hist_log_check = QCheckBox("Log")
         self.hist_log_check.setToolTip("Use logarithmic binning and log X scale for the 1D histogram")
         self.hist_log_check.toggled.connect(self._on_hist_log_toggled)
@@ -1891,7 +1902,8 @@ class CellExplorerWidget(QWidget):
         if abs(vmax - vmin) < 1e-12:
             vmax = vmin + (max(abs(vmin) * 0.1, 1.0))
 
-        n_bins = int(np.clip(round(np.sqrt(len(v_all)) * 1.35), 14, 52))
+        n_bins = int(self.hist_bins_spin.value()) if hasattr(self, "hist_bins_spin") else 50
+        n_bins = max(5, min(300, n_bins))
         if use_log and vmin > 0 and vmax > vmin:
             edges = np.geomspace(vmin, vmax, n_bins + 1)
         else:

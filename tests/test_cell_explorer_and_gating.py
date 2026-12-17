@@ -493,7 +493,13 @@ def test_1d_histogram_live_range_preview_and_chained_gating(tmp_path):
         assert ce.hist_col_combo.currentText() == "area_px"
         assert ce._resolve_hist_column() == "area_px"
         assert ce._hist_span is not None
-        assert len(ce._hist_bar_patches) > 0
+        assert ce.hist_bins_spin.value() == 50
+        assert len(ce._hist_bar_patches) == 50
+        ce.hist_bins_spin.setValue(120)
+        app.processEvents()
+        assert len(ce._hist_bar_patches) == 120
+        ce.hist_bins_spin.setValue(50)
+        app.processEvents()
 
         # 2. Selecting '= Scatter X' dynamically links to the scatter X axis
         ce.hist_col_combo.setCurrentText("= Scatter X")
