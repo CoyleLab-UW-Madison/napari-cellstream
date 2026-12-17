@@ -212,15 +212,19 @@ def test_workspace_session_wysiwyg_delete_compact_zarr_and_toml_cli_roundtrip(tm
             "dual_phase_unmix",
         ]
 
-        # 6. Export full-chain .toml with keep_raw_timeseries=False and ACTUALLY EXECUTE IT via cellstream CLI!
+        # 6. Export full-chain .toml (default output_mode="compact") and ACTUALLY EXECUTE IT via cellstream CLI!
         toml_p = tmp_path / "exported_chain.toml"
-        toml_txt = sw.export_result_to_toml(str(toml_p), keep_raw_timeseries=False, show_dialog=False)
+        toml_txt = sw.export_result_to_toml(str(toml_p), show_dialog=False)
         assert toml_txt is not None and toml_p.exists()
-        assert 'keep_raw_timeseries = false' in toml_txt
+        assert 'output_mode = "compact"' in toml_txt
         assert 'type = "ingest"' in toml_txt
         assert 'type = "lag_align"' in toml_txt
         assert 'type = "fft"' in toml_txt
         assert 'type = "dual_phase_unmix"' in toml_txt
+
+        # Verify explicit `output_mode="tables"` and `output_mode="full"` exports too
+        assert 'output_mode = "tables"' in sw.export_result_to_toml(output_mode="tables", show_dialog=False)
+        assert 'output_mode = "full"' in sw.export_result_to_toml(output_mode="full", show_dialog=False)
 
         # Redirect output folder inside tmp_path and execute via cs.run_pipeline
         cli_out = tmp_path / "cli_out"
@@ -297,12 +301,12 @@ def test_ingest_to_zarr_load_mode_and_batch_folder_toml(tmp_path):
 
         toml_batch = sw.export_result_to_toml(
             batch_folder_mode=True,
-            keep_raw_timeseries=False,
+            output_mode="tables",
             show_dialog=False,
         )
         assert toml_batch is not None
         assert f'images = "{tmp_path}"' in toml_batch
-        assert 'keep_raw_timeseries = false' in toml_batch
+        assert 'output_mode = "tables"' in toml_batch
     finally:
         sw.close()
         app.processEvents()

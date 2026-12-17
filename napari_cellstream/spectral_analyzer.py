@@ -163,7 +163,8 @@ def build_pipeline_toml_for_result(
     fallback_source_path: Optional[str] = None,
     *,
     batch_folder_mode: bool = False,
-    keep_raw_timeseries: bool = True,
+    output_mode: Optional[str] = None,
+    keep_raw_timeseries: Optional[bool] = None,
     output_dir: str = "./outputs/cellstream_pipeline",
 ) -> str:
     """Serialize a Workspace Session or legacy Results History entry into a runnable `cellstream` TOML pipeline."""
@@ -172,10 +173,21 @@ def build_pipeline_toml_for_result(
             data,
             root_name=root_name,
             batch_folder_mode=batch_folder_mode,
+            output_mode=output_mode,
             keep_raw_timeseries=keep_raw_timeseries,
             output_dir=output_dir,
             fallback_source_path=fallback_source_path,
         )
+
+    eff_output_mode = "compact"
+    if output_mode is not None and str(output_mode).strip():
+        m = str(output_mode).strip().lower()
+        if m in ("compact", "tables", "full"):
+            eff_output_mode = m
+        elif m in ("tables_only", "flat", "minimal", "none"):
+            eff_output_mode = "tables"
+    elif keep_raw_timeseries is not None:
+        eff_output_mode = "full" if bool(keep_raw_timeseries) else "compact"
 
     attrs = data.get("_attrs", {}) if isinstance(data, dict) else {}
     if not isinstance(attrs, dict):
@@ -225,9 +237,9 @@ def build_pipeline_toml_for_result(
             "[defaults]",
             f"images = {_toml_quote(src_path)}",
             f"output = {_toml_quote(output_dir)}",
+            f"output_mode = {_toml_quote(eff_output_mode)}  # compact | tables | full",
             f"carrier_channel = {carrier_ch}",
             f"use_gpu = {'true' if use_gpu else 'false'}",
-            f"keep_raw_timeseries = {'true' if keep_raw_timeseries else 'false'}",
             "",
         ]
     )
@@ -4506,11 +4518,12 @@ class SpectralWidget(QWidget):
         file_path: Optional[str] = None,
         *,
         batch_folder_mode: bool = False,
-        keep_raw_timeseries: bool = True,
+        output_mode: Optional[str] = None,
+        keep_raw_timeseries: Optional[bool] = None,
         show_dialog: bool = True,
     ) -> Optional[str]:
         """Preview and export the selected Workspace Session or result as a runnable `cellstream` .toml pipeline."""
-        from qtpy.QtWidgets import QDialog, QDialogButtonBox, QMessageBox, QPlainTextEdit
+        from qtpy.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit
 
         # Guard against QPushButton.clicked passing boolean `checked`
         if not isinstance(file_path, (str, os.PathLike)) or not str(file_path).strip():
@@ -4545,32 +4558,58 @@ class SpectralWidget(QWidget):
                     fallback_src = acq["source_path"]
                     break
 
-        def _render(batch_m: bool, keep_raw: bool) -> str:
+        init_mode = "compact"
+        if output_mode is not None and str(output_mode).strip():
+            m = str(output_mode).strip().lower()
+            if m in ("compact", "tables", "full"):
+                init_mode = m
+            elif m in ("tables_only", "flat", "minimal", "none"):
+                init_mode = "tables"
+        elif keep_raw_timeseries is not None:
+            init_mode = "full" if bool(keep_raw_timeseries) else "compact"
+
+        def _render(batch_m: bool, out_m: str) -> str:
             return build_pipeline_toml_for_result(
                 root_name,
                 data,
                 fallback_source_path=fallback_src,
                 batch_folder_mode=batch_m,
-                keep_raw_timeseries=keep_raw,
+                output_mode=out_m,
             )
 
-        toml_text = _render(bool(batch_folder_mode), bool(keep_raw_timeseries))
+        toml_text = _render(bool(batch_folder_mode), init_mode)
 
         if file_path is None and show_dialog:
             dlg = QDialog(self)
             dlg.setWindowTitle(f"Export CellStream .toml Pipeline — {root_name}")
-            dlg.resize(680, 520)
+            dlg.resize(700, 540)
             dlay = QVBoxLayout(dlg)
 
-            cb_keep_raw = QCheckBox(
-                "Keep raw movie timeseries in output Zarr (uncheck to prune raw_timeseries/processed after run)"
+            mode_row = QHBoxLayout()
+            mode_lbl = QLabel("Output mode:")
+            mode_combo = QComboBox()
+            mode_choices = [
+                ("compact", "Compact — tables/masks + compact .zarr, no timeseries (Recommended)"),
+                ("tables", "Tables Only — flat .parquet & masks only, no .zarr (~5 MB/movie)"),
+                ("full", "Full Archive — archival .zarr including raw & registered movies"),
+            ]
+            for val, label in mode_choices:
+                mode_combo.addItem(label, val)
+            mode_combo.setCurrentIndex(next((i for i, (v, _) in enumerate(mode_choices) if v == init_mode), 0))
+            mode_combo.setToolTip(
+                "Controls what `cellstream run` writes to disk:\n"
+                "• compact (default): streams per-movie in RAM; writes flat .parquet/masks + lightweight .zarr (2D maps & masks only, zero timeseries I/O).\n"
+                "• tables: streams per-movie in RAM; writes ONLY flat .parquet tables, masks, and shift telemetry (no .zarr directory).\n"
+                "• full: writes full archival .zarr including raw_timeseries and processed movies."
             )
-            cb_keep_raw.setChecked(bool(keep_raw_timeseries))
+            mode_row.addWidget(mode_lbl)
+            mode_row.addWidget(mode_combo, 1)
+            dlay.addLayout(mode_row)
+
             cb_batch = QCheckBox(
                 "Batch folder mode (replace single movie/mask path with parent folder for multi-FOV CLI runs)"
             )
             cb_batch.setChecked(bool(batch_folder_mode))
-            dlay.addWidget(cb_keep_raw)
             dlay.addWidget(cb_batch)
 
             preview = QPlainTextEdit()
@@ -4580,9 +4619,10 @@ class SpectralWidget(QWidget):
             dlay.addWidget(preview, 1)
 
             def _refresh_preview(*_):
-                preview.setPlainText(_render(cb_batch.isChecked(), cb_keep_raw.isChecked()))
+                sel_mode = str(mode_combo.currentData() or "compact")
+                preview.setPlainText(_render(cb_batch.isChecked(), sel_mode))
 
-            cb_keep_raw.toggled.connect(_refresh_preview)
+            mode_combo.currentIndexChanged.connect(_refresh_preview)
             cb_batch.toggled.connect(_refresh_preview)
 
             bb = QDialogButtonBox()

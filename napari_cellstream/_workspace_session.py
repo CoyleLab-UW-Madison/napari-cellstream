@@ -274,12 +274,28 @@ def remove_workspace_step(
     return removed
 
 
+def _resolve_export_output_mode(
+    output_mode: Optional[str] = None,
+    keep_raw_timeseries: Optional[bool] = None,
+) -> str:
+    if output_mode is not None and str(output_mode).strip():
+        m = str(output_mode).strip().lower()
+        if m in ("compact", "tables", "full"):
+            return m
+        if m in ("tables_only", "flat", "minimal", "none"):
+            return "tables"
+    if keep_raw_timeseries is not None:
+        return "full" if bool(keep_raw_timeseries) else "compact"
+    return "compact"
+
+
 def build_workspace_chain_toml(
     ws: Dict[str, Any],
     *,
     root_name: str = "Workspace",
     batch_folder_mode: bool = False,
-    keep_raw_timeseries: bool = True,
+    output_mode: Optional[str] = None,
+    keep_raw_timeseries: Optional[bool] = None,
     output_dir: str = "./outputs/cellstream_pipeline",
     fallback_source_path: Optional[str] = None,
 ) -> str:
@@ -289,6 +305,7 @@ def build_workspace_chain_toml(
     Preserves every non-deleted step in exact order (so users can keep multiple flavors of an op
     or delete unwanted trial runs from Results History before exporting).
     """
+    eff_output_mode = _resolve_export_output_mode(output_mode=output_mode, keep_raw_timeseries=keep_raw_timeseries)
     attrs = ws.get("_attrs", {}) if isinstance(ws.get("_attrs"), dict) else {}
     acq = attrs.get("acquisition", {}) if isinstance(attrs.get("acquisition"), dict) else {}
     log = list(ws.get("_pipeline_log") or attrs.get("cellstream_pipeline_log") or [])
@@ -346,9 +363,9 @@ def build_workspace_chain_toml(
             "",
             "[defaults]",
             f"output = {_toml_val(output_dir)}",
+            f"output_mode = {_toml_val(eff_output_mode)}  # compact | tables | full",
             f"carrier_channel = {carrier_ch}",
             f"use_gpu = {_toml_val(use_gpu)}",
-            f"keep_raw_timeseries = {_toml_val(bool(keep_raw_timeseries))}",
             "",
         ]
     )
@@ -398,7 +415,7 @@ def build_workspace_chain_toml(
         lines.append(f"name = {_toml_val(emit_name)}")
         lines.append(f"type = {_toml_val(stype)}")
         for pk, pv in params.items():
-            if pv is None or pk in ("name", "type", "output", "use_gpu", "keep_raw_timeseries"):
+            if pv is None or pk in ("name", "type", "output", "use_gpu", "keep_raw_timeseries", "output_mode"):
                 continue
             if pk == "carrier_channel" and int(pv) == carrier_ch and stype != "ingest":
                 continue

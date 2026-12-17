@@ -33,6 +33,7 @@ STARTER_WORKFLOW_PRESETS: List[Dict[str, str]] = [
 # Works out of the box with NO external Cellpose masks required!
 
 [defaults]
+output_mode = "compact"
 carrier_channel = 0
 use_gpu = true
 
@@ -75,6 +76,7 @@ fill_holes = true
 # Attach Cellpose masks via Masks & Aggregate -> Attach Masks first (or add a segment_domains job).
 
 [defaults]
+output_mode = "compact"
 carrier_channel = 0
 use_gpu = true
 
@@ -108,6 +110,7 @@ spatial_weight = "carrier"
 # Adjust carrier_channel, readout_channel, or seat_2_angle_deg below to match your construct!
 
 [defaults]
+output_mode = "compact"
 carrier_channel = 0
 use_gpu = true
 
@@ -150,6 +153,7 @@ seat_2_angle_deg = -34.0
 # Uses each cell's live Ch2 phase as the trailing back-seat basis vector!
 
 [defaults]
+output_mode = "compact"
 carrier_channel = 0
 use_gpu = true
 
@@ -192,6 +196,7 @@ seat_2_offset_deg = 0.0
         "toml": """# Starter Preset: Time-Resolved Dynamic STFT Waves + Lock-In
 
 [defaults]
+output_mode = "compact"
 carrier_channel = 0
 use_gpu = true
 

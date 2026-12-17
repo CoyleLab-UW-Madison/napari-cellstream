@@ -2527,6 +2527,27 @@ class CellExplorerWidget(QWidget):
                 if self.root_data.get(k) is not None:
                     raw_d = self.root_data[k]
                     break
+        if raw_d is None and isinstance(self.root_data, dict):
+            # Compact `.zarr` without embedded timeseries: lazily stream from original `source_path` on disk!
+            cached_lazy = self.root_data.get("_lazy_source_stream")
+            if cached_lazy is not None:
+                raw_d = cached_lazy
+            else:
+                spec_a = self._resolve_workspace_spectral_attrs()
+                src_p = str(
+                    spec_a.get("source_path")
+                    or ((spec_a.get("acquisition") or {}).get("source_path") if isinstance(spec_a.get("acquisition"), dict) else "")
+                    or ""
+                ).strip()
+                if src_p and os.path.isfile(src_p):
+                    try:
+                        from cellstream.io import LazyMovieStream
+
+                        lazy_s = LazyMovieStream(src_p)
+                        self.root_data["_lazy_source_stream"] = lazy_s
+                        raw_d = lazy_s
+                    except Exception as exc:
+                        logger.debug(f"Could not open lazy source movie '{src_p}': {exc}")
         if raw_d is None:
             return
 
