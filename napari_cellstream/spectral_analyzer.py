@@ -1820,7 +1820,7 @@ class SpectralWidget(QWidget):
         n_keys = sum(1 for k in result.keys() if k != "_attrs")
         ws_item, ws_dict = self._resolve_active_workspace()
 
-        skip_viewer_keys = {"_attrs", "lock_in_x", "lock_in_y", "lock_in_null_sigma", "argmaxes", "frequencies"}
+        skip_viewer_keys = {"_attrs", "lock_in_x", "lock_in_y", "lock_in_null_sigma", "argmaxes", "frequencies", "mean_levels"}
         fft_acq = attrs.get("acquisition") or {}
         added_layers = []
         for key, data in result.items():

@@ -492,3 +492,125 @@ def test_cell_explorer_smart_defaults_and_full_fft_lock_in_z():
         sw.extract_cells_gui.open_in_cell_explorer.value = True
         sw.close()
         app.processEvents()
+
+
+def test_lazy_movie_fft_vocoder_mean_adu_levels_and_all_cell_explorer_trace_modes(tmp_path):
+    """Regression test for LazyMovieStream (.nd2-like) FFT Vocoder -> Extract Single-Cell -> CellExplorer sync modes."""
+    import tifffile
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        sw.show()
+        arr, masks, acq = _make_3ch_dual_phase_movie(T=96, H=24, W=24, dt_s=2.0)
+        # Shift baseline intensity of each channel distinctly so we can verify ch0/ch1/ch2 mean_adu!
+        arr[:, 0] += 100.0   # ~200 ADU
+        arr[:, 1] += 350.0   # ~450 ADU
+        arr[:, 2] += 600.0   # ~700 ADU
+        tif_p = tmp_path / "lazy_3ch_dual.tif"
+        tifffile.imwrite(tif_p, arr, imagej=True, metadata={"axes": "TCYX", "finterval": 2.0})
+
+        # Open as LazyMovieStream (exact path Auto uses for >500 MB 1608x1608 .nd2 movies!)
+        lazy_lyr = sw.load_lazy_stream(str(tif_p))
+        assert getattr(lazy_lyr.data, "is_lazy", False) is True
+        vm.add_labels(masks, name="lazy_masks")
+        vm.layers.selection.active = lazy_lyr
+        app.processEvents()
+
+        # Run FFT Features (Vocoder + Dual-Phase Lock-In) on the LazyMovieStream
+        sw.select_tool("Spectral", "FFT Features")
+        fg = sw.fft_gui
+        fg.use_mhz_band.value = True
+        fg.min_freq_mhz.value = 20.0
+        fg.max_freq_mhz.value = 120.0
+        fg.use_vocoder.value = True
+        fg.query_carrier_peaks.value = True
+        fg.carrier_channel.value = 0
+        fg.return_lock_in.value = True
+        fg.lock_in_phase_mode.value = "dual_phase"
+        fg.return_lock_in_phase.value = True
+        fg.return_amplitude.value = False
+        fg.return_z_score.value = False
+        fg.use_gpu.value = False
+        fg()
+        _await_condition(app, lambda: "FFT_lock_in" in [l.name for l in vm.layers])
+
+        # Extract Single-Cell Data (2x2 Dual-Phase) and auto-open Cell Explorer
+        sw.select_tool("Masks & Aggregate", "Extract Single-Cell Data")
+        eg = sw.extract_cells_gui
+        eg.source_mode.value = "Selected Results History"
+        eg.labels_layer_name.value = "lazy_masks"
+        eg.spatial_weight.value = "carrier"
+        eg.include_dual_phase_unmix.value = True
+        eg.readout_channel.value = 1
+        eg.seat_1_angle_deg.value = 0.0
+        eg.seat_2_source.value = "Live 2nd Carrier Channel"
+        eg.seat_2_channel.value = 2
+        eg.seat_2_offset_deg.value = 0.0
+        eg.paint_property.value = "None"
+        eg.show_summary_plot.value = False
+        eg.open_in_cell_explorer.value = True
+        eg()
+        app.processEvents()
+
+        _, df_lazy = sw._get_selected_result_entry()
+        assert isinstance(df_lazy, pd.DataFrame) and len(df_lazy) == 2
+        # Verify ALL THREE channels' mean ADU intensity levels AND % dF/F are populated on LazyMovieStream!
+        for c_i, exp_lvl in ((0, 200.0), (1, 450.0), (2, 700.0)):
+            assert f"ch{c_i}_mean_adu" in df_lazy.columns
+            assert abs(float(df_lazy[f"ch{c_i}_mean_adu"].mean()) - exp_lvl) < 5.0
+        assert "ch1_pct_dFF" in df_lazy.columns
+        assert "seat_1_pct_dFF" in df_lazy.columns
+        assert "seat_2_pct_dFF" in df_lazy.columns
+
+        ce = sw.cell_explorer
+        assert ce is not None and ce.isVisible()
+        # Verify CellExplorer picked the raw LazyMovieStream (NOT a 3D FFT_lock_in map!)
+        assert ce._resolve_timeseries_layer() is lazy_lyr
+
+        # Verify ALL 4 Inspector trace modes work cleanly on LazyMovieStream!
+        ce.select_cell(1, from_fov=False)
+        app.processEvents()
+        assert sw._last_custom_traces is None  # Peak Carrier px uses process_pixel
+
+        ce.inspector_mode_combo.setCurrentText("Phase-Aligned (Continuous)")
+        app.processEvents()
+        assert sw._last_custom_traces is not None
+        assert sw._last_custom_traces.shape == (96, 3)
+        assert "Phase-Aligned" in str(sw._last_custom_trace_meta["channel_titles"][0])
+        pa_std = float(np.std(sw._last_custom_traces[:, 0]))
+
+        ce.inspector_mode_combo.setCurrentText("Pole A-B (Carrier-Aligned)")
+        app.processEvents()
+        assert sw._last_custom_traces is not None
+        assert "Pole A-B" in str(sw._last_custom_trace_meta["channel_titles"][0])
+        pole_std = float(np.std(sw._last_custom_traces[:, 0]))
+
+        ce.inspector_mode_combo.setCurrentText("Cell Mean")
+        app.processEvents()
+        assert sw._last_custom_traces is not None
+        assert "Cell Mean" in str(sw._last_custom_trace_meta["channel_titles"][0])
+        mean_std = float(np.std(sw._last_custom_traces[:, 0]))
+
+        # Traveling wave across the cell cancels in Cell Mean, but is strongly recovered in Phase-Aligned & Pole A-B!
+        assert pa_std > 2.0 * mean_std
+        assert pole_std > 2.0 * mean_std
+
+        # Switching back to Peak Carrier px clears custom traces cleanly
+        ce.inspector_mode_combo.setCurrentText("Peak Carrier px")
+        app.processEvents()
+        assert sw._last_custom_traces is None
+    finally:
+        sw.fft_gui.return_amplitude.value = True
+        sw.fft_gui.return_phase.value = False
+        sw.fft_gui.return_z_score.value = True
+        sw.fft_gui.return_lock_in.value = False
+        sw.fft_gui.use_vocoder.value = False
+        sw.fft_gui.query_carrier_peaks.value = False
+        sw.extract_cells_gui.include_dual_phase_unmix.value = False
+        sw.extract_cells_gui.open_in_cell_explorer.value = True
+        sw.close()
+        app.processEvents()

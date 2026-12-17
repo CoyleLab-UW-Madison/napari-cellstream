@@ -106,7 +106,7 @@ def is_mask_key_or_array(key: str, arr: Any) -> bool:
 
 
 def _to_numpy(arr: Any) -> Optional[np.ndarray]:
-    if arr is None:
+    if arr is None or getattr(arr, "is_lazy", False):
         return None
     if isinstance(arr, torch.Tensor):
         return arr.detach().cpu().numpy()
@@ -118,6 +118,38 @@ def _to_numpy(arr: Any) -> Optional[np.ndarray]:
         except Exception:
             return None
     return None
+
+
+def _is_raw_movie_layer(lyr: Any) -> bool:
+    """Return True if a napari Image layer represents an input/preprocessed movie rather than a derived spectral map."""
+    from napari.layers import Image
+
+    if not isinstance(lyr, Image):
+        return False
+    data = getattr(lyr, "data", None)
+    if data is None:
+        return False
+    lmeta = getattr(lyr, "metadata", None) or {}
+    src = str(lmeta.get("source", "") or "").lower()
+    if src in (
+        "fft",
+        "cwt",
+        "stft",
+        "dual_phase_unmix",
+        "fm_auto_segment_2d",
+        "fm_auto_segment_timeseries",
+        "extract_single_cell",
+        "false_color",
+    ):
+        return False
+    if getattr(data, "is_lazy", False):
+        return True
+    ndim = int(getattr(data, "ndim", 0))
+    if ndim >= 4 and int(data.shape[0]) >= 4:
+        return True
+    if ndim == 3 and int(data.shape[0]) >= 16:
+        return True
+    return False
 
 
 def collapse_mask_to_2d(mask_arr: np.ndarray) -> np.ndarray:
@@ -584,7 +616,20 @@ def compute_cell_inspector_traces(
     """
     from scipy.signal import hilbert
 
-    ys, xs = np.nonzero(mask_2d == int(cell_id))
+    m2d = np.asarray(mask_2d)
+    mov_hw = tuple(int(s) for s in getattr(movie_data, "shape", ())[-2:])
+    if len(mov_hw) == 2 and m2d.shape != mov_hw:
+        m2d = (
+            torch.nn.functional.interpolate(
+                torch.from_numpy(m2d.astype(np.float32))[None, None],
+                size=mov_hw,
+                mode="nearest",
+            )[0, 0]
+            .long()
+            .numpy()
+        )
+
+    ys, xs = np.nonzero(m2d == int(cell_id))
     if len(ys) == 0:
         return None
 
@@ -593,7 +638,12 @@ def compute_cell_inspector_traces(
         if hasattr(movie_data, "extract_roi"):
             y0, y1 = int(ys.min()), int(ys.max()) + 1
             x0, x1 = int(xs.min()), int(xs.max()) + 1
-            roi = np.asarray(movie_data.extract_roi(y0, y1, x0, x1), dtype=np.float64)
+            roi_raw = movie_data.extract_roi(y0=y0, y1=y1, x0=x0, x1=x1)
+            roi = (
+                roi_raw.detach().cpu().numpy().astype(np.float64)
+                if isinstance(roi_raw, torch.Tensor)
+                else np.asarray(roi_raw, dtype=np.float64)
+            )
             if roi.ndim == 3:
                 roi = roi[:, None, :, :]
             elif roi.ndim == 5:
@@ -1261,13 +1311,17 @@ class CellExplorerWidget(QWidget):
         acq = attrs.get("acquisition") if isinstance((attrs or {}).get("acquisition"), dict) else {}
         layer_meta = {"acquisition": acq} if acq else {}
 
-        # 1. If there is no Image layer on canvas yet, add `processed` or `raw_timeseries` or `structural`
+        # 1. Ensure an actual timeseries movie layer is on canvas (even if user already opened a 2D/3D FFT map!)
         existing_images = [lyr for lyr in self.viewer.layers if isinstance(lyr, Image)]
-        if not existing_images:
-            for img_key in ("processed", "raw_timeseries", "structural", "z_score"):
+        movie_cands = [lyr for lyr in existing_images if _is_raw_movie_layer(lyr)]
+        if movie_cands:
+            self._timeseries_layer = movie_cands[-1]
+        else:
+            added_movie = False
+            for img_key in ("processed", "raw_timeseries"):
                 if img_key in self.root_data:
                     arr = _to_numpy(self.root_data[img_key])
-                    if arr is not None and arr.ndim >= 2:
+                    if arr is not None and arr.ndim >= 3:
                         kw = {"name": f"{self.root_name}_{img_key}", "metadata": dict(layer_meta)}
                         if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
                             sc = self.spectral_widget._resolve_napari_scale(arr, acq)
@@ -1275,11 +1329,21 @@ class CellExplorerWidget(QWidget):
                                 kw["scale"] = sc
                         lyr = self.viewer.add_image(arr, **kw)
                         self._timeseries_layer = lyr
+                        added_movie = True
                         break
-        else:
-            # Prefer a 4D/5D timeseries layer for Pixel Inspector syncing
-            ts_candidates = [lyr for lyr in existing_images if getattr(lyr.data, "ndim", 0) >= 3]
-            self._timeseries_layer = ts_candidates[0] if ts_candidates else existing_images[0]
+            if not added_movie and not existing_images:
+                for img_key in ("structural", "z_score"):
+                    if img_key in self.root_data:
+                        arr = _to_numpy(self.root_data[img_key])
+                        if arr is not None and arr.ndim >= 2:
+                            kw = {"name": f"{self.root_name}_{img_key}", "metadata": dict(layer_meta)}
+                            if self.spectral_widget is not None and hasattr(self.spectral_widget, "_resolve_napari_scale"):
+                                sc = self.spectral_widget._resolve_napari_scale(arr, acq)
+                                if sc is not None:
+                                    kw["scale"] = sc
+                            lyr = self.viewer.add_image(arr, **kw)
+                            self._timeseries_layer = lyr
+                            break
 
         # 2. Ensure a companion Labels layer for `masks` is on the canvas
         mask_arr = None
@@ -1363,10 +1427,23 @@ class CellExplorerWidget(QWidget):
                 lmeta = getattr(lyr, "metadata", None) or {}
                 if not acq and isinstance(lmeta.get("acquisition"), dict):
                     acq = dict(lmeta["acquisition"])
+                if getattr(lyr.data, "is_lazy", False) and hasattr(lyr.data, "extract_roi"):
+                    try:
+                        t_tot = max(1, int(lyr.data.shape[0]))
+                        stride = max(1, t_tot // 16)
+                        sub = np.asarray(lyr.data.extract_roi(t_stride=stride), dtype=np.float32)
+                        if sub.ndim == 5:
+                            sub = sub.max(axis=1)
+                        elif sub.ndim == 3:
+                            sub = sub[:, None, :, :]
+                        synthetic_dict.setdefault("processed", sub)
+                    except Exception:
+                        pass
+                    continue
                 arr = _to_numpy(lyr.data)
                 if arr is not None:
                     safe_nm = str(lyr.name).strip().replace(" ", "_")
-                    if arr.ndim == 4 and arr.shape[0] > 1:
+                    if arr.ndim == 4 and arr.shape[0] > 1 and _is_raw_movie_layer(lyr):
                         synthetic_dict.setdefault("processed", arr)
                     else:
                         synthetic_dict[safe_nm] = arr
@@ -1876,6 +1953,10 @@ class CellExplorerWidget(QWidget):
             interior_yx = (int(round(float(row["centroid_y"]))), int(round(float(row["centroid_x"]))))
         if interior_yx is not None:
             ry, cx = interior_yx
+            mov_hw = tuple(int(s) for s in getattr(ts_layer.data, "shape", ())[-2:])
+            if mask_2d is not None and len(mov_hw) == 2 and mask_2d.shape != mov_hw:
+                ry = int(np.clip(round(ry * mov_hw[0] / max(1, mask_2d.shape[0])), 0, mov_hw[0] - 1))
+                cx = int(np.clip(round(cx * mov_hw[1] / max(1, mask_2d.shape[1])), 0, mov_hw[1] - 1))
             try:
                 # Note: SpectralWidget.process_pixel(layer, x, y) indexes data[:, c, x, y] -> (row_y, col_x)
                 self.spectral_widget.last_layer = ts_layer
@@ -1891,29 +1972,49 @@ class CellExplorerWidget(QWidget):
         if len(ys) == 0:
             return None
 
-        # Prefer peak carrier Z-score pixel inside the mask if available in `root_data`
+        # Prefer peak carrier Z-score pixel inside the mask if available in `root_data` or viewer layers
+        z_cand = None
         if isinstance(self.root_data, dict):
-            z_cand = None
             if "z_score" in self.root_data:
                 z_cand = _to_numpy(self.root_data["z_score"])
             elif isinstance(self.root_data.get("fft"), dict):
-                for sub in self.root_data["fft"].values():
-                    if isinstance(sub, dict) and "queried_z_score" in sub:
-                        z_cand = _to_numpy(sub["queried_z_score"])
+                fft_d = self.root_data["fft"]
+                if "queried_z_score" in fft_d:
+                    z_cand = _to_numpy(fft_d["queried_z_score"])
+                else:
+                    for sub in fft_d.values():
+                        if isinstance(sub, dict) and "queried_z_score" in sub:
+                            z_cand = _to_numpy(sub["queried_z_score"])
+                            break
+        if z_cand is None and self.viewer is not None:
+            for lyr in reversed(list(self.viewer.layers)):
+                if str(getattr(lyr, "name", "")).lower() in ("fft_queried_z_score", "fft_z_score"):
+                    z_cand = _to_numpy(lyr.data)
+                    if z_cand is not None:
                         break
-            if z_cand is not None:
-                if z_cand.ndim == 4 and z_cand.shape[0] == 1:
-                    z_cand = z_cand[0]
-                if z_cand.ndim == 3:
-                    car_ch = self._resolve_carrier_channel(int(z_cand.shape[0]))
-                    z_cand = z_cand[car_ch]
-                while z_cand.ndim > 2:
-                    z_cand = z_cand[0]
-                if z_cand.shape == mask_2d.shape:
-                    vals = z_cand[ys, xs]
-                    if np.any(np.isfinite(vals)):
-                        best = int(np.nanargmax(vals))
-                        return (int(ys[best]), int(xs[best]))
+        if z_cand is not None:
+            if z_cand.ndim == 4 and z_cand.shape[0] == 1:
+                z_cand = z_cand[0]
+            if z_cand.ndim == 3:
+                car_ch = self._resolve_carrier_channel(int(z_cand.shape[0]))
+                z_cand = z_cand[car_ch]
+            while z_cand.ndim > 2:
+                z_cand = z_cand[0]
+            if z_cand.shape != mask_2d.shape and z_cand.ndim == 2:
+                z_cand = (
+                    torch.nn.functional.interpolate(
+                        torch.from_numpy(np.asarray(z_cand, dtype=np.float32))[None, None],
+                        size=mask_2d.shape,
+                        mode="bilinear",
+                        align_corners=False,
+                    )[0, 0]
+                    .numpy()
+                )
+            if z_cand.shape == mask_2d.shape:
+                vals = z_cand[ys, xs]
+                if np.any(np.isfinite(vals)):
+                    best = int(np.nanargmax(vals))
+                    return (int(ys[best]), int(xs[best]))
 
         cy, cx = float(ys.mean()), float(xs.mean())
         best = int(np.argmin((ys - cy) ** 2 + (xs - cx) ** 2))
@@ -1925,14 +2026,17 @@ class CellExplorerWidget(QWidget):
         if self.viewer is None:
             return None
         if self._timeseries_layer is not None and self._timeseries_layer in self.viewer.layers:
-            if getattr(self._timeseries_layer.data, "ndim", 0) >= 3:
+            if _is_raw_movie_layer(self._timeseries_layer):
                 return self._timeseries_layer
+        # Prefer raw/processed 4D/5D/lazy movies (skip derived FFT/CWT/STFT spectral maps!)
+        movie_lyrs = [lyr for lyr in self.viewer.layers if _is_raw_movie_layer(lyr)]
+        if movie_lyrs:
+            self._timeseries_layer = movie_lyrs[-1]
+            return self._timeseries_layer
         for lyr in self.viewer.layers:
-            if isinstance(lyr, Image) and getattr(lyr.data, "ndim", 0) >= 3:
-                # Skip static 3-channel (C, Y, X) maps when a 4D/5D movie exists
-                if getattr(lyr.data, "ndim", 0) >= 4:
-                    self._timeseries_layer = lyr
-                    return lyr
+            if isinstance(lyr, Image) and getattr(lyr.data, "ndim", 0) >= 4:
+                self._timeseries_layer = lyr
+                return lyr
         return None
 
     def _update_fov_highlight_shapes(self, polygons_yx: List[np.ndarray]) -> None:

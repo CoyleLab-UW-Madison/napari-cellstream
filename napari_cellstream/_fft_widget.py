@@ -456,6 +456,21 @@ def fft_gui_widget(
                 if k != "_attrs":
                     out_dict[k] = v
 
+            # Stash exact temporal-mean intensity map `(C, H, W)` from the already-materialized movie
+            # so single-cell extraction always has `ch*_mean_adu` and `% dF/F` even on LazyMovieStream `.nd2`s!
+            try:
+                if isinstance(image_data, torch.Tensor):
+                    ml = image_data.float().mean(dim=0)
+                else:
+                    ml_np = np.mean(np.asarray(image_data), axis=0, dtype=np.float64).astype(np.float32)
+                    ml = torch.from_numpy(ml_np)
+                if ml.dim() == 2:
+                    ml = ml.unsqueeze(0)
+                if ml.dim() == 3:
+                    out_dict["mean_levels"] = ml
+            except Exception:
+                pass
+
             q_attrs = (queried_dict.get("_attrs") or {}) if isinstance(queried_dict, dict) else {}
             f_attrs = (feature_dict.get("_attrs") or {}) if isinstance(feature_dict, dict) else {}
             attrs = dict(f_attrs)

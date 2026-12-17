@@ -105,7 +105,7 @@ def _is_nested_timefreq_dict(obj: Any) -> bool:
 
 
 def _find_mean_movie_levels(viewer, target_hw: tuple[int, int]) -> Optional[torch.Tensor]:
-    """Return `(C, H, W)` temporal mean fluorescence from an active/matching raw Image layer if available."""
+    """Return `(C, H, W)` temporal mean fluorescence from an active/matching raw Image layer (in-memory or LazyMovieStream)."""
     if viewer is None:
         return None
     cands = []
@@ -114,16 +114,51 @@ def _find_mean_movie_levels(viewer, target_hw: tuple[int, int]) -> Optional[torc
     for lyr in reversed(list(viewer.layers)):
         if isinstance(lyr, Image) and lyr not in cands:
             cands.append(lyr)
+
+    skip_sources = ("cwt", "stft", "fft", "fm_auto_segment_2d", "fm_auto_segment_timeseries", "dual_phase_unmix", "extract_single_cell")
+
+    def _fit_hw(ml_t: torch.Tensor) -> torch.Tensor:
+        if ml_t.dim() == 2:
+            ml_t = ml_t.unsqueeze(0)
+        if tuple(int(s) for s in ml_t.shape[-2:]) != tuple(int(s) for s in target_hw):
+            ml_t = torch.nn.functional.interpolate(
+                ml_t.unsqueeze(0).float(),
+                size=(int(target_hw[0]), int(target_hw[1])),
+                mode="area",
+            )[0]
+        return ml_t.float()
+
     for lyr in cands:
         data = getattr(lyr, "data", None)
-        if data is None or getattr(data, "is_lazy", False):
+        if data is None:
             continue
-        if getattr(data, "ndim", 0) == 4 and tuple(data.shape[-2:]) == tuple(target_hw):
-            lmeta = getattr(lyr, "metadata", None) or {}
-            if lmeta.get("source") in ("cwt", "stft", "fft", "fm_auto_segment_2d", "fm_auto_segment_timeseries"):
+        lmeta = getattr(lyr, "metadata", None) or {}
+        if lmeta.get("source") in skip_sources:
+            continue
+        if getattr(data, "is_lazy", False) and hasattr(data, "extract_roi"):
+            try:
+                T_tot = max(1, int(data.shape[0]))
+                t_stride = max(1, T_tot // 16)
+                sub = data.extract_roi(t_stride=t_stride)
+                sub_np = sub.detach().cpu().numpy() if isinstance(sub, torch.Tensor) else np.asarray(sub)
+                if sub_np.ndim == 5:
+                    sub_np = sub_np.max(axis=1)
+                elif sub_np.ndim == 3:
+                    sub_np = sub_np[:, None, :, :]
+                if sub_np.ndim == 4:
+                    ml_t = torch.from_numpy(np.mean(sub_np, axis=0, dtype=np.float64).astype(np.float32))
+                    return _fit_hw(ml_t)
+            except Exception:
                 continue
+        ndim = int(getattr(data, "ndim", 0))
+        if ndim == 4 and int(data.shape[0]) >= 2:
             arr = data.detach().cpu().numpy() if isinstance(data, torch.Tensor) else np.asarray(data)
-            return torch.from_numpy(np.mean(arr, axis=0).astype(np.float32))
+            ml_t = torch.from_numpy(np.mean(arr, axis=0, dtype=np.float64).astype(np.float32))
+            return _fit_hw(ml_t)
+        if ndim == 3 and int(data.shape[0]) >= 16:
+            arr = data.detach().cpu().numpy() if isinstance(data, torch.Tensor) else np.asarray(data)
+            ml_t = torch.from_numpy(np.mean(arr, axis=0, dtype=np.float64).astype(np.float32)).unsqueeze(0)
+            return _fit_hw(ml_t)
     return None
 
 
@@ -691,11 +726,11 @@ def extract_single_cell_widget(
             if not f_tensors:
                 raise RuntimeError("Selected Results History dictionary contains no image tensors.")
 
-            # Separate 3D queried maps vs 4D raw FFT spectral stacks
+            # Separate 3D queried maps vs 4D raw FFT spectral stacks (keep `mean_levels` separate for `levels`!)
             maps_3d = {
                 k: (v if isinstance(v, torch.Tensor) else torch.as_tensor(v))
                 for k, v in f_tensors.items()
-                if getattr(v, "ndim", 0) == 3
+                if k != "mean_levels" and getattr(v, "ndim", 0) == 3
             }
             if not maps_3d:
                 # Raw 4D FFT stack -> auto-query peaks so single-cell extraction works in one click!
@@ -727,7 +762,21 @@ def extract_single_cell_widget(
                     .long()
                     .numpy()
                 )
-            mean_lvls = _find_mean_movie_levels(viewer, (H_f, W_f))
+            mean_lvls = None
+            if isinstance(sel_obj, dict) and "mean_levels" in sel_obj and sel_obj["mean_levels"] is not None:
+                ml_raw = sel_obj["mean_levels"]
+                ml_t = ml_raw if isinstance(ml_raw, torch.Tensor) else torch.as_tensor(ml_raw)
+                ml_t = ml_t.float()
+                if ml_t.dim() == 2:
+                    ml_t = ml_t.unsqueeze(0)
+                if ml_t.dim() == 3 and int(ml_t.shape[0]) == C_f:
+                    if tuple(int(s) for s in ml_t.shape[-2:]) != (H_f, W_f):
+                        ml_t = torch.nn.functional.interpolate(
+                            ml_t.unsqueeze(0), size=(H_f, W_f), mode="area"
+                        )[0]
+                    mean_lvls = ml_t
+            if mean_lvls is None:
+                mean_lvls = _find_mean_movie_levels(viewer, (H_f, W_f))
             if mean_lvls is not None and int(mean_lvls.shape[0]) != C_f:
                 mean_lvls = None
 
