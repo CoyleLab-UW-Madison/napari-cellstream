@@ -39,7 +39,11 @@ from cellstream.cwt import cwt
 from ._fft_widget import fft_gui_widget
 from ._cwt_widget import generate_cwt_features_widget
 from ._stft_widget import stft_gui_widget
-from ._aggregate_widgets import extract_single_cell_widget, dual_phase_unmix_pixels_widget
+from ._aggregate_widgets import (
+    attach_masks_widget,
+    dual_phase_unmix_pixels_widget,
+    extract_single_cell_widget,
+)
 from ._cell_explorer_widget import (
     CellExplorerWidget,
     discover_zarr_cell_dataframes,
@@ -758,8 +762,10 @@ class SpectralWidget(QWidget):
         self.spectral_combo.currentIndexChanged.connect(self._on_spectral_tool_changed)
 
         # Tab 3: Masks & Aggregate
+        self.attach_masks_gui = attach_masks_widget
         self.fm_segment_gui = fm_segment_2d_widget
         masks_agg_specs = [
+            ("Attach Masks", self.attach_masks_gui, "Attached Masks"),
             ("FM Auto-Segment (2D)", fm_segment_2d_widget, "FM Auto-Segment"),
             ("Extract Single-Cell Data", self.extract_cells_gui, "Single-Cell Data"),
             ("Pixel Profile Spectra", pixel_profile_widget, "Pixel Profile Spectra"),
@@ -767,8 +773,8 @@ class SpectralWidget(QWidget):
         ]
         masks_agg_panel, self.masks_agg_combo, self.masks_agg_stack = _build_stage_tab(masks_agg_specs)
         self.masks_agg_combo.setToolTip(
-            "Generate FM frequency-barcode cell masks/tracks, extract single-cell Spatial Lock-In & 2×2 Dual-Phase Unmixed tables, "
-            "or build unsegmented pixel stoichiometry landscapes."
+            "Attach external Cellpose/TIFF/NPY masks to the active Workspace, generate FM frequency-barcode cell masks/tracks, "
+            "extract single-cell Spatial Lock-In & 2×2 Dual-Phase Unmixed tables, or build unsegmented pixel stoichiometry landscapes."
         )
 
         # Tab 4: 3D Tools
@@ -920,11 +926,13 @@ class SpectralWidget(QWidget):
             self._refresh_labels_layer_choices()
 
     def _refresh_labels_layer_choices(self, event=None) -> None:
-        if hasattr(self, "extract_cells_gui") and hasattr(self.extract_cells_gui, "labels_layer_name"):
-            try:
-                self.extract_cells_gui.labels_layer_name.reset_choices()
-            except Exception:
-                pass
+        for attr in ("extract_cells_gui", "attach_masks_gui"):
+            w = getattr(self, attr, None)
+            if w is not None and hasattr(w, "labels_layer_name"):
+                try:
+                    w.labels_layer_name.reset_choices()
+                except Exception:
+                    pass
 
     def _refresh_workspace_summary(self, ws_item: QTreeWidgetItem) -> None:
         ws_dict = self.results_dict.get(id(ws_item))
@@ -933,17 +941,77 @@ class SpectralWidget(QWidget):
         log = ws_dict.get("_pipeline_log") or []
         stages = [s for s in log if isinstance(s, dict) and s.get("kind", "stage") == "stage"]
         notes = [s for s in log if isinstance(s, dict) and s.get("kind", "stage") != "stage"]
+        has_ext_masks = bool(ws_dict.get("masks") is not None)
+        mask_badge = " · masks" if has_ext_masks else ""
         suffix = f" (+{len(notes)} note)" if notes else ""
-        ws_item.setText(1, f"Workspace · {len(stages)} step{'s' if len(stages) != 1 else ''}{suffix}")
+        ws_item.setText(1, f"Workspace · {len(stages)} step{'s' if len(stages) != 1 else ''}{mask_badge}{suffix}")
         chain_txt = " -> ".join(str(s.get("type", "?")) for s in stages) if stages else "ingest"
+        mask_src = (ws_dict.get("_attrs") or {}).get("masks_source_path")
+        mask_line = f"\nAttached masks: {mask_src}" if mask_src else ("\nAttached masks: in-memory" if has_ext_masks else "")
         tip = (
-            f"Workspace Session Pipeline:\n{chain_txt}\n\n"
-            "• Delete any child node to remove that step from the session & exported .toml.\n"
+            f"Workspace Session Pipeline:\n{chain_txt}{mask_line}\n\n"
+            "• Delete any child node (including `masks`) to remove it from the session & exported .toml.\n"
             "• Click `Write to Zarr` to save unified .zarr (with optional raw-data pruning).\n"
             "• Click `Export .toml` to preview & export the entire reproducible CLI pipeline."
         )
         ws_item.setToolTip(0, tip)
         ws_item.setToolTip(1, tip)
+
+    def _upsert_workspace_masks_tree_item(
+        self,
+        ws_item: QTreeWidgetItem,
+        ws_dict: dict,
+        masks_arr: Any,
+        *,
+        mask_path: Optional[str] = None,
+        layer_name: Optional[str] = None,
+    ) -> QTreeWidgetItem:
+        """Attach masks onto `ws_dict` (updating `ingest.masks` for .toml) and show a WYSIWYG `masks` node under `ws_item`."""
+        attach_external_mask_to_workspace(
+            ws_dict,
+            masks_arr,
+            mask_path=mask_path,
+            mask_layer_name=layer_name,
+        )
+        ws_id = (ws_dict.get("_attrs") or {}).get("workspace_id", "")
+
+        existing = None
+        raw_idx = -1
+        for i in range(ws_item.childCount()):
+            ch = ws_item.child(i)
+            if ch.text(0) == "raw_timeseries":
+                raw_idx = i
+            elif ch.text(0) == "masks":
+                existing = ch
+                break
+
+        if existing is None:
+            child = QTreeWidgetItem()
+            child.setText(0, "masks")
+            insert_at = (raw_idx + 1) if raw_idx >= 0 else 0
+            ws_item.insertChild(insert_at, child)
+        else:
+            child = existing
+
+        arr_np = np.asarray(masks_arr)
+        shp = "x".join(map(str, arr_np.shape))
+        n_cells = int(np.sum(np.unique(arr_np) > 0)) if arr_np.size > 0 else 0
+        src_note = f" · {os.path.basename(str(mask_path))}" if mask_path else ""
+        child.setText(1, f"Labels [{shp}] ({n_cells} cells){src_note}")
+        tip = (
+            f"Attached Workspace Masks ({n_cells} cells, shape {arr_np.shape})\n"
+            + (f"Source file: {mask_path}\n" if mask_path else "Source: in-memory Napari Labels layer\n")
+            + "• Double-click to re-add to the napari canvas.\n"
+            + "• Click Trash/Delete to detach from this Workspace & exported .toml."
+        )
+        child.setToolTip(0, tip)
+        child.setToolTip(1, tip)
+
+        self.results_dict[id(child)] = arr_np
+        self._item_step_meta[id(child)] = {"ws_id": ws_id, "step_id": "", "data_key": "masks"}
+        self._refresh_workspace_summary(ws_item)
+        ws_item.setExpanded(True)
+        return child
 
     def _register_workspace(
         self,
@@ -1846,7 +1914,7 @@ class SpectralWidget(QWidget):
         if ws_item is not None and ws_dict is not None:
             fft_params = {
                 "process_full_field": True,
-                "save_full_spectra": False,
+                "save_full_spectra": bool(attrs.get("return_full_spectra", False)),
                 "save_cell_table": True,
                 "carrier_channel": int(attrs.get("carrier_index", 0) or 0),
                 "cutoff_frequency_bin": max(1, int(attrs.get("min_bin", 1) or 1)),
@@ -2288,6 +2356,59 @@ class SpectralWidget(QWidget):
                 self.results_tree.setCurrentItem(reg_item)
             return
 
+        if isinstance(result, dict) and result.get('action') == 'attach_workspace_masks':
+            masks_arr = np.asarray(result["masks"], dtype=np.int32)
+            mask_path = result.get("mask_path")
+            layer_name = str(result.get("layer_name") or "Attached_Masks")
+            n_cells = int(result.get("n_cells") or 0)
+
+            ws_item, ws_dict = self._resolve_active_workspace()
+            if ws_item is None or ws_dict is None:
+                # Fall back to most recently opened Workspace in Results History
+                for i in range(self.results_tree.topLevelItemCount() - 1, -1, -1):
+                    cand_item = self.results_tree.topLevelItem(i)
+                    cand_dict = self.results_dict.get(id(cand_item))
+                    if is_workspace_dict(cand_dict):
+                        ws_item, ws_dict = cand_item, cand_dict
+                        break
+
+            if ws_item is None or ws_dict is None:
+                from qtpy.QtWidgets import QMessageBox
+                QMessageBox.warning(
+                    self,
+                    "No Active Workspace",
+                    "Open a movie with `Open Movie` first to create a Workspace, then attach masks to it.",
+                )
+                return
+
+            ws_id = (ws_dict.get("_attrs") or {}).get("workspace_id", "")
+            ws_acq = (ws_dict.get("_attrs") or {}).get("acquisition") or {}
+            if result.get("add_to_viewer", False):
+                lbl_meta = {"acquisition": ws_acq}
+                if mask_path:
+                    lbl_meta["source_path"] = str(mask_path)
+                add_kw = {"name": layer_name, "metadata": lbl_meta}
+                scale = self._resolve_napari_scale(masks_arr, ws_acq)
+                if scale is not None:
+                    add_kw["scale"] = scale
+                lbl_lyr = self.viewer.add_labels(masks_arr, **add_kw)
+                if ws_id:
+                    self._layer_to_ws_id[id(lbl_lyr)] = ws_id
+
+            mask_child = self._upsert_workspace_masks_tree_item(
+                ws_item,
+                ws_dict,
+                masks_arr,
+                mask_path=mask_path,
+                layer_name=layer_name,
+            )
+            self._refresh_labels_layer_choices()
+            self.results_tree.setCurrentItem(mask_child)
+            src_info = f" ({os.path.basename(str(mask_path))})" if mask_path else ""
+            self.status_label.setText(f"Attached {n_cells} masks{src_info} -> {ws_item.text(0)}")
+            logger.info(f"Attached {n_cells} masks to {ws_item.text(0)} (path={mask_path}).")
+            return
+
         if isinstance(result, dict) and result.get('action') == 'add_single_cell_table':
             df = result['dataframe']
             tname = str(result.get('name') or tool_name)
@@ -2301,13 +2422,14 @@ class SpectralWidget(QWidget):
                 extra_lyrs.append(self.viewer.add_image(lspec["data"], **l_kw))
 
             if ws_item is not None and ws_dict is not None:
-                # Attach mask array + external disk mask path (if loaded from disk) onto ingest step
+                # Attach mask array + external disk mask path (if loaded from disk) onto ingest step & tree
                 if result.get("labels_data") is not None:
-                    attach_external_mask_to_workspace(
+                    self._upsert_workspace_masks_tree_item(
+                        ws_item,
                         ws_dict,
                         result["labels_data"],
                         mask_path=result.get("labels_source_path"),
-                        mask_layer_name=result.get("labels_layer_name"),
+                        layer_name=result.get("labels_layer_name"),
                     )
                 # Sync spatial_weight back onto the most recent fft/cwt step in _pipeline_log
                 sw_val = result.get("spatial_weight")

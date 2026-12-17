@@ -133,6 +133,7 @@ def test_workspace_session_wysiwyg_delete_compact_zarr_and_toml_cli_roundtrip(tm
         fg.normalize_histogram.value = False
         fg.detrend_degree.value = 1
         fg.window.value = "hann"
+        fg.return_full_spectra.value = True
         fg.query_carrier_peaks.value = False
         fg.use_vocoder.value = False
         fg.return_lock_in.value = False
@@ -145,8 +146,9 @@ def test_workspace_session_wysiwyg_delete_compact_zarr_and_toml_cli_roundtrip(tm
             ws_item.child(i) for i in range(ws_item.childCount()) if ws_item.child(i).text(0).startswith("FFT_Result_")
         )
 
-        # Now run kept Vocoder + Dual-Phase Lock-In FFT
+        # Now run kept Vocoder + Dual-Phase Lock-In FFT (compact 2D only, no 4D full spectra!)
         vm.layers.selection.active = aligned_lyr
+        fg.return_full_spectra.value = False
         fg.query_carrier_peaks.value = True
         fg.use_vocoder.value = True
         fg.carrier_channel.value = 0
@@ -258,12 +260,13 @@ def test_workspace_session_wysiwyg_delete_compact_zarr_and_toml_cli_roundtrip(tm
             assert abs(float(g_row["seat_1_amp"]) - float(c_row["seat_1_amp"])) < 0.2
             assert abs(float(g_row["seat_2_amp"]) - float(c_row["seat_2_amp"])) < 0.2
     finally:
+        sw.fft_gui.return_full_spectra.value = False
         sw.fft_gui.return_amplitude.value = True
         sw.fft_gui.return_phase.value = False
         sw.fft_gui.return_z_score.value = True
         sw.fft_gui.return_lock_in.value = False
-        sw.fft_gui.use_vocoder.value = False
-        sw.fft_gui.query_carrier_peaks.value = False
+        sw.fft_gui.use_vocoder.value = True
+        sw.fft_gui.query_carrier_peaks.value = True
         sw.extract_cells_gui.include_dual_phase_unmix.value = False
         sw.extract_cells_gui.open_in_cell_explorer.value = True
         tools_mod.lag_align_channels_widget.channel_delays_s.value = "auto"
@@ -504,5 +507,168 @@ def test_double_click_workspace_results_restores_layers_and_explorer(tmp_path):
     finally:
         if sw.cell_explorer is not None:
             sw.cell_explorer.close()
+        sw.close()
+        app.processEvents()
+
+
+def test_attach_masks_from_tif_seg_npy_and_wysiwyg_detach(tmp_path):
+    """Attach Cellpose masks (.tif and _seg.npy) from Masks & Aggregate tab -> Workspace, .toml, Zarr, and WYSIWYG detach."""
+    from napari._qt.qt_event_loop import get_qapp
+    import zarr
+
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        img_p, msk_tif, mask_arr = _write_synthetic_3ch_tif_and_mask(tmp_path, T=32, H=16, W=16)
+
+        # Create a Cellpose-style `_seg.npy` dict file as well
+        seg_npy = tmp_path / "cellpose_demo_seg.npy"
+        np.save(str(seg_npy), {"masks": mask_arr.astype(np.uint16), "outlines": np.zeros_like(mask_arr)}, allow_pickle=True)
+
+        # Open movie to create Workspace (no masks attached yet)
+        sw.open_smart_movie(str(img_p), mode="Load to RAM")
+        app.processEvents()
+        ws_item = sw.results_tree.topLevelItem(0)
+        ws_dict = sw.results_dict[id(ws_item)]
+        assert "masks" not in ws_dict
+
+        # 1. Attach Cellpose `_masks.tif` via Masks & Aggregate -> Attach Masks
+        sw.select_tool("Masks & Aggregate", "Attach Masks")
+        am = sw.attach_masks_gui
+        am.mask_source.value = "From File (TIFF / PNG / NPY)"
+        am.mask_file.value = msk_tif
+        am.add_to_viewer.value = True
+        am()
+        app.processEvents()
+
+        assert "masks" in ws_dict and ws_dict["masks"].shape == (16, 16)
+        assert any(ws_item.child(i).text(0) == "masks" for i in range(ws_item.childCount()))
+        assert any(l.name == msk_tif.stem and type(l).__name__ == "Labels" for l in vm.layers)
+        assert "masks" in ws_item.text(1)
+
+        # Exported .toml immediately adapts `ingest` to include `masks = ...` (single-file & batch folder)
+        toml_single = sw.export_result_to_toml(show_dialog=False)
+        assert toml_single is not None
+        assert f'masks = "{msk_tif.resolve()}"' in toml_single
+        toml_batch = sw.export_result_to_toml(batch_folder_mode=True, show_dialog=False)
+        assert f'masks = "{tmp_path.resolve()}"' in toml_batch
+
+        # Write to Zarr includes `/masks`
+        z_out = tmp_path / "with_attached_masks.zarr"
+        sw.save_result_to_zarr(file_path=str(z_out), include_raw_timeseries=False, show_dialog=False)
+        zg = zarr.open_group(str(z_out), mode="r")
+        assert "masks" in zg and zg["masks"].shape == (16, 16)
+
+        # 2. Replace with Cellpose `_seg.npy` dict file (updates existing `masks` node in-place, no duplicate rows!)
+        am.mask_file.value = seg_npy
+        am.add_to_viewer.value = True
+        am()
+        app.processEvents()
+        mask_children = [ws_item.child(i) for i in range(ws_item.childCount()) if ws_item.child(i).text(0) == "masks"]
+        assert len(mask_children) == 1
+        assert f'masks = "{seg_npy.resolve()}"' in sw.export_result_to_toml(show_dialog=False)
+
+        # 3. WYSIWYG detach: deleting the `masks` row removes it from Workspace & exported .toml!
+        sw.results_tree.setCurrentItem(mask_children[0])
+        sw.delete_selected_result()
+        app.processEvents()
+        assert "masks" not in ws_dict
+        assert 'masks =' not in sw.export_result_to_toml(show_dialog=False)
+    finally:
+        sw.attach_masks_gui.mask_source.value = "From File (TIFF / PNG / NPY)"
+        sw.close()
+        app.processEvents()
+
+
+def test_fft_full_spectra_and_query_section_toggles(tmp_path):
+    """Verify FFT 'Full 4D Spectra' (default OFF) vs 'Query Carrier Features' (default ON, Vocoder ON) toggles."""
+    import inspect
+    import pytest
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        sw.show()
+        img_p, _, _ = _write_synthetic_3ch_tif_and_mask(tmp_path, T=48, H=16, W=16)
+        mov_lyr = sw.open_smart_movie(str(img_p), mode="Load to RAM")
+        app.processEvents()
+        vm.layers.selection.active = mov_lyr
+
+        sw.select_tool("Spectral", "FFT Features")
+        fg = sw.fft_gui
+
+        # 1. Check signature defaults: Full 4D Spectra OFF, Query Carrier Features ON, Vocoder ON
+        sig = inspect.signature(fg._function).parameters
+        assert sig["return_full_spectra"].default is False
+        assert sig["query_carrier_peaks"].default is True
+        assert sig["use_vocoder"].default is True
+
+        # Reset widget to defaults and verify progressive disclosure visibility
+        fg.return_full_spectra.value = False
+        fg.query_carrier_peaks.value = True
+        fg.use_vocoder.value = True
+        fg.return_lock_in.value = False
+        app.processEvents()
+
+        assert fg.return_amplitude.visible is False
+        assert fg.return_norm_amp.visible is False
+        assert fg.return_phase.visible is False
+        assert fg.return_z_score.visible is False
+        assert fg.carrier_channel.visible is True
+        assert fg.use_vocoder.visible is True
+        assert fg.compensate_channel_delays.visible is True
+        assert fg.return_lock_in.visible is True
+        assert fg.lock_in_phase_mode.visible is False
+
+        # 2. Running with default toggles produces compact 2D Vocoder maps ONLY (no 4D stacks!)
+        fg.use_gpu.value = False
+        fg.use_mhz_band.value = True
+        fg.min_freq_mhz.value = 20.0
+        fg.max_freq_mhz.value = 120.0
+        fg()
+        ws_item = sw.results_tree.topLevelItem(0)
+        _await(app, lambda: any(ws_item.child(i).text(0).startswith("FFT_Vocoder_") for i in range(ws_item.childCount())))
+        voc_item = next(ws_item.child(i) for i in range(ws_item.childCount()) if ws_item.child(i).text(0).startswith("FFT_Vocoder_"))
+        voc_dict = sw.results_dict[id(voc_item)]
+        assert "full_amplitude" not in voc_dict
+        assert "queried_amplitude" in voc_dict and voc_dict["queried_amplitude"].ndim == 3
+        assert "save_full_spectra = false" in sw.export_result_to_toml(show_dialog=False)
+
+        # 3. Turning ON 'Full 4D Spectra' reveals 4D controls and emits 4D stacks + `save_full_spectra = true`
+        vm.layers.selection.active = mov_lyr
+        fg.return_full_spectra.value = True
+        fg.query_carrier_peaks.value = False
+        app.processEvents()
+        assert fg.return_amplitude.visible is True
+        assert fg.return_z_score.visible is True
+        assert fg.carrier_channel.visible is False
+        assert fg.use_vocoder.visible is False
+        assert fg.return_lock_in.visible is False
+        fg()
+        _await(app, lambda: any(ws_item.child(i).text(0).startswith("FFT_Result_") for i in range(ws_item.childCount())))
+        full_item = next(ws_item.child(i) for i in range(ws_item.childCount()) if ws_item.child(i).text(0).startswith("FFT_Result_"))
+        full_dict = sw.results_dict[id(full_item)]
+        assert "full_amplitude" in full_dict and full_dict["full_amplitude"].ndim == 4
+        assert "save_full_spectra = true" in sw.export_result_to_toml(show_dialog=False)
+
+        # 4. Unchecking BOTH output sections raises a clean ValueError
+        vm.layers.selection.active = mov_lyr
+        fg.return_full_spectra.value = False
+        fg.query_carrier_peaks.value = False
+        with pytest.raises(ValueError, match="Enable at least one FFT output section"):
+            fg()
+    finally:
+        sw.fft_gui.return_full_spectra.value = False
+        sw.fft_gui.return_amplitude.value = True
+        sw.fft_gui.return_phase.value = False
+        sw.fft_gui.return_z_score.value = True
+        sw.fft_gui.query_carrier_peaks.value = True
+        sw.fft_gui.use_vocoder.value = True
+        sw.fft_gui.return_lock_in.value = False
         sw.close()
         app.processEvents()

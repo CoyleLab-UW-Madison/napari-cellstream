@@ -127,6 +127,7 @@ def test_five_workflow_tabs_and_100pct_tooltip_coverage():
         spec_items = [sw.spectral_combo.itemText(i) for i in range(sw.spectral_combo.count())]
         assert ["FFT Features", "CWT Features", "STFT Features", "Dual-Phase Unmix (Pixels)"] == spec_items[:4]
         ma_items = [sw.masks_agg_combo.itemText(i) for i in range(sw.masks_agg_combo.count())]
+        assert "Attach Masks" in ma_items
         assert "FM Auto-Segment (2D)" in ma_items
         assert "Extract Single-Cell Data" in ma_items
 
@@ -135,6 +136,7 @@ def test_five_workflow_tabs_and_100pct_tooltip_coverage():
             fft_mod.fft_gui_widget,
             cwt_mod.generate_cwt_features_widget,
             stft_mod.stft_gui_widget,
+            agg_mod.attach_masks_widget,
             agg_mod.extract_single_cell_widget,
             agg_mod.dual_phase_unmix_pixels_widget,
             tools_mod.downsample_gui_widget,
@@ -430,6 +432,7 @@ def test_cell_explorer_smart_defaults_and_full_fft_lock_in_z():
         fg.use_mhz_band.value = True
         fg.min_freq_mhz.value = 20.0
         fg.max_freq_mhz.value = 120.0
+        fg.return_full_spectra.value = True
         fg.return_amplitude.value = True
         fg.return_phase.value = True
         fg.return_z_score.value = True
@@ -482,12 +485,13 @@ def test_cell_explorer_smart_defaults_and_full_fft_lock_in_z():
         assert sw.cell_explorer.color_combo.currentText() == "ch0_freq_mhz"
         assert sw.cell_explorer.masks_layer_combo.currentText() == "target_masks"
     finally:
+        sw.fft_gui.return_full_spectra.value = False
         sw.fft_gui.return_amplitude.value = True
         sw.fft_gui.return_phase.value = False
         sw.fft_gui.return_z_score.value = True
         sw.fft_gui.return_lock_in.value = False
-        sw.fft_gui.use_vocoder.value = False
-        sw.fft_gui.query_carrier_peaks.value = False
+        sw.fft_gui.use_vocoder.value = True
+        sw.fft_gui.query_carrier_peaks.value = True
         sw.extract_cells_gui.include_dual_phase_unmix.value = False
         sw.extract_cells_gui.open_in_cell_explorer.value = True
         sw.close()
@@ -604,12 +608,13 @@ def test_lazy_movie_fft_vocoder_mean_adu_levels_and_all_cell_explorer_trace_mode
         app.processEvents()
         assert sw._last_custom_traces is None
     finally:
+        sw.fft_gui.return_full_spectra.value = False
         sw.fft_gui.return_amplitude.value = True
         sw.fft_gui.return_phase.value = False
         sw.fft_gui.return_z_score.value = True
         sw.fft_gui.return_lock_in.value = False
-        sw.fft_gui.use_vocoder.value = False
-        sw.fft_gui.query_carrier_peaks.value = False
+        sw.fft_gui.use_vocoder.value = True
+        sw.fft_gui.query_carrier_peaks.value = True
         sw.extract_cells_gui.include_dual_phase_unmix.value = False
         sw.extract_cells_gui.open_in_cell_explorer.value = True
         sw.close()

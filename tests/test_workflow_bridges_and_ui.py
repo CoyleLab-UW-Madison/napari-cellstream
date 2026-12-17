@@ -161,9 +161,11 @@ def test_smart_open_dt_sync_band_squeeze_shapes_and_toml(tmp_path):
         # 3a. FFT with max_freq_mhz + _attrs provenance
         vm.layers.selection.active = lyr_4d
         fft_mod.fft_gui_widget.use_gpu.value = False
+        fft_mod.fft_gui_widget.return_full_spectra.value = True
         fft_mod.fft_gui_widget.max_freq_mhz.value = 60.0
         fft_mod.fft_gui_widget()
         _await_condition(app, lambda: "FFT_z_score" in [l.name for l in vm.layers])
+        fft_mod.fft_gui_widget.return_full_spectra.value = False
 
         # 3b. CWT with use_mhz_band=True + 4D viewer squeezing (banks==1 -> 4D T,C,Y,X layer, canonical 4D ch dict)
         vm.layers.selection.active = lyr_4d
@@ -259,6 +261,8 @@ def test_lazy_uint16_stream_gui_widgets_end_to_end(tmp_path):
 
         vm.layers.selection.active = lyr
         fft_mod.fft_gui_widget.use_gpu.value = False
+        fft_mod.fft_gui_widget.return_full_spectra.value = True
+        fft_mod.fft_gui_widget.query_carrier_peaks.value = False
         fft_mod.fft_gui_widget.normalize_histogram.value = True
         fft_mod.fft_gui_widget.downsample_by.value = 1.0
         fft_mod.fft_gui_widget.max_freq_mhz.value = 0.0
@@ -266,6 +270,8 @@ def test_lazy_uint16_stream_gui_widgets_end_to_end(tmp_path):
         fft_mod.fft_gui_widget()
         _await_condition(app, lambda: "FFT_z_score" in [l.name for l in vm.layers])
         assert vm.layers["FFT_z_score"].data.shape == (12, 2, 24, 24)
+        fft_mod.fft_gui_widget.return_full_spectra.value = False
+        fft_mod.fft_gui_widget.query_carrier_peaks.value = True
 
         # Clean None return / cancel must not fail handlers
         assert sw.handle_fft_result(None) is None

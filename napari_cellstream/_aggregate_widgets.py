@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import math
 import os
+import pathlib
+from pathlib import Path
 from typing import Any, Optional
 
 from magicgui import magicgui
@@ -1210,3 +1212,159 @@ dual_phase_unmix_pixels_widget._get_selected_result_cb = None
 dual_phase_unmix_pixels_widget.sync_unmix_ui = _sync_pixel_unmix_ui
 dual_phase_unmix_pixels_widget.seat_2_source.changed.connect(_sync_pixel_unmix_ui)
 _sync_pixel_unmix_ui()
+
+
+def load_mask_array_from_file(path: str | Path) -> np.ndarray:
+    """
+    Load an external 2D/3D integer segmentation mask (Cellpose `_masks.tif`/`_seg.npy`,
+    PNG, TIFF, or NumPy `.npy`/`.npz`) into a clean `int32` label array.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Mask file not found: {p}")
+
+    suf = p.suffix.lower()
+    arr = None
+    if suf == ".npy":
+        loaded = np.load(str(p), allow_pickle=True)
+        if isinstance(loaded, np.ndarray) and loaded.ndim == 0 and isinstance(loaded.item(), dict):
+            d = loaded.item()
+            for key in ("masks", "labels", "mask", "label"):
+                if key in d and d[key] is not None:
+                    arr = np.asarray(d[key])
+                    break
+            if arr is None:
+                raise ValueError(f"Cellpose/NumPy dict '{p.name}' has no 'masks' or 'labels' key.")
+        else:
+            arr = np.asarray(loaded)
+    elif suf == ".npz":
+        with np.load(str(p), allow_pickle=False) as z:
+            for key in ("masks", "labels", "mask", "label"):
+                if key in z:
+                    arr = np.asarray(z[key])
+                    break
+            if arr is None and len(z.files) > 0:
+                arr = np.asarray(z[z.files[0]])
+    elif suf in (".tif", ".tiff"):
+        import tifffile
+
+        arr = np.asarray(tifffile.imread(str(p)))
+    else:
+        try:
+            import imageio.v3 as iio
+
+            arr = np.asarray(iio.imread(str(p)))
+        except Exception:
+            from PIL import Image as PILImage
+
+            arr = np.asarray(PILImage.open(str(p)))
+
+    if arr is None:
+        raise ValueError(f"Could not decode segmentation mask array from '{p}'.")
+    arr = np.squeeze(arr)
+    if arr.ndim < 2 or arr.ndim > 3:
+        raise ValueError(f"Expected a 2D (Y, X) or 3D (T/Z, Y, X) label mask, got shape {tuple(arr.shape)}.")
+    if np.issubdtype(arr.dtype, np.floating):
+        arr = np.rint(np.nan_to_num(arr, nan=0.0))
+    return arr.astype(np.int32, copy=False)
+
+
+@magicgui(
+    call_button="Attach Masks to Workspace",
+    mask_source={
+        "label": "mask source",
+        "choices": ["From File (TIFF / PNG / NPY)", "From Napari Labels Layer"],
+        "tooltip": (
+            "Choose where to load external segmentation masks from:\n"
+            "• From File: Browse for a Cellpose `_masks.tif`, `_seg.npy`, `.png`, or `.npy` mask file on disk (auto-wires `masks = ...` into the Workspace's `ingest` `.toml` stage!).\n"
+            "• From Napari Labels Layer: Bind an already-loaded napari Labels layer to the active Workspace."
+        ),
+    },
+    mask_file={
+        "label": "mask file",
+        "widget_type": "FileEdit",
+        "mode": "r",
+        "filter": "Mask Files (*.tif *.tiff *.png *.npy *.npz);;All Files (*)",
+        "tooltip": (
+            "Path to an external Cellpose or custom integer mask file (`.tif`, `.tiff`, `.png`, `.npy`, Cellpose `_seg.npy`, or `.npz`).\n"
+            "Its path is saved on the Workspace's `ingest` step so `Export .toml` automatically ingests your masks."
+        ),
+    },
+    labels_layer_name={
+        "label": "napari labels layer",
+        "choices": _labels_layer_choices,
+        "tooltip": (
+            "Existing napari Labels layer to bind to the active Workspace (its source path is preserved for `.toml` export when loaded from disk)."
+        ),
+        "visible": False,
+    },
+    add_to_viewer={
+        "label": "add as Labels layer",
+        "tooltip": (
+            "Also display the attached mask as a napari Labels layer overlaid on your movie.\n"
+            "Default: True."
+        ),
+    },
+)
+def attach_masks_widget(
+    mask_source: str = "From File (TIFF / PNG / NPY)",
+    mask_file: pathlib.Path = pathlib.Path(""),
+    labels_layer_name: str = "Auto (Active / Latest Labels)",
+    add_to_viewer: bool = True,
+):
+    """Attach external Cellpose / TIFF / NPY masks (or an existing Labels layer) to the active Workspace."""
+    viewer = current_viewer()
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found.")
+
+    if str(mask_source).startswith("From File"):
+        raw_p = str(mask_file or "").strip()
+        if not raw_p or raw_p == ".":
+            raise ValueError("Choose a mask file (`.tif`, `.png`, `.npy`, or Cellpose `_seg.npy`) first.")
+        p = Path(raw_p).expanduser().resolve()
+        masks_arr = load_mask_array_from_file(p)
+        mask_path = str(p)
+        stem = p.stem
+        if stem.lower().endswith("_seg"):
+            stem = stem[:-4]
+        layer_name = stem or "Attached_Masks"
+        do_add_layer = bool(add_to_viewer)
+    else:
+        lbl_layer = _resolve_labels_layer(viewer, labels_layer_name)
+        masks_arr = _normalize_mask_array(lbl_layer.data, erode_rim_px=0).astype(np.int32, copy=False)
+        src_p = getattr(getattr(lbl_layer, "source", None), "path", None)
+        if not src_p:
+            src_p = (getattr(lbl_layer, "metadata", None) or {}).get("source_path")
+        mask_path = os.path.abspath(str(src_p)) if src_p else None
+        layer_name = str(lbl_layer.name)
+        do_add_layer = False
+
+    uniq = np.unique(masks_arr)
+    n_cells = int(np.sum(uniq > 0))
+    if n_cells == 0:
+        raise ValueError(f"Mask '{layer_name}' contains no positive cell label IDs (> 0).")
+
+    return {
+        "action": "attach_workspace_masks",
+        "masks": masks_arr,
+        "mask_path": mask_path,
+        "layer_name": layer_name,
+        "add_to_viewer": do_add_layer,
+        "n_cells": n_cells,
+    }
+
+
+def _sync_attach_masks_ui(*_) -> None:
+    w = attach_masks_widget
+    from_file = str(w.mask_source.value).startswith("From File")
+    w.mask_file.visible = from_file
+    w.mask_file.enabled = from_file
+    w.add_to_viewer.visible = from_file
+    w.add_to_viewer.enabled = from_file
+    w.labels_layer_name.visible = not from_file
+    w.labels_layer_name.enabled = not from_file
+
+
+attach_masks_widget.sync_ui = _sync_attach_masks_ui
+attach_masks_widget.mask_source.changed.connect(_sync_attach_masks_ui)
+_sync_attach_masks_ui()

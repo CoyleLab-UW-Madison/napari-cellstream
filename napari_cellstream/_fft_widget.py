@@ -118,80 +118,97 @@ _LOCK_IN_MODE_TIP = (
             "Default: 1.0. Lower to 0.5 for rapid exploratory passes on large 1608×1608 FOVs."
         ),
     },
-    return_amplitude={
+    return_full_spectra={
+        "label": "Full 4D Spectra",
         "tooltip": (
-            "Output full `(F, C, Y, X)` FFT amplitude spectrum stack.\n"
-            "Default: True. Uncheck if you only need compact 2D carrier-queried / Lock-In maps."
+            "Compute & return full 4D `(F, C, Y, X)` frequency stacks (e.g. for False-Color spectra or inspecting all bins).\n"
+            "Default: False (saves GBs of RAM & speeds up FFT when you only need 2D queried / Vocoder / Lock-In maps)."
         ),
     },
+    return_amplitude={
+        "label": "  amplitude (4D)",
+        "tooltip": (
+            "Output full `(F, C, Y, X)` FFT amplitude spectrum stack.\n"
+            "Default: True when 'Full 4D Spectra' is enabled."
+        ),
+        "visible": False,
+    },
     return_norm_amp={
+        "label": "  norm amplitude (4D)",
         "tooltip": (
             "Output `(F, C, Y, X)` fraction-of-total-spectrum amplitude (`|FFT| / sum(|FFT|)`).\n"
             "Default: False. Enable to compare relative spectral concentration across brightness levels."
         ),
+        "visible": False,
     },
     return_phase={
+        "label": "  phase (4D)",
         "tooltip": (
             "Output `(F, C, Y, X)` raw Fourier phase stack in (−π, π] radians.\n"
             "Default: False. Note: Lock-In computes phase internally even if you leave this unchecked."
         ),
+        "visible": False,
     },
     return_z_score={
+        "label": "  Z-score (4D)",
         "tooltip": (
             "Output `(F, C, Y, X)` per-pixel spectral SNR Z-score stack.\n"
-            "Default: True. Highlights narrowband oscillators above broadband photon shot noise."
+            "Default: True when 'Full 4D Spectra' is enabled."
         ),
+        "visible": False,
     },
     query_carrier_peaks={
-        "label": "query carrier peaks (2D maps)",
+        "label": "Query Carrier Features (2D Maps)",
         "tooltip": (
             "Extract compact 2D carrier-locked peak maps (`queried_amplitude`, `queried_z_score`, `frequencies_mhz`, `queried_phase_difference`) "
             "at each pixel's dominant frequency in `carrier_channel`.\n"
-            "Default: False (enabled automatically when `return lock-in` is checked)."
+            "Default: True (fast, compact 2D maps for FM barcodes, Single-Cell Explorer, and Lock-In)."
         ),
     },
     carrier_channel={
+        "label": "  carrier channel",
         "min": 0,
         "max": 16,
         "tooltip": (
             "Channel index of the primary MinDE wave carrier (usually 0 = MinD).\n"
             "Default: 0. All other channels are queried & phase-demodulated at this channel's local wave frequency and phase."
         ),
-        "visible": False,
+        "visible": True,
     },
     use_vocoder={
-        "label": "use phase vocoder (sub-bin + CFAR)",
+        "label": "  use phase vocoder (sub-bin + CFAR)",
         "tooltip": (
             "Upgrade peak querying to the 2-subwindow Hann Phase Vocoder (`vocoder=True`) for sub-bin mHz accuracy, "
             "physical ADU amplitude, and main-lobe/2nd-harmonic excluded Rayleigh-CFAR Z-scores.\n"
-            "Default: False. Recommended ON for quantitative FM barcodes and biosensor titrations."
+            "Default: True. Recommended ON for quantitative FM barcodes and biosensor titrations."
         ),
-        "visible": False,
+        "visible": True,
     },
     compensate_channel_delays={
-        "label": "compensate camera delays",
+        "label": "  compensate camera delays",
         "tooltip": (
             "Subtract sequential exposure-midpoint time offsets (`channel_delays_s` from ND2/OME metadata) before computing phase lags & Lock-In.\n"
             "Default: True. Prevents artificial ~5–10° phase shifts on sequential multi-channel acquisitions."
         ),
-        "visible": False,
+        "visible": True,
     },
     return_lock_in={
-        "label": "return lock-in",
+        "label": "  return lock-in",
         "tooltip": (
             "Compute static carrier-locked complex demodulation (`lock_in`, plus internal Cartesian `lock_in_x`, `lock_in_y` for "
             "downstream Spatial Lock-In & 2×2 Dual-Phase Unmixing).\n"
             "Default: False. Enable for weak reporters buried in cytosolic shot noise or dual-seat multiplexing."
         ),
+        "visible": True,
     },
     lock_in_phase_mode={
-        "label": "lock-in mode",
+        "label": "    lock-in mode",
         "choices": ["dual_phase", "in_phase", "anti_phase", "custom_angle"],
         "tooltip": _LOCK_IN_MODE_TIP,
         "visible": False,
     },
     lock_in_angle_deg={
-        "label": "seat angle (deg)",
+        "label": "    seat angle (deg)",
         "min": -180.0,
         "max": 180.0,
         "step": 1.0,
@@ -203,7 +220,7 @@ _LOCK_IN_MODE_TIP = (
         "visible": False,
     },
     return_lock_in_phase={
-        "label": "return lock-in phase",
+        "label": "    return lock-in phase",
         "tooltip": (
             "Also output 2D signed carrier-relative phase lag map `lock_in_phase` in (−π, π] radians (displayed in `twilight`).\n"
             "Default: False. Enable to inspect front-seat (~0°) vs. back-seat (~−34° to −40°) phase separation visually."
@@ -223,13 +240,14 @@ def fft_gui_widget(
     blocks: str = "auto",
     use_gpu: bool = False,
     downsample_by: float = 1.0,
+    return_full_spectra: bool = False,
     return_amplitude: bool = True,
     return_norm_amp: bool = False,
     return_phase: bool = False,
     return_z_score: bool = True,
-    query_carrier_peaks: bool = False,
+    query_carrier_peaks: bool = True,
     carrier_channel: int = 0,
-    use_vocoder: bool = False,
+    use_vocoder: bool = True,
     compensate_channel_delays: bool = True,
     return_lock_in: bool = False,
     lock_in_phase_mode: str = "dual_phase",
@@ -246,18 +264,22 @@ def fft_gui_widget(
         raise RuntimeError("No active image layer selected")
 
     fft_features_to_process = []
-    if return_amplitude:
-        fft_features_to_process.append("full_amplitude")
-    if return_norm_amp:
-        fft_features_to_process.append("normalized_amplitude")
-    if return_phase:
-        fft_features_to_process.append("phase")
-    if return_z_score:
-        fft_features_to_process.append("z_score")
+    if bool(return_full_spectra):
+        if return_amplitude:
+            fft_features_to_process.append("full_amplitude")
+        if return_norm_amp:
+            fft_features_to_process.append("normalized_amplitude")
+        if return_phase:
+            fft_features_to_process.append("phase")
+        if return_z_score:
+            fft_features_to_process.append("z_score")
 
     do_query = bool(query_carrier_peaks or return_lock_in)
     if not fft_features_to_process and not do_query:
-        fft_features_to_process = ["full_amplitude", "z_score"]
+        raise ValueError(
+            "Enable at least one FFT output section: 'Full 4D Spectra' (with >= 1 feature checked) "
+            "or 'Query Carrier Features (2D Maps)'."
+        )
 
     from cellstream.utils import empty_device_cache, get_compute_device
 
@@ -306,15 +328,22 @@ def fft_gui_widget(
     input_bytes = n_elems * (scale_sq * 4.0 if ds_scale is not None else float(src_itemsize))
     c_len = 1 if int(raw_data.ndim) == 3 else int(raw_data.shape[1])
     h_raw, w_raw = int(raw_data.shape[-2]), int(raw_data.shape[-1])
-    n_stack_maps = len(fft_features_to_process) + (1 if (do_query and not use_vocoder and "phase" not in fft_features_to_process) else 0)
-    output_bytes = (
-        float(max_bin_eff)
-        * float(c_len)
-        * float(h_raw * w_raw)
-        * scale_sq
-        * 4.0
-        * float(max(1, n_stack_maps))
+    n_stack_maps = len(fft_features_to_process) + (
+        3 if (do_query and not use_vocoder and not fft_features_to_process)
+        else (1 if (do_query and not use_vocoder and "phase" not in fft_features_to_process) else 0)
     )
+    if n_stack_maps > 0:
+        output_bytes = (
+            float(max_bin_eff)
+            * float(c_len)
+            * float(h_raw * w_raw)
+            * scale_sq
+            * 4.0
+            * float(n_stack_maps)
+        )
+    else:
+        # Compact 2D queried / Vocoder / Lock-In maps only (~12 float32 maps per channel)
+        output_bytes = float(c_len) * float(h_raw * w_raw) * scale_sq * 4.0 * 12.0
     proceed, ds_eff = resolve_ram_budget_or_prompt(
         "FFT", input_bytes + output_bytes + 512 * 1024**2, ds_scale
     )
@@ -487,6 +516,7 @@ def fft_gui_widget(
                     "window": str(window),
                     "normalize_histogram": bool(normalize_histogram),
                     "downsample_by": float(ds_scale if ds_scale is not None else downsample_by),
+                    "return_full_spectra": bool(return_full_spectra and bool(fft_features_to_process)),
                     "fft_features_to_process": list(fft_features_to_process),
                     "query_carrier_peaks": bool(do_query),
                     "carrier_index": int(car_ch),
@@ -597,19 +627,38 @@ def _sync_fft_band_ui(source: str = "init") -> None:
         fft_gui_widget._syncing_band = False
 
 
-def _sync_fft_query_lock_in_ui(*_) -> None:
-    w = fft_gui_widget
-    show_li = bool(w.return_lock_in.value)
-    show_q = bool(w.query_carrier_peaks.value) or show_li
-    for sub in (w.carrier_channel, w.use_vocoder, w.compensate_channel_delays):
-        sub.visible = show_q
-        sub.enabled = show_q
-    for sub in (w.lock_in_phase_mode, w.return_lock_in_phase):
-        sub.visible = show_li
-        sub.enabled = show_li
-    show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")
-    w.lock_in_angle_deg.visible = show_ang
-    w.lock_in_angle_deg.enabled = show_ang
+fft_gui_widget._syncing_sections = False
+
+
+def _sync_fft_query_lock_in_ui(source: str = "init") -> None:
+    if getattr(fft_gui_widget, "_syncing_sections", False):
+        return
+    fft_gui_widget._syncing_sections = True
+    try:
+        w = fft_gui_widget
+        show_full = bool(w.return_full_spectra.value)
+        for sub in (w.return_amplitude, w.return_norm_amp, w.return_phase, w.return_z_score):
+            sub.visible = show_full
+            sub.enabled = show_full
+
+        if source == "query" and not bool(w.query_carrier_peaks.value) and bool(w.return_lock_in.value):
+            w.return_lock_in.value = False
+        elif source == "lock_in" and bool(w.return_lock_in.value) and not bool(w.query_carrier_peaks.value):
+            w.query_carrier_peaks.value = True
+
+        show_q = bool(w.query_carrier_peaks.value)
+        show_li = show_q and bool(w.return_lock_in.value)
+        for sub in (w.carrier_channel, w.use_vocoder, w.compensate_channel_delays, w.return_lock_in):
+            sub.visible = show_q
+            sub.enabled = show_q
+        for sub in (w.lock_in_phase_mode, w.return_lock_in_phase):
+            sub.visible = show_li
+            sub.enabled = show_li
+        show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")
+        w.lock_in_angle_deg.visible = show_ang
+        w.lock_in_angle_deg.enabled = show_ang
+    finally:
+        fft_gui_widget._syncing_sections = False
 
 
 fft_gui_widget.sync_band_ui = _sync_fft_band_ui
@@ -619,8 +668,9 @@ fft_gui_widget.min_freq_mhz.changed.connect(lambda *_: _sync_fft_band_ui("freq")
 fft_gui_widget.max_freq_mhz.changed.connect(lambda *_: _sync_fft_band_ui("freq"))
 fft_gui_widget.min_bin.changed.connect(lambda *_: _sync_fft_band_ui("bin"))
 fft_gui_widget.max_bin.changed.connect(lambda *_: _sync_fft_band_ui("bin"))
-fft_gui_widget.query_carrier_peaks.changed.connect(_sync_fft_query_lock_in_ui)
-fft_gui_widget.return_lock_in.changed.connect(_sync_fft_query_lock_in_ui)
-fft_gui_widget.lock_in_phase_mode.changed.connect(_sync_fft_query_lock_in_ui)
+fft_gui_widget.return_full_spectra.changed.connect(lambda *_: _sync_fft_query_lock_in_ui("full"))
+fft_gui_widget.query_carrier_peaks.changed.connect(lambda *_: _sync_fft_query_lock_in_ui("query"))
+fft_gui_widget.return_lock_in.changed.connect(lambda *_: _sync_fft_query_lock_in_ui("lock_in"))
+fft_gui_widget.lock_in_phase_mode.changed.connect(lambda *_: _sync_fft_query_lock_in_ui("mode"))
 _sync_fft_band_ui("init")
-_sync_fft_query_lock_in_ui()
+_sync_fft_query_lock_in_ui("init")
