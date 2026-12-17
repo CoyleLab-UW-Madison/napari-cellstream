@@ -11,7 +11,7 @@ Every tooltip follows the 3-part CellStream convention:
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import Any, Mapping
 
 
 IMAGE_TOOL_TOOLTIPS: dict[str, dict[str, str]] = {
@@ -22,7 +22,7 @@ IMAGE_TOOL_TOOLTIPS: dict[str, dict[str, str]] = {
         ),
         "is_mask": (
             "Use nearest-neighbor interpolation instead of bilinear/area averaging.\n"
-            "Default: False (for intensity movies). Check True when downsampling integer cell Masks/Labels so label IDs are not blended!"
+            "Default: False (for intensity movies). Check True when downsampling integer cell Masks/Labels so label IDs are not blended."
         ),
     },
     "lag_align_channels_widget": {
@@ -103,7 +103,7 @@ IMAGE_TOOL_TOOLTIPS: dict[str, dict[str, str]] = {
     "image_registration_widget": {
         "reg_channel": (
             "Channel index used to measure frame-to-frame stage drift.\n"
-            "Default: 0. In `WAVE_SAFE` mode, temporal low-pass averaging removes traveling MinDE waves before measuring drift!"
+            "Default: 0. In `WAVE_SAFE` mode, temporal low-pass averaging removes traveling MinDE waves before measuring drift."
         ),
         "use_gpu": (
             "Accelerate `WAVE_SAFE` / phase-correlation registration on GPU.\n"
@@ -296,7 +296,7 @@ TOOLS_3D_TOOLTIPS: dict[str, dict[str, str]] = {
         "start_frame": "First movie frame index included in the rendered 3D wave movie. Default: 0.",
         "num_frames": "Number of source frames rendered in the volumetric cutaway movie. Default: 60.",
         "frame_stride": "Frame step between rendered timepoints (1 = every frame). Default: 1.",
-        "subframe_interp": "Number of smooth temporal interpolation steps inserted between raw frames for silky wave playback. Default: 1.",
+        "subframe_interp": "Number of smooth temporal interpolation steps inserted between raw frames for smooth wave playback. Default: 1.",
         "cutaway_deg": "Cutaway wedge angle (degrees) exposing internal endomembrane/cytoplasmic 3D wave propagation. Default: 90°.",
         "elevation_deg": "Camera elevation tilt angle (degrees). Default: 25°.",
         "rock_angle_deg": "Gentle horizontal camera rocking amplitude (degrees) adding 3D depth parallax during wave playback. Default: 15°.",
@@ -352,7 +352,7 @@ LONG_MOVIE_TOOLTIPS: dict[str, dict[str, str]] = {
 }
 
 
-def apply_tooltips_to_widget(widget, tooltip_map: Mapping[str, str]) -> None:
+def apply_tooltips_to_widget(widget: Any, tooltip_map: Mapping[str, str]) -> None:
     """Apply plain-English tooltips onto a magicgui `FunctionGui` and its native Qt children."""
     for name, tip in tooltip_map.items():
         if not tip:
@@ -364,6 +364,7 @@ def apply_tooltips_to_widget(widget, tooltip_map: Mapping[str, str]) -> None:
             sub.tooltip = tip
         except Exception:
             pass
+        # Propagate tooltip text onto the underlying native QWidget so Qt hover popups match
         native = getattr(sub, "native", None)
         if native is not None and hasattr(native, "setToolTip"):
             try:
@@ -372,7 +373,10 @@ def apply_tooltips_to_widget(widget, tooltip_map: Mapping[str, str]) -> None:
                 pass
 
 
-def apply_module_tooltips(widgets_by_name: Mapping[str, object], catalog: Mapping[str, Mapping[str, str]]) -> None:
+def apply_module_tooltips(
+    widgets_by_name: Mapping[str, object],
+    catalog: Mapping[str, Mapping[str, str]],
+) -> None:
     """Batch-apply tooltip catalogs to a dict of `{widget_name: magicgui_widget}`."""
     for w_name, tip_map in catalog.items():
         w = widgets_by_name.get(w_name)

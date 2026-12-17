@@ -8,10 +8,12 @@ Note that wavelet scale is inversely related to frequency: smaller scales probe
 faster oscillations (higher `mHz`) and larger scales probe slower oscillations.
 """
 
+from typing import Any, Dict, List, Optional
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
-from napari.layers import Image
 from napari import current_viewer
+from napari.layers import Image
 from napari.qt.threading import thread_worker
 import numpy as np
 import torch
@@ -265,9 +267,9 @@ def generate_cwt_features_widget(
     lock_in_smooth_frames: int = 5,
     return_lock_in_phase: bool = False,
     wavelet_choice: str = "gmw",
-    wavelet_parameters=None,
+    wavelet_parameters: Any = None,
     nv: int = 32,
-):
+) -> Any:
     """Launch a background `@thread_worker` running `generate_cwt_image_cellstreams`."""
     viewer = current_viewer()
     if viewer is None:
@@ -327,6 +329,7 @@ def generate_cwt_features_widget(
 
     wavelet = wavelet_choice if wavelet_parameters is None else (wavelet_choice, wavelet_parameters)
 
+    # Estimate effective frame count and sampling rate after temporal decimation (`temporal_stride`)
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
     fs_hz = acq.get("fs_hz")
@@ -340,6 +343,8 @@ def generate_cwt_features_widget(
     max_scale_eff = int(max_scale)
     convert_mhz_eff = bool(convert_to_mhz)
 
+    # Translate physical mHz bounds into Generalized Morse Wavelet scale indices
+    # (note: smaller wavelet scales probe faster oscillations, larger scales probe slower waves)
     if use_mhz_band:
         if fs_eff is None:
             raise RuntimeError("Physical mHz band requires dt_s / fs_hz in the active layer metadata.")
@@ -363,7 +368,9 @@ def generate_cwt_features_widget(
     sampling = {"fs": float(fs_hz), "N": int(T)} if (convert_mhz_eff and fs_hz) else None
     generate_cwt_features_widget._abort_flag = False
 
-    channel_outputs = {}
+    # Retain internal Cartesian `(lock_in_x, lock_in_y)` phasors when lock-in is enabled so downstream
+    # cell-mask pooling cancels out-of-phase shot noise before taking amplitude or unmixing dual-phase seats
+    channel_outputs: Dict[int, List[str]] = {}
     for c in range(C):
         channel_returns = []
         if return_amplitude:
@@ -402,12 +409,12 @@ def generate_cwt_features_widget(
     )
 
     @thread_worker
-    def _cwt_worker():
+    def _cwt_worker() -> Any:
         import cellstream.cwt.utils as cwt_utils
 
         original_tqdm = getattr(cwt_utils, "tqdm", None)
 
-        def _cwt_tqdm(iterable=None, total=None, **kwargs):
+        def _cwt_tqdm(iterable: Any = None, total: Optional[int] = None, **kwargs: Any) -> Any:
             return MockTqdm(iterable=iterable, total=total, desc="Computing CWT blocks")
 
         cwt_utils.tqdm = _cwt_tqdm
@@ -415,7 +422,7 @@ def generate_cwt_features_widget(
         try:
             read_state = {"init": False, "last": 0}
 
-            def _read_prog(done, total):
+            def _read_prog(done: int, total: int) -> None:
                 if getattr(generate_cwt_features_widget, "_abort_flag", False):
                     raise RuntimeError("Job cancelled by user.")
                 if not read_state["init"]:
@@ -506,7 +513,7 @@ def generate_cwt_features_widget(
 
     worker = _cwt_worker()
 
-    def do_cancel():
+    def do_cancel() -> None:
         generate_cwt_features_widget._abort_flag = True
         cancel_cwt_button.text = "Cancelling..."
         cancel_cwt_button.enabled = False
@@ -517,7 +524,7 @@ def generate_cwt_features_widget(
     cancel_cwt_button.show()
     cancel_cwt_button.changed.connect(do_cancel)
 
-    def cleanup():
+    def cleanup() -> None:
         pbar.close()
         cancel_cwt_button.hide()
         try:
@@ -536,6 +543,7 @@ generate_cwt_features_widget._syncing_band = False
 
 
 def _sync_cwt_band_ui(source: str = "init") -> None:
+    """Keep CWT physical `mHz` bounds and inverse wavelet scale indices synchronized with movie timing."""
     w = generate_cwt_features_widget
     if getattr(w, "_syncing_band", False):
         return
@@ -610,7 +618,8 @@ def _sync_cwt_band_ui(source: str = "init") -> None:
         w._syncing_band = False
 
 
-def _sync_cwt_lock_in_ui(*_) -> None:
+def _sync_cwt_lock_in_ui(*_: Any) -> None:
+    """Toggle visibility of lock-in projection and smoothing controls based on `return_lock_in`."""
     w = generate_cwt_features_widget
     show_li = bool(w.return_lock_in.value)
     for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):

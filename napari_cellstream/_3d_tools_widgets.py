@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import gc
-import tempfile
 from pathlib import Path
+import tempfile
+from typing import Any, Dict, Optional
 
 from magicgui import magicgui
 import matplotlib.image as mpimg
@@ -21,7 +22,8 @@ _VIEWER_5D_CACHE: dict[int, dict] = {}
 _VIEWER_VOCODER3D_CACHE: dict[int, dict] = {}
 
 
-def set_viewer_5d_cache(viewer, vol_5d, acq_meta: dict, scale=None) -> None:
+def set_viewer_5d_cache(viewer: Any, vol_5d: Any, acq_meta: dict, scale: Optional[Any] = None) -> None:
+    """Cache the active 5D `(T, Z, C, Y, X)` volume for rapid 3D cutaway wave movie rendering."""
     if viewer is None:
         return
     _VIEWER_5D_CACHE[id(viewer)] = {
@@ -31,7 +33,15 @@ def set_viewer_5d_cache(viewer, vol_5d, acq_meta: dict, scale=None) -> None:
     }
 
 
-def set_viewer_vocoder3d_cache(viewer, freq_zyx, z_score_zyx, structural_zyx, masks_3d, meta: dict) -> None:
+def set_viewer_vocoder3d_cache(
+    viewer: Any,
+    freq_zyx: Any,
+    z_score_zyx: Any,
+    structural_zyx: Any,
+    masks_3d: Any,
+    meta: dict,
+) -> None:
+    """Cache 3D FM vocoder maps and domain labels so raycast and cutaway tools can reuse them."""
     if viewer is None:
         return
     _VIEWER_VOCODER3D_CACHE[id(viewer)] = {
@@ -43,7 +53,8 @@ def set_viewer_vocoder3d_cache(viewer, freq_zyx, z_score_zyx, structural_zyx, ma
     }
 
 
-def _extract_acq_params(layer) -> tuple[dict, float, tuple[float, float, float], list | None]:
+def _extract_acq_params(layer: Any) -> tuple[dict, float, tuple[float, float, float], list | None]:
+    """Extract acquisition dictionary, frame interval `dt_s`, `(dz, dy, dx)` voxel spacing, and channel delays."""
     layer_meta = getattr(layer, "metadata", None) or {}
     acq = dict(layer_meta.get("acquisition", {}) or {}) if isinstance(layer_meta, dict) else {}
     dt_s = float(acq.get("dt_s") or (1.0 / float(acq["fs_hz"]) if acq.get("fs_hz") else 1.0))
@@ -82,7 +93,8 @@ def register_3d_widget(
     upsample_factor: int = 6,
     align_channel_lag: bool = True,
     use_gpu: bool = True,
-):
+) -> Any:
+    """Register a 5D `(T, Z, C, Y, X)` volume with wave-safe temporal block averaging and optional channel lag alignment."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -103,7 +115,7 @@ def register_3d_widget(
     pbar, emitter, _ = _setup_progress(register_3d_widget, "3D Z-Stack Registration (dZ, dY, dX)...")
 
     @thread_worker
-    def _reg3d_worker():
+    def _reg3d_worker() -> Dict[str, Any]:
         from cellstream.registration import (
             apply_shifts_to_volume_3d,
             build_shifts_3d_dataframe,
@@ -121,6 +133,9 @@ def register_3d_widget(
         try:
             with torch.no_grad():
                 from cellstream.utils import empty_device_cache, get_compute_device
+
+                # Average temporal blocks of `temporal_block_s` seconds before 3D phase correlation
+                # so traveling intracellular MinDE waves cancel out and only true tissue drift is measured
                 ch_np = np.ascontiguousarray(raw_data[:, :, car_ch : car_ch + 1], dtype=np.float32)
                 use_dev = get_compute_device(use_gpu=bool(use_gpu))
                 try:
@@ -274,7 +289,8 @@ def volumetric_vocoder_3d_widget(
     segment_3d_domains: bool = True,
     voxel_batch_size: str = "auto",
     use_gpu: bool = True,
-):
+) -> Any:
+    """Compute memory-bounded Z-slabbed 3D Phase Vocoder FM barcodes and optional 3D iso-frequency domain masks."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -291,7 +307,7 @@ def volumetric_vocoder_3d_widget(
     pbar, emitter, _ = _setup_progress(volumetric_vocoder_3d_widget, "3D Volumetric FM Barcode...")
 
     @thread_worker
-    def _vocoder3d_worker():
+    def _vocoder3d_worker() -> Dict[str, Any]:
         from cellstream.compartments import segment_isofreq_objects_3d
         from cellstream.spectral import generate_vocoder_features
         from cellstream.viz3d import render_optical_slice_fm
@@ -465,12 +481,13 @@ def raycast_3d_widget(
     z_min: float = 4.5,
     turntable_frames: int = 36,
     max_grid_size: int = 160,
-):
+) -> Any:
+    """Render 3D volumetric raycast projections and 360-degree / cutaway turntable animations from 3D FM maps."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
 
-    def _find_layer(exact_name: str, fallback_substr: str):
+    def _find_layer(exact_name: str, fallback_substr: str) -> Optional[Any]:
         for lyr in viewer.layers:
             if lyr.name == exact_name:
                 return lyr
@@ -512,7 +529,7 @@ def raycast_3d_widget(
     pbar, emitter, _ = _setup_progress(raycast_3d_widget, "Rendering 3D Raycast...")
 
     @thread_worker
-    def _raycast_worker():
+    def _raycast_worker() -> Dict[str, Any]:
         from cellstream.viz3d import render_volumetric_raycast, save_volumetric_showcase_card
 
         mode_l = str(render_mode).lower()
@@ -649,7 +666,8 @@ def wave_cutaway_3d_widget(
     z_min: float = 4.5,
     max_grid_size: int = 144,
     use_gpu: bool = True,
-):
+) -> Any:
+    """Render an animated 3D front-octant wedge cutaway movie showing interior wave propagation inside 3D tissues."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -688,7 +706,7 @@ def wave_cutaway_3d_widget(
     else:
         raise RuntimeError("Load or register a 5D (T, Z, C, Y, X) volume first before rendering 3D wave movies.")
 
-    def _find_layer(exact_name: str, fallback_substr: str):
+    def _find_layer(exact_name: str, fallback_substr: str) -> Optional[Any]:
         for lyr in viewer.layers:
             if lyr.name == exact_name:
                 return lyr
@@ -726,14 +744,14 @@ def wave_cutaway_3d_widget(
     pbar, emitter, _ = _setup_progress(wave_cutaway_3d_widget, "Rendering 3D Cutaway Wave Movie...")
 
     @thread_worker
-    def _wave_cutaway_worker():
+    def _wave_cutaway_worker() -> Dict[str, Any]:
+        from cellstream.utils import get_compute_device
         from cellstream.viz3d import render_volumetric_wave_movie
 
-        from cellstream.utils import get_compute_device
         dev_str = str(get_compute_device(use_gpu=bool(use_gpu)))
         state = {"init_total": False}
 
-        def _on_progress(step_i: int, total_n: int):
+        def _on_progress(step_i: int, total_n: int) -> None:
             if getattr(wave_cutaway_3d_widget, "_abort_flag", False):
                 raise RuntimeError("Job cancelled by user.")
             if not state["init_total"]:

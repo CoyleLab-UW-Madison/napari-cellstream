@@ -8,12 +8,14 @@ CFAR Z-scores, exposure-midpoint channel delay compensation, and Cartesian
 `(lock_in_x, lock_in_y)` phasors for Spatial Lock-In and `2 x 2` Dual-Phase Unmixing).
 """
 
+from typing import Any, Dict, Optional
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
-import numpy as np
-from napari.layers import Image
 from napari import current_viewer
+from napari.layers import Image
 from napari.qt.threading import thread_worker
+import numpy as np
 import torch
 
 from cellstream.fft import generate_fft_features, query_fft_features
@@ -253,7 +255,7 @@ def fft_gui_widget(
     lock_in_phase_mode: str = "dual_phase",
     lock_in_angle_deg: float = -34.0,
     return_lock_in_phase: bool = False,
-):
+) -> Any:
     """Launch a background `@thread_worker` running FFT feature generation and optional carrier query / vocoder / lock-in."""
     viewer = current_viewer()
     if viewer is None:
@@ -290,6 +292,7 @@ def fft_gui_widget(
     fft_gui_widget._abort_flag = False
     print(f"Performing blocked FFT processing using device: {device}")
 
+    # Derive camera sampling rate (fs_hz = 1 / dt_s) from movie metadata to translate physical mHz bounds into FFT bins
     raw_data = layer.data
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
@@ -318,6 +321,7 @@ def fft_gui_widget(
         resolve_ram_budget_or_prompt,
     )
 
+    # Estimate input + output RAM before allocating large 4D frequency cubes so users can opt into 0.5x XY downsampling
     ds_scale = float(downsample_by) if float(downsample_by) < 0.999 else None
     scale_sq = (ds_scale * ds_scale) if ds_scale is not None else 1.0
     try:
@@ -383,19 +387,19 @@ def fft_gui_widget(
     )
 
     @thread_worker
-    def _fft_worker():
+    def _fft_worker() -> Dict[str, Any]:
         import cellstream.fft.utils as fft_utils
 
         original_tqdm = getattr(fft_utils, "tqdm", None)
 
-        def _fft_tqdm(iterable=None, total=None, **kwargs):
+        def _fft_tqdm(iterable: Any = None, total: Optional[int] = None, **kwargs: Any) -> Any:
             return MockTqdm(iterable=iterable, total=total, desc="Processing FFT batches")
 
         fft_utils.tqdm = _fft_tqdm
         try:
             read_state = {"init": False, "last": 0}
 
-            def _read_prog(done, total):
+            def _read_prog(done: int, total: int) -> None:
                 if getattr(fft_gui_widget, "_abort_flag", False):
                     raise RuntimeError("Job cancelled by user.")
                 if not read_state["init"]:
@@ -424,8 +428,10 @@ def fft_gui_widget(
                         internal_feats.append(req)
                         temp_added_feats.add(req)
 
+            # When Phase Vocoder is active and full 4D spectra are not requested, skip building full 4D cubes
+            # because the 2-subwindow Hann Phase Vocoder computes sub-bin frequency, CFAR Z, and lock-in directly
             need_raw_fft = bool(fft_features_to_process) or (do_query and not bool(use_vocoder))
-            feature_dict = {}
+            feature_dict: Dict[str, Any] = {}
             if need_raw_fft:
                 emitter.desc_signal.emit("Processing FFT batches")
                 feature_dict = generate_fft_features(
@@ -476,7 +482,7 @@ def fft_gui_widget(
                 for tmp_k in temp_added_feats:
                     feature_dict.pop(tmp_k, None)
 
-            out_dict = {}
+            out_dict: Dict[str, Any] = {}
             if queried_dict is not None:
                 for k, v in queried_dict.items():
                     if k != "_attrs":
@@ -485,8 +491,8 @@ def fft_gui_widget(
                 if k != "_attrs":
                     out_dict[k] = v
 
-            # Stash exact temporal-mean intensity map `(C, H, W)` from the already-materialized movie
-            # so single-cell extraction always has `ch*_mean_adu` and `% dF/F` even on LazyMovieStream `.nd2`s!
+            # Store the temporal-mean baseline fluorescence map `(C, H, W)` from the loaded movie
+            # so single-cell extraction always has `ch*_mean_adu` and `% dF/F` even on streamed `.nd2` movies.
             try:
                 if isinstance(image_data, torch.Tensor):
                     ml = image_data.float().mean(dim=0)
@@ -539,7 +545,7 @@ def fft_gui_widget(
 
     worker = _fft_worker()
 
-    def do_cancel():
+    def do_cancel() -> None:
         fft_gui_widget._abort_flag = True
         cancel_fft_button.text = "Cancelling..."
         cancel_fft_button.enabled = False
@@ -550,7 +556,7 @@ def fft_gui_widget(
     cancel_fft_button.show()
     cancel_fft_button.changed.connect(do_cancel)
 
-    def cleanup():
+    def cleanup() -> None:
         pbar.close()
         cancel_fft_button.hide()
         try:
@@ -569,6 +575,7 @@ fft_gui_widget._syncing_band = False
 
 
 def _sync_fft_band_ui(source: str = "init") -> None:
+    """Keep physical frequency bounds (`mHz`) and discrete FFT bin cutoffs synchronized with the active movie timing."""
     if getattr(fft_gui_widget, "_syncing_band", False):
         return
     from ._image_tools_widgets import get_active_layer_timing
@@ -631,6 +638,7 @@ fft_gui_widget._syncing_sections = False
 
 
 def _sync_fft_query_lock_in_ui(source: str = "init") -> None:
+    """Progressively reveal 4D spectrum checkboxes, carrier query controls, and custom lock-in seat angle inputs."""
     if getattr(fft_gui_widget, "_syncing_sections", False):
         return
     fft_gui_widget._syncing_sections = True

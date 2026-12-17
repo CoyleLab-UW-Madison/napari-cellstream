@@ -12,26 +12,43 @@ Main dockable Qt coordinator (`SpectralWidget`) integrating:
 """
 
 import os
-import torch
-import matplotlib.pyplot as plt
-import numpy as np
-import nd2
-import tifffile
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+import matplotlib.pyplot as plt
+import nd2
+import numpy as np
+import tifffile
+import torch
 import zarr
 
-from qtpy.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QLabel, 
-                           QComboBox, QSpinBox, QCheckBox, QHBoxLayout,
-                           QGroupBox, QDoubleSpinBox, QFormLayout,QFileDialog,
-                           QScrollArea, QSplitter, QTreeWidget, QTreeWidgetItem,
-                           QFrame, QTabWidget, QInputDialog)
-
+from qtpy.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 from qtpy.QtCore import Qt, QTimer, Signal
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
-from qtpy.QtWidgets import QSizePolicy
 
 
 from cellstream.cwt import cwt
@@ -85,8 +102,6 @@ from ._workflow_replay import (
     validate_workflow_against_workspace,
 )
 
-from qtpy.QtWidgets import QStackedWidget
-
 import logging
 
 logger = logging.getLogger(__name__)
@@ -97,7 +112,7 @@ logger = logging.getLogger(__name__)
 #     higher ~ 30-60 resolves steady oscillatory frequencies).
 #   - 'morlet': Gaussian-windowed complex sinusoid (`mu` carrier frequency).
 #   - 'bump' / 'cmhat' / 'hhhat': Bandpass Bump, Complex Mexican Hat, and Hilbert-Hermite wavelets.
-WAVELET_PARAMS = {
+WAVELET_PARAMS: Dict[str, Dict[str, Tuple[Union[int, float], int, int, int]]] = {
     "gmw": {"gamma": (3, 0, 1000, 1), "beta": (60, 0, 1000, 1)},
     "morlet": {"mu": (13.4, 0, 1000, 1)},
     "bump": {"mu": (5, 0, 1000, 1), "s": (1, 0, 1000, 1), "om": (0, 0, 1000, 1)},
@@ -105,7 +120,7 @@ WAVELET_PARAMS = {
     "hhhat": {"mu": (5, 0, 1000, 1)},
 }
 
-WAVELET_PARAM_TOOLTIPS = {
+WAVELET_PARAM_TOOLTIPS: Dict[str, str] = {
     "gamma": (
         "GMW envelope symmetry parameter.\n"
         "Default: 3 (Airy wavelet — balanced symmetric envelope, zero skewness).\n"
@@ -135,13 +150,14 @@ WAVELET_PARAM_TOOLTIPS = {
 class _SpectralToolGroupProxy:
     """Backwards-compatible shim for legacy `sw.fft_group.setChecked(True)` calls."""
 
-    def __init__(self, parent_widget, tool_label: str, mg_widget):
+    def __init__(self, parent_widget: Any, tool_label: str, mg_widget: Any) -> None:
         self._parent = parent_widget
         self._tool_label = tool_label
         self._mg = mg_widget
         self._checked = False
 
     def setChecked(self, checked: bool) -> None:
+        """Activate the corresponding Spectral tab tool when checked."""
         self._checked = bool(checked)
         if checked:
             self._parent.select_tool("Spectral", self._tool_label)
@@ -149,10 +165,12 @@ class _SpectralToolGroupProxy:
                 self._mg.sync_band_ui("group")
 
     def isChecked(self) -> bool:
+        """Return the last toggled state recorded on this proxy."""
         return bool(self._checked)
 
 
 def _toml_quote(val: str) -> str:
+    """Escape backslashes and double quotes to format a valid TOML basic string literal."""
     s = str(val).replace("\\", "\\\\").replace('"', '\\"')
     return f'"{s}"'
 
@@ -168,6 +186,7 @@ def build_pipeline_toml_for_result(
     output_dir: str = "./outputs/cellstream_pipeline",
 ) -> str:
     """Serialize a Workspace Session or legacy Results History entry into a runnable `cellstream` TOML pipeline."""
+    # Multi-step Workspace Sessions maintain an ordered `_pipeline_log` of every applied stage
     if is_workspace_dict(data):
         return build_workspace_chain_toml(
             data,
@@ -179,6 +198,7 @@ def build_pipeline_toml_for_result(
             fallback_source_path=fallback_source_path,
         )
 
+    # Resolve CLI storage mode: 'compact' (2D maps + tables), 'tables' (Parquet/masks only), or 'full' (archival Zarr)
     eff_output_mode = "compact"
     if output_mode is not None and str(output_mode).strip():
         m = str(output_mode).strip().lower()
@@ -189,6 +209,7 @@ def build_pipeline_toml_for_result(
     elif keep_raw_timeseries is not None:
         eff_output_mode = "full" if bool(keep_raw_timeseries) else "compact"
 
+    # Extract input movie path; in batch mode, point to the parent folder to process all FOVs in an experiment
     attrs = data.get("_attrs", {}) if isinstance(data, dict) else {}
     if not isinstance(attrs, dict):
         attrs = {}
@@ -201,6 +222,7 @@ def build_pipeline_toml_for_result(
         if sp_p.suffix:
             src_path = str(sp_p.parent)
 
+    # Infer CLI job type from stored provenance attributes or the Results History node label
     job_type = str(attrs.get("job_type", "")).lower().strip()
     rn_low = str(root_name).lower()
     if not job_type:
@@ -437,7 +459,10 @@ def build_pipeline_toml_for_result(
 
 
 class SpectralWidget(QWidget):
-    def __init__(self, napari_viewer, use_gpu: Optional[bool] = None):
+    """Main Napari dock widget coordinating live pixel spectral inspection, transforms, and Workspace Sessions."""
+
+    def __init__(self, napari_viewer: Any, use_gpu: Optional[bool] = None) -> None:
+        """Initialize the Pixel Inspector, 5-stage workflow toolbox, Results History tree, and GPU telemetry bar."""
         super().__init__()
         from cellstream.utils import query_hardware_telemetry
 
@@ -453,8 +478,8 @@ class SpectralWidget(QWidget):
         self.last_layer = None
         self._last_custom_traces = None
         self._last_custom_trace_meta = None
-        
-        #timelines
+
+        # Playback time-cursor synchronization state (throttled to 4 Hz during slider scrubbing)
         self.current_time_index = 0
         self.time_cursor_lines = []
         self._time_cursor_specs = []
@@ -464,12 +489,12 @@ class SpectralWidget(QWidget):
         self._axes = None
         self._n_channels = 0
         self._linking = False
-        self.viewer.dims.events.current_step.connect(self.update_time_cursor) #time line
-        self.last_update_time = 0  # store time of last update
-        self.update_interval = .25  # seconds (5 Hz)
+        self.viewer.dims.events.current_step.connect(self.update_time_cursor)
+        self.last_update_time = 0.0
+        self.update_interval = 0.25
         self._lazy_streams = []
-        
-        # Feature dictionary tree results store
+
+        # Workspace Session and Results History registries
         self.cwt_count = 0
         self.stft_count = 0
         self.fft_count = 0
@@ -481,8 +506,8 @@ class SpectralWidget(QWidget):
         self._layer_to_ws_id = {}
         self._item_step_meta = {}
         self.cell_explorer: Optional[CellExplorerWidget] = None
-        
-        # Default settings
+
+        # Default Pixel Inspector spectral analysis parameters
         self.wavelet = "gmw"
         self.nv = 32
         self.do_plot_zscore = True
@@ -706,28 +731,29 @@ class SpectralWidget(QWidget):
 
         results_layout.addLayout(buttons_row2)
 
-        ### Top splitter: Pure Pixel Inspector (left) | Live Pixel Plots (right) ###
+        # Top horizontal splitter: Pixel Inspector controls (left) | Live 3-row Pixel Plots (right)
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(scroll_area)
         splitter.addWidget(self.plot_container)
-        splitter.setSizes([290, 350])  
+        splitter.setSizes([290, 350])
 
         main = QWidget()
         main_layout = QVBoxLayout()
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(5)
         main.setLayout(main_layout)
-        
-        ### Top widget: two side-by-side panels
+
+        # Top widget: two side-by-side panels
         top_widget = QWidget()
         top_row = QHBoxLayout(top_widget)
         top_row.addWidget(splitter)
 
-        ### Bottom widget: Results History (left) | 5-Tab Workflow Toolbox (right)
+        # Bottom widget: Results History tree (left) | 5-Tab Workflow Toolbox (right)
         bottom_panel = QWidget()
         bottom_layout = QHBoxLayout()
 
-        def _dispatch_tool_result(result, tool_name):
+        def _dispatch_tool_result(result: Any, tool_name: str) -> None:
+            """Route synchronous tool outputs or asynchronous `@thread_worker` jobs into `handle_image_tool_result`."""
             if result is None:
                 return
             if hasattr(result, 'returned') and hasattr(result, 'start'):
@@ -738,7 +764,11 @@ class SpectralWidget(QWidget):
             else:
                 self.handle_image_tool_result(result, tool_name)
 
-        def _build_stage_tab(tool_specs, connect_default: bool = True):
+        def _build_stage_tab(
+            tool_specs: Sequence[Tuple[str, Any, Optional[str]]],
+            connect_default: bool = True,
+        ) -> Tuple[QWidget, QComboBox, QStackedWidget]:
+            """Assemble a workflow stage tab with a tool-selector dropdown above a scrollable widget stack."""
             panel = QWidget()
             lay = QVBoxLayout(panel)
             combo = QComboBox()
@@ -906,19 +936,19 @@ class SpectralWidget(QWidget):
         telemetry_layout.addWidget(self.mem_status_label, 0)
         telemetry_layout.addWidget(self.free_cache_btn, 0)
 
-        #finalize and display layout
+        # Finalize split-pane layout and bottom hardware telemetry bar
         main_layout.addWidget(splitter, 1)
         main_layout.addWidget(self.telemetry_bar, 0)
         self.setLayout(main_layout)
         self.setMinimumWidth(150)
 
-        #initialize connections
+        # Connect Napari layer events and start periodic hardware telemetry polling
         self.viewer.layers.selection.events.active.connect(self._sync_dt_spin_from_active_layer)
         self.viewer.layers.events.inserted.connect(self._refresh_labels_layer_choices)
         self.viewer.layers.events.removed.connect(self._refresh_labels_layer_choices)
         self.toggle_activation(True)
         self.propagate_wavelet_params_to_cwt_widget()
-        self.fmax=self.fft_gui.max_bin.value
+        self.fmax = self.fft_gui.max_bin.value
         self._sync_all_transform_band_uis()
         self._refresh_labels_layer_choices()
 
@@ -948,6 +978,7 @@ class SpectralWidget(QWidget):
                 combo.setCurrentIndex(idx)
 
     def _on_spectral_tool_changed(self, idx: int) -> None:
+        """Refresh physical frequency-band vs bin/scale controls when switching Spectral tools."""
         if idx == 0 and hasattr(self.fft_gui, "sync_band_ui"):
             self.fft_gui.sync_band_ui("tab")
         elif idx == 1 and hasattr(self.cwt_gui, "sync_band_ui"):
@@ -956,13 +987,15 @@ class SpectralWidget(QWidget):
             self.stft_gui.sync_band_ui("tab")
 
     def _on_toolbox_tab_changed(self, idx: int) -> None:
+        """Refresh frequency-band widgets or segmentation Labels dropdowns when switching workflow tabs."""
         tname = self.toolbox_tabs.tabText(idx)
         if tname == "Spectral":
             self._on_spectral_tool_changed(self.spectral_combo.currentIndex())
         elif tname == "Masks & Aggregate":
             self._refresh_labels_layer_choices()
 
-    def _refresh_labels_layer_choices(self, event=None) -> None:
+    def _refresh_labels_layer_choices(self, event: Any = None) -> None:
+        """Repopulate Napari Labels layer dropdowns whenever layers are inserted or removed."""
         for attr in ("extract_cells_gui", "attach_masks_gui"):
             w = getattr(self, attr, None)
             if w is not None and hasattr(w, "labels_layer_name"):
@@ -972,6 +1005,7 @@ class SpectralWidget(QWidget):
                     pass
 
     def _refresh_workspace_summary(self, ws_item: QTreeWidgetItem) -> None:
+        """Update the step count badge and pipeline tooltip shown on a Workspace root item."""
         ws_dict = self.results_dict.get(id(ws_item))
         if not is_workspace_dict(ws_dict):
             return
@@ -1065,13 +1099,14 @@ class SpectralWidget(QWidget):
         zarr_disk_path: Optional[str] = None,
         existing_dict: Optional[dict] = None,
         title_override: Optional[str] = None,
-    ):
+    ) -> Tuple[QTreeWidgetItem, Dict[str, Any]]:
         """Create a Zarr-structured Workspace Session root in Results History."""
         norm_p = os.path.normpath(str(source_path or "Dataset"))
         stem = os.path.splitext(os.path.basename(norm_p))[0] or os.path.basename(norm_p)
         if stem.lower().endswith(".ome"):
             stem = stem[:-4]
 
+        # Build the in-memory Workspace dictionary mirroring a CellStream Zarr group hierarchy
         ws_dict = create_workspace_dict(
             source_path=source_path,
             raw_data=raw_data,
@@ -1103,8 +1138,8 @@ class SpectralWidget(QWidget):
         if layer is not None:
             self._layer_to_ws_id[id(layer)] = ws_id
 
-        # If this is a compact Zarr Workspace (raw_timeseries pruned/absent) with a linked original movie,
-        # expose a crisp `raw_timeseries (linked)` row that double-clicks to zero-copy lazy-stream the video!
+        # For compact Zarr Workspaces where raw_timeseries was omitted to save disk space,
+        # expose a dedicated `raw_timeseries (linked)` row that lazy-streams the original movie on double-click.
         src_str = str(source_path or "").strip()
         is_linked_movie = (
             "raw_timeseries" not in ws_dict
@@ -1132,7 +1167,7 @@ class SpectralWidget(QWidget):
                 "ws_id": ws_id,
             }
 
-        # Populate initial children cleanly (skip _attrs / _pipeline_log clutter at top level)
+        # Populate initial Workspace children while hiding internal `_attrs` and `_pipeline_log` metadata
         for k, v in ws_dict.items():
             if k in ("_attrs", "_pipeline_log"):
                 continue
@@ -1155,9 +1190,9 @@ class SpectralWidget(QWidget):
         self.results_tree.setCurrentItem(ws_item)
         return ws_item, ws_dict
 
-    def _resolve_active_workspace(self):
+    def _resolve_active_workspace(self) -> Tuple[Optional[QTreeWidgetItem], Optional[Dict[str, Any]]]:
         """Return `(ws_item, ws_dict)` for the active movie/selection, or `(None, None)` if none exists."""
-        # 1. Check current Results History selection
+        # 1. Check whether the highlighted Results History item belongs to a Workspace Session
         cur = self.results_tree.currentItem()
         if cur is not None:
             r = cur
@@ -1167,7 +1202,7 @@ class SpectralWidget(QWidget):
             if is_workspace_dict(d):
                 return r, d
 
-        # 2. Check active / last inspected Napari layer mapping
+        # 2. Fall back to the active or last-inspected Napari layer and match by layer ID or source file path
         for lyr in (self.viewer.layers.selection.active, self.last_layer):
             if lyr is None:
                 continue
@@ -1239,7 +1274,7 @@ class SpectralWidget(QWidget):
         self.results_tree.setCurrentItem(child_item)
         return child_item
 
-    def _get_selected_result_entry(self):
+    def _get_selected_result_entry(self) -> Tuple[Optional[str], Any]:
         """Return `(name, data)` for the selected Results History entry (resolving Workspace children cleanly)."""
         item = self.results_tree.currentItem()
         if item is None and self.results_tree.topLevelItemCount() > 0:
@@ -1247,7 +1282,7 @@ class SpectralWidget(QWidget):
         if item is None:
             return None, None
 
-        # Walk up to check if inside a Workspace Session
+        # Walk up parent links to check whether the selection resides inside a Workspace Session
         chain = []
         curr = item
         while curr is not None:
@@ -1257,13 +1292,13 @@ class SpectralWidget(QWidget):
         root_data = self.results_dict.get(id(root))
 
         if is_workspace_dict(root_data):
-            # If user selected a direct step child (or leaf inside a step child), return that step's dict/df
+            # When a specific step child (or array leaf inside it) is highlighted, return that step's payload
             if len(chain) >= 2:
                 step_item = chain[-2]
                 step_val = self.results_dict.get(id(step_item))
                 if step_val is not None:
                     return step_item.text(0), step_val
-            # Workspace root selected directly -> prefer most recent spectral result dict inside it
+            # When the Workspace root is highlighted directly, prefer the most recent spectral transform result
             for i in range(root.childCount() - 1, -1, -1):
                 ch_it = root.child(i)
                 ch_val = self.results_dict.get(id(ch_it))
@@ -1305,12 +1340,14 @@ class SpectralWidget(QWidget):
         self.refresh_hardware_telemetry()
 
     def toggle_gpu_mode(self) -> None:
+        """Toggle GPU acceleration on or off when compatible CUDA or Apple MPS hardware is available."""
         if not self._has_gpu_hardware:
             self.refresh_hardware_telemetry()
             return
         self.set_gpu_enabled(not self.use_gpu)
 
     def free_gpu_cache(self) -> None:
+        """Run Python garbage collection and release unused PyTorch GPU allocator blocks."""
         import gc
         from cellstream.utils import empty_device_cache
 
@@ -1318,7 +1355,8 @@ class SpectralWidget(QWidget):
         empty_device_cache()
         self.refresh_hardware_telemetry()
 
-    def refresh_hardware_telemetry(self) -> dict:
+    def refresh_hardware_telemetry(self) -> Dict[str, Any]:
+        """Query active compute backend and VRAM/RAM usage to update the bottom telemetry footer."""
         from cellstream.utils import query_hardware_telemetry
 
         hw = query_hardware_telemetry(use_gpu=bool(self.use_gpu))
@@ -1352,7 +1390,7 @@ class SpectralWidget(QWidget):
             "QPushButton:hover { text-decoration: underline; }"
         )
 
-        # Build compact availability + live memory readout
+        # Build compact accelerator availability and live VRAM/RAM pressure readout
         avail_chip = f"CUDA {'✓' if cuda_ok else '✗'}  MPS {'✓' if mps_ok else '✗'}"
         mem_parts = [avail_chip]
         high_pressure = False
@@ -1401,14 +1439,16 @@ class SpectralWidget(QWidget):
         self.mem_status_label.setToolTip(tip_str)
         return hw
 
-    def _sync_all_transform_band_uis(self):
+    def _sync_all_transform_band_uis(self) -> None:
+        """Synchronize FFT, CWT, and STFT frequency-band bounds with the active movie layer's sampling rate."""
         for w_attr in ("fft_gui", "cwt_gui", "stft_gui"):
             w_obj = getattr(self, w_attr, None)
             sync_fn = getattr(w_obj, "sync_band_ui", None)
             if callable(sync_fn):
                 sync_fn("layer")
 
-    def open_smart_dialog(self):
+    def open_smart_dialog(self) -> None:
+        """Prompt for a microscopy movie or volume and load it using the selected memory strategy."""
         mode = self.load_mode_combo.currentText() if hasattr(self, "load_mode_combo") else "Auto"
         if mode == "3D / SPIM":
             self.open_3d_spim_dialog()
@@ -1422,7 +1462,7 @@ class SpectralWidget(QWidget):
         if file_path:
             self.open_smart_movie(file_path, mode=mode)
 
-    def open_smart_movie(self, path: str, mode: Optional[str] = None, **kwargs):
+    def open_smart_movie(self, path: str, mode: Optional[str] = None, **kwargs: Any) -> Any:
         """Route a movie file or SPIM directory to In-Memory, Lazy Stream, 3D SPIM, or Ingest-to-Zarr loader."""
         mode_eff = (mode or (self.load_mode_combo.currentText() if hasattr(self, "load_mode_combo") else "Auto")).strip()
         if mode_eff == "In-Memory":
@@ -1434,12 +1474,13 @@ class SpectralWidget(QWidget):
         if mode_eff == "Ingest to Zarr":
             return self.ingest_movie_to_zarr(path, **kwargs)
 
-        # Auto dispatch from lightweight file metadata
+        # Inspect file header metadata without reading pixel frames to plan safe RAM allocation (30% system RAM cap)
         from cellstream.io import plan_memory_strategy
         from cellstream.metadata import inspect_file_metadata
 
         meta = inspect_file_metadata(path)
         plan = plan_memory_strategy(meta, z_policy="max", max_ram_fraction=0.30)
+        # Route 3D Z-stacks / light-sheet SPIM folders to volumetric loader, multi-hour recordings to lazy streaming
         if meta.format == "spim_dir" or int(meta.sizes.get("Z", 1)) > 1:
             return self.load_volumetric_stream(path, **kwargs)
         if int(meta.sizes.get("T", 1)) >= 1500 or int(plan.output_float32_bytes) >= 500 * 1024 * 1024:
@@ -1452,7 +1493,7 @@ class SpectralWidget(QWidget):
         output_dir: Optional[str] = None,
         z_policy: str = "max",
         masks_path: Optional[str] = None,
-    ):
+    ) -> Any:
         """Immediately ingest a movie into a disk-backed CellStream `.zarr` store and open it as a Workspace."""
         from cellstream.stages import run_ingest_stage
 
@@ -1465,6 +1506,7 @@ class SpectralWidget(QWidget):
                 return None
             output_dir = chosen
 
+        # Convert the raw microscopy file into a chunked Zarr group on disk with physical acquisition metadata
         res = run_ingest_stage(
             images_directory=str(path),
             masks_directory=masks_path,
@@ -1475,6 +1517,8 @@ class SpectralWidget(QWidget):
         if not stores:
             raise RuntimeError(f"Ingest produced no Zarr store for: {path}")
         store_path = stores[0]
+
+        # Register the ingested Zarr store in Results History and display its timeseries in Napari
         _, zdata = self.load_result_from_zarr(store_path, show_dialog=False)
         layer = None
         if isinstance(zdata, dict) and ("raw_timeseries" in zdata or "processed" in zdata):
@@ -1493,7 +1537,8 @@ class SpectralWidget(QWidget):
         self.status_label.setText(f"Ingested to Zarr: {os.path.basename(store_path)}")
         return layer
 
-    def _sync_dt_spin_from_active_layer(self, event=None):
+    def _sync_dt_spin_from_active_layer(self, event: Any = None) -> None:
+        """Read physical frame interval `dt (s)` and sequential camera channel delays from the active movie layer."""
         if not hasattr(self, "dt_spin"):
             return
         layer = self.viewer.layers.selection.active
@@ -1515,6 +1560,8 @@ class SpectralWidget(QWidget):
                 self.dt_spin.blockSignals(True)
                 self.dt_spin.setValue(dt_f)
                 self.dt_spin.blockSignals(False)
+
+        # Surface detected filter-wheel / multi-channel camera exposure delays in the dt tooltip
         delays = acq.get("channel_delays_s")
         if delays and any(abs(float(d)) > 1e-6 for d in delays):
             d_str = ", ".join(f"{float(d) * 1000.0:.1f} ms" for d in delays)
@@ -1529,7 +1576,8 @@ class SpectralWidget(QWidget):
             )
         self._sync_all_transform_band_uis()
 
-    def _on_dt_spin_edited(self, value: float):
+    def _on_dt_spin_edited(self, value: float) -> None:
+        """Write user-edited frame interval `dt (s)` back to layer metadata, transform bounds, and pixel plots."""
         dt_f = float(value)
         if dt_f <= 0:
             return
@@ -1552,12 +1600,14 @@ class SpectralWidget(QWidget):
         if self.last_layer is layer and self.last_x is not None and self.last_y is not None:
             self.refresh_plots()
 
-    def open_file_dialog(self):
+    def open_file_dialog(self) -> None:
+        """Browse for a standard 2D timelapse file and load it directly into memory."""
         file_path, _ = QFileDialog.getOpenFileName(self, "Select Image", "", "Image Files (*.tif *.tiff *.png *.jpg *.jpeg *.nd2)")
         if file_path:
             self.load_image(file_path)
 
-    def open_3d_spim_dialog(self):
+    def open_3d_spim_dialog(self) -> None:
+        """Browse for a 3D SPIM / Zarr directory or volumetric file and stream it with XY pooling."""
         dir_path = QFileDialog.getExistingDirectory(self, "Select 3D SPIM / Zarr Folder (or Cancel for File)", "")
         if dir_path:
             self.load_volumetric_stream(dir_path)
@@ -1571,7 +1621,8 @@ class SpectralWidget(QWidget):
         if file_path:
             self.load_volumetric_stream(file_path)
 
-    def open_long_movie_dialog(self):
+    def open_long_movie_dialog(self) -> None:
+        """Browse for a multi-hour recording and attach it as an out-of-core lazy stream."""
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Stream Long Movie File",
@@ -1581,10 +1632,11 @@ class SpectralWidget(QWidget):
         if file_path:
             self.load_lazy_stream(file_path)
 
-    def load_lazy_stream(self, path: str, z_policy: str = "max"):
+    def load_lazy_stream(self, path: str, z_policy: str = "max") -> Any:
         """Attach a multi-hour timelapse lazily as a bounded-memory napari layer."""
         from cellstream.io import LazyMovieStream
 
+        # Wrap disk file in an LRU-cached virtual array and sample 5 frames to estimate display contrast quickly
         lazy = LazyMovieStream(path, z_policy=z_policy)
         self._lazy_streams.append(lazy)
         acq_dict = lazy.metadata.to_dict()
@@ -1605,6 +1657,8 @@ class SpectralWidget(QWidget):
             metadata={"acquisition": acq_dict, "is_lazy_stream": True},
         )
         self._sync_dt_spin_from_active_layer()
+
+        # Expand the FFT upper bin ceiling so long recordings can inspect frequencies up to full Nyquist
         if hasattr(self, "fft_gui") and hasattr(self.fft_gui, "max_bin"):
             nyq_bins = max(128, int(lazy.shape[0] // 2 + 1))
             if getattr(self.fft_gui.max_bin, "max", 0) < nyq_bins:
@@ -1634,7 +1688,7 @@ class SpectralWidget(QWidget):
         dark_offset_percentile: float = 1.0,
         t_stride: int = 1,
         keep_uint16: bool = True,
-    ):
+    ) -> Any:
         """Stream a 5D (T, Z, C, Y, X) or SPIM folder into memory with bounded chunking, tissue crop & XY pooling."""
         from cellstream.io import open_stream
         from cellstream.zstack import estimate_dark_offset, find_tissue_bbox_3d, pool_volume_xy
@@ -1649,6 +1703,7 @@ class SpectralWidget(QWidget):
             Y_raw = max(1, int(meta_raw.sizes.get("Y", 1)))
             X_raw = max(1, int(meta_raw.sizes.get("X", 1)))
 
+            # Sample up to 3 distributed timepoints to estimate camera dark offset and find a tight tissue bounding box
             sample_pos = np.unique(np.linspace(0, T_raw - 1, num=min(3, T_raw)).round().astype(int)).tolist()
             sample_5d = stream.read_frames(sample_pos, z_policy="keep")
 
@@ -1665,6 +1720,7 @@ class SpectralWidget(QWidget):
                 else None
             )
 
+            # Read and spatially pool Z-stacks in bounded temporal chunks to stay within available RAM
             t_indices = list(range(0, T_raw, max(1, int(t_stride))))
             mem_plan = stream.plan(downsample_by=1.0 / float(eff_pool), t_stride=t_stride, z_policy="keep")
             step = max(1, min(len(t_indices), max(8, int(mem_plan.chunk_frames))))
@@ -1681,6 +1737,7 @@ class SpectralWidget(QWidget):
                 del chunk_raw, pooled
             vol = np.concatenate(pooled_chunks, axis=0) if len(pooled_chunks) > 1 else pooled_chunks[0]
 
+        # Update physical voxel spacing and frame interval metadata after XY pooling and temporal striding
         meta_out = meta_raw.transformed(
             downsample_by=1.0 / float(eff_pool),
             t_stride=t_stride,
@@ -1720,8 +1777,8 @@ class SpectralWidget(QWidget):
             z_policy="keep",
         )
         return layer
-    
-    def _resolve_napari_scale(self, arr: np.ndarray, acq_meta: Optional[dict] = None):
+
+    def _resolve_napari_scale(self, arr: Any, acq_meta: Optional[dict] = None) -> Optional[Tuple[float, ...]]:
         """Return physical (Z, Y, X) scale tuple when volumetric Z spacing is present in metadata."""
         if not isinstance(acq_meta, dict):
             return None
@@ -1738,6 +1795,7 @@ class SpectralWidget(QWidget):
         if fz <= 0 or fy <= 0 or fx <= 0:
             return None
 
+        # Match physical micron spacing to 3D (Z,Y,X), 3D RGB (Z,Y,X,3/4), 4D (T,Z,Y,X), or 5D (T,Z,C,Y,X) axes
         if arr.ndim == 3 and arr.shape[0] == z_size:
             return (fz, fy, fx)
         if arr.ndim == 4 and arr.shape[0] == z_size and arr.shape[-1] in (3, 4):
@@ -1748,7 +1806,8 @@ class SpectralWidget(QWidget):
             return (1.0, fz, 1.0, fy, fx)
         return None
 
-    def load_image(self, path: str, z_policy: str = "max"):
+    def load_image(self, path: str, z_policy: str = "max") -> Any:
+        """Load a microscopy movie into RAM (with automatic spatial downsampling when needed) and open a Workspace."""
         if str(z_policy).lower() == "keep":
             return self.load_volumetric_stream(path)
         logger.info(f"Loading image from: {path}")
@@ -1760,7 +1819,7 @@ class SpectralWidget(QWidget):
 
         if not is_dir and ext_low not in (".nd2", ".tif", ".tiff", ".zarr"):
             logger.error(f"Invalid file type: {ext}")
-            return
+            return None
 
         acq_meta = None
         ds_by = None
@@ -1774,6 +1833,7 @@ class SpectralWidget(QWidget):
                     f"Volumetric Z-stack detected (Z={meta.sizes['Z']}); applying z_policy='{z_policy}'."
                 )
 
+            # Check predicted float32 RAM usage before reading; apply 0.5x or 0.25x XY downsampling if oversized
             plan = plan_memory_strategy(meta, z_policy=z_policy, max_ram_fraction=0.30)
             if plan.recommended_mode != "in_memory_chunked":
                 ds_by = 0.5
@@ -1796,7 +1856,7 @@ class SpectralWidget(QWidget):
             logger.warning(f"Metadata-aware cellstream loader fallback ({exc}); reading directly.")
             if is_dir:
                 logger.error(f"Could not read directory dataset {path}: {exc}")
-                return
+                return None
             if ext_low == ".nd2":
                 image = nd2.imread(path)
             else:
@@ -1831,14 +1891,17 @@ class SpectralWidget(QWidget):
             load_mode="In-Memory",
             z_policy=z_policy,
         )
+        # Record any automatic load-time downsampling in the Workspace `ingest` step for reproducible `.toml` export
         if ds_by is not None:
             for st in ws_dict.get("_pipeline_log") or []:
                 if isinstance(st, dict) and st.get("type") == "ingest":
                     st.setdefault("params", {})["downsample_by"] = float(ds_by)
                     break
         return layer
-    
-    def save_timeseries(self):
+
+    def save_timeseries(self) -> None:
+        """Export the active Single-Cell Explorer ROI trace or last Shift+Clicked pixel trace to CSV or `.npy`."""
+        # Prefer custom ROI traces pushed from Single-Cell Explorer when active
         if getattr(self, "_last_custom_traces", None) is not None:
             ts_array = np.asarray(self._last_custom_traces, dtype=np.float64)
             if ts_array.ndim == 1:
@@ -1869,7 +1932,8 @@ class SpectralWidget(QWidget):
         if self.last_layer is None or self.last_x is None or self.last_y is None:
             logger.warning("No pixel selected to save.")
             return
-            
+
+        # Extract per-channel intensity trace `(T, C)` from lazy stream, 5D Z-stack, or 3D/4D movie
         data = self.last_layer.data
         if getattr(data, "is_lazy", False):
             pt = data.read_pixel_trace(self.last_x, self.last_y, z=self.last_z)
@@ -1883,19 +1947,19 @@ class SpectralWidget(QWidget):
             default_name = f"pixel_z{z_idx}_{self.last_x}_{self.last_y}.csv"
         else:
             if data.ndim == 3:
-                data = data[:, np.newaxis, ...]  # Add channel dimension
+                data = data[:, np.newaxis, ...]
             T, C, X, Y = data.shape
             ts_data = [data[:, c, self.last_x, self.last_y].astype(np.float64) for c in range(C)]
             default_name = f"pixel_{self.last_x}_{self.last_y}.csv"
 
         ts_array = np.column_stack(ts_data)
         file_path, _ = QFileDialog.getSaveFileName(
-                self, 
-                "Save Timeseries", 
-                default_name,
-                "CSV Files (*.csv);;Numpy Files (*.npy);;All Files (*)"
-            )
-            
+            self,
+            "Save Timeseries",
+            default_name,
+            "CSV Files (*.csv);;Numpy Files (*.npy);;All Files (*)",
+        )
+
         if file_path:
             if file_path.endswith('.npy'):
                 np.save(file_path, ts_array)
@@ -1903,11 +1967,12 @@ class SpectralWidget(QWidget):
                 header = ",".join([f"Channel_{c}" for c in range(C)])
                 np.savetxt(file_path, ts_array, delimiter=",", header=header, comments="")
             logger.info(f"Timeseries saved to: {file_path}")
-    
-    def _show_activity_dock(self):
-        restore_funcs = []
+
+    def _show_activity_dock(self) -> Callable[[], None]:
+        """Reveal Napari's background progress indicator during worker execution and return a cleanup callback."""
+        restore_funcs: List[Callable[[], Any]] = []
         try:
-            # Older dockActivity layout
+            # Legacy Napari dockActivity layout
             if hasattr(self.viewer.window, '_qt_viewer') and hasattr(self.viewer.window._qt_viewer, 'dockActivity'):
                 dock = self.viewer.window._qt_viewer.dockActivity
                 if not dock.isVisible():
@@ -1933,20 +1998,22 @@ class SpectralWidget(QWidget):
         except Exception as e:
             logger.debug(f"Could not show activity dock: {e}")
 
-        def restore():
+        def restore() -> None:
+            """Restore Napari's activity dialog visibility after the background worker finishes."""
             for f in restore_funcs:
                 try:
                     f()
                 except Exception:
                     pass
+
         return restore
 
-    ###FFT widget components
-    def handle_fft_result(self, result):
+    # FFT feature extraction handlers
+    def handle_fft_result(self, result: Any) -> None:
+        """Start an asynchronous FFT `@thread_worker` or process a synchronous FFT dictionary."""
         if result is None:
             return
         if hasattr(result, 'returned') and hasattr(result, 'start'):
-            # It's a thread worker
             restore_func = self._show_activity_dock()
             result.returned.connect(self._process_fft_result)
             result.finished.connect(restore_func)
@@ -1954,12 +2021,13 @@ class SpectralWidget(QWidget):
         else:
             self._process_fft_result(result)
 
-    def _process_fft_result(self, result):
+    def _process_fft_result(self, result: Any) -> None:
+        """Display full-field FFT / Phase Vocoder / Lock-In spatial maps in Napari and log them on the Workspace."""
         if not isinstance(result, dict):
             logger.error("FFT did not return a valid result")
             return
 
-        # Add to results tree (nested under active Workspace Session if present)
+        # Name the result entry according to whether Phase Vocoder or Lock-In demodulation was enabled
         self.fft_count += 1
         attrs = result.get("_attrs", {}) if isinstance(result.get("_attrs"), dict) else {}
         tag = "Vocoder" if attrs.get("vocoder") else ("LockIn" if attrs.get("return_lock_in") else "Result")
@@ -1967,6 +2035,8 @@ class SpectralWidget(QWidget):
         n_keys = sum(1 for k in result.keys() if k != "_attrs")
         ws_item, ws_dict = self._resolve_active_workspace()
 
+        # Keep quadrature components (`lock_in_x`, `lock_in_y`, `lock_in_null_sigma`) in the Workspace dict
+        # for downstream single-cell aggregation and 2x2 Dual-Phase unmixing without cluttering the layer list
         skip_viewer_keys = {"_attrs", "lock_in_x", "lock_in_y", "lock_in_null_sigma", "argmaxes", "frequencies", "mean_levels"}
         fft_acq = attrs.get("acquisition") or {}
         added_layers = []
@@ -1980,6 +2050,7 @@ class SpectralWidget(QWidget):
                 "name": f"FFT_{key}",
                 "metadata": {"source": "fft", "feature": key, "acquisition": fft_acq},
             }
+            # Apply domain-appropriate colormaps: rainbow `turbo` for mHz frequency, cyclic `twilight` for phase
             if key in ("frequencies_mhz", "freq_mhz"):
                 add_kw["colormap"] = "turbo"
             elif key in ("phase", "queried_phase_difference", "lock_in_phase"):
@@ -1988,6 +2059,7 @@ class SpectralWidget(QWidget):
                 add_kw["colormap"] = "magma"
             added_layers.append(self.viewer.add_image(arr, **add_kw))
 
+        # Record CLI-compatible `fft` stage parameters on the active Workspace Session for `.toml` export
         if ws_item is not None and ws_dict is not None:
             fft_params = {
                 "process_full_field": True,
@@ -2043,18 +2115,20 @@ class SpectralWidget(QWidget):
             root_item.setExpanded(True)
             self.results_tree.setCurrentItem(root_item)
 
-    ###CWT widget components
-    def propagate_wavelet_params_to_cwt_widget(self):
-        self.cwt_gui.nv.value=self.nv
-        wavelet_tuple=self.get_wavelet_tuple()
-        wavelet_choice=wavelet_tuple[0]
-        wavelet_params=wavelet_tuple[1]
-        self.cwt_gui.wavelet_choice.value=wavelet_choice
-        self.cwt_gui.wavelet_parameters.value=wavelet_params
+    # CWT feature extraction handlers
+    def propagate_wavelet_params_to_cwt_widget(self) -> None:
+        """Push the mother wavelet family, shape parameters, and `nv` voices/octave from Pixel Inspector to CWT GUI."""
+        self.cwt_gui.nv.value = self.nv
+        wavelet_tuple = self.get_wavelet_tuple()
+        wavelet_choice = wavelet_tuple[0]
+        wavelet_params = wavelet_tuple[1]
+        self.cwt_gui.wavelet_choice.value = wavelet_choice
+        self.cwt_gui.wavelet_parameters.value = wavelet_params
         if hasattr(self.cwt_gui, "sync_band_ui"):
             self.cwt_gui.sync_band_ui("wavelet")
 
-    def handle_cwt_result(self, results):
+    def handle_cwt_result(self, results: Any) -> None:
+        """Start an asynchronous CWT `@thread_worker` or process a synchronous CWT dictionary."""
         if results is None:
             return
         if hasattr(results, 'returned') and hasattr(results, 'start'):
@@ -2065,8 +2139,8 @@ class SpectralWidget(QWidget):
         else:
             self._process_cwt_result(results)
 
-    def _process_cwt_result(self, results):
-        # Add to results tree (nested under active Workspace Session if present)
+    def _process_cwt_result(self, results: Dict[str, Any]) -> None:
+        """Stack per-channel CWT feature maps into time-aligned Napari overlays and log CWT stage provenance."""
         self.cwt_count += 1
         wavelet_name = self.cwt_gui.wavelet_choice.value
         nv_val = self.cwt_gui.nv.value
@@ -2074,8 +2148,8 @@ class SpectralWidget(QWidget):
         n_ch = sum(1 for k in results.keys() if k != "_attrs")
         ws_item, ws_dict = self._resolve_active_workspace()
 
-        #reorganize spectra (preserve canonical 4D/5D tensors inside results_dict for Zarr/downstream tools)
-        consolidated = {}
+        # Consolidate per-channel tensors across channels while preserving raw quadrature arrays inside `results_dict`
+        consolidated: Dict[str, Any] = {}
         for channel_key, ch_data in results.items():
             if channel_key == '_attrs' or not isinstance(ch_data, dict):
                 continue
@@ -2089,16 +2163,15 @@ class SpectralWidget(QWidget):
                 elif hasattr(arr, "numpy"):
                     arr = arr.numpy()
                 consolidated[key].append(arr)
-        
-        #convert to array
+
         for key in consolidated:
             consolidated[key] = np.stack(consolidated[key], axis=0)
-    
+
         attrs = results.get("_attrs", {}) if isinstance(results, dict) else {}
         t_stride = float(attrs.get("temporal_stride", 1) or 1)
         cwt_acq = attrs.get("acquisition")
 
-        # Add clean 4D (T, C, Y, X) overlays when num_filter_banks == 1 (5D only when banks > 1)
+        # Squeeze single-bank outputs to 4D `(T, C, Y, X)` and scale axis 0 by `temporal_stride` to align with raw frames
         added_layers = []
         for feature, array in consolidated.items():
             stacked = array.swapaxes(0, 1)  # (T_out, C, banks, Y, X)
@@ -2116,6 +2189,7 @@ class SpectralWidget(QWidget):
                 add_cwt_kw["colormap"] = "twilight"
             added_layers.append(self.viewer.add_image(stacked, **add_cwt_kw))
 
+        # Record CLI-compatible `cwt` stage parameters on the active Workspace Session
         if ws_item is not None and ws_dict is not None:
             w_choice = str(attrs.get("wavelet_choice", wavelet_name))
             w_params = attrs.get("wavelet_parameters")
@@ -2172,7 +2246,9 @@ class SpectralWidget(QWidget):
             root_item.setExpanded(True)
             self.results_tree.setCurrentItem(root_item)
 
-    def handle_stft_result(self, results):
+    # STFT feature extraction handlers
+    def handle_stft_result(self, results: Any) -> None:
+        """Start an asynchronous STFT `@thread_worker` or process a synchronous STFT dictionary."""
         if results is None:
             return
         if hasattr(results, "returned") and hasattr(results, "start"):
@@ -2183,7 +2259,8 @@ class SpectralWidget(QWidget):
         else:
             self._process_stft_result(results)
 
-    def _process_stft_result(self, results):
+    def _process_stft_result(self, results: Dict[str, Any]) -> None:
+        """Stack sliding-window STFT feature maps with `hop_length` temporal scaling and log STFT provenance."""
         self.stft_count += 1
         attrs = results.get("_attrs", {}) if isinstance(results, dict) else {}
         n_fft_val = attrs.get("n_fft", self.stft_gui.n_fft.value)
@@ -2192,7 +2269,7 @@ class SpectralWidget(QWidget):
         n_ch = sum(1 for k in results.keys() if k != "_attrs")
         ws_item, ws_dict = self._resolve_active_workspace()
 
-        consolidated = {}
+        consolidated: Dict[str, List[np.ndarray]] = {}
         for channel_key, ch_data in results.items():
             if channel_key == "_attrs" or not isinstance(ch_data, dict):
                 continue
@@ -2207,6 +2284,7 @@ class SpectralWidget(QWidget):
                     arr = arr.numpy()
                 consolidated[key].append(arr)
 
+        # Scale axis 0 by `hop_length` so each STFT window aligns temporally with the raw movie timeline
         stft_acq = attrs.get("acquisition")
         added_layers = []
         for feature, chunks in consolidated.items():
@@ -2270,38 +2348,45 @@ class SpectralWidget(QWidget):
             root_item.setExpanded(True)
             self.results_tree.setCurrentItem(root_item)
 
-    ### Image Tools unified handler
-    def handle_image_tool_result(self, result, tool_name, parent_item=None):
+    # Unified workflow toolbox result handler
+    def handle_image_tool_result(
+        self,
+        result: Any,
+        tool_name: str,
+        parent_item: Optional[QTreeWidgetItem] = None,
+    ) -> None:
+        """Route preprocessing, FM segmentation, single-cell extraction, unmixing, and 3D tool outputs to Napari and Workspace."""
         if result is None:
             return
         import pandas as pd
-        
-        # If the result is a list or tuple, process each item recursively under a group
+
+        # Group multi-item list or tuple outputs under a single collapsible Results History parent node
         if isinstance(result, (list, tuple)):
             item_parent = parent_item if parent_item is not None else self.results_tree.invisibleRootItem()
             group_item = QTreeWidgetItem([tool_name, f"Group ({len(result)} items)"])
             item_parent.addChild(group_item)
-            # Add dict to results_dict so group can be saved as zarr group
+            # Store indexed child payloads so the group can be written directly as a Zarr subgroup
             self.results_dict[id(group_item)] = {str(i): res.get('data') for i, res in enumerate(result) if isinstance(res, dict) and 'data' in res}
-            
+
             for res in result:
                 self.handle_image_tool_result(res, tool_name, parent_item=group_item)
-                
+
             group_item.setExpanded(True)
             self.results_tree.setCurrentItem(group_item)
             return
-            
+
+        # Render spatial wave-propagation / phase-gradient vector fields as a Napari Vectors overlay
         if isinstance(result, dict) and result.get('action') == 'add_vectors':
             napari_vectors = result['data']
             name = result.get('name', tool_name)
-            
+
             kwargs = {
                 'edge_width': 1.5,
                 'length': 1,
                 'name': name,
                 'edge_color': result.get('edge_color', 'cyan')
             }
-            
+
             if 'features' in result:
                 kwargs['features'] = result['features']
             if 'edge_colormap' in result:
@@ -2310,19 +2395,20 @@ class SpectralWidget(QWidget):
                 kwargs['scale'] = result['scale']
             if 'translate' in result:
                 kwargs['translate'] = result['translate']
-                
+
             self.viewer.add_vectors(napari_vectors, **kwargs)
-            
+
             item_parent = parent_item if parent_item is not None else self.results_tree.invisibleRootItem()
             child_item = QTreeWidgetItem([name, f"Vectors {napari_vectors.shape}"])
             item_parent.addChild(child_item)
             self.results_dict[id(child_item)] = napari_vectors
             return
 
+        # Display preprocessed movies (downsampled, lag-aligned, registered, filtered) or derived image maps
         if isinstance(result, dict) and result.get('action') == 'add_image':
             image_data = result['data']
             name = result.get('name', tool_name)
-            
+
             kwargs = {'name': name}
             if 'colormap' in result:
                 kwargs['colormap'] = result['colormap']
@@ -2336,9 +2422,10 @@ class SpectralWidget(QWidget):
                 kwargs['contrast_limits'] = result['contrast_limits']
             if 'metadata' in result:
                 kwargs['metadata'] = result['metadata']
-                
+
             new_img_lyr = self.viewer.add_image(image_data, **kwargs)
 
+            # Attach pipeline stages (updating `processed` movie) or visual notes onto the active Workspace
             ws_item, ws_dict = (None, None) if parent_item is not None else self._resolve_active_workspace()
             pstep = result.get("pipeline_step") if isinstance(result.get("pipeline_step"), dict) else None
             if ws_item is not None and ws_dict is not None:
@@ -2387,6 +2474,7 @@ class SpectralWidget(QWidget):
                     self.fft_gui.max_bin.value = nyq_bins
             return
 
+        # Display 3D volumetric drift-corrected 5D stack and log per-frame `(dz, dy, dx)` shift telemetry
         if isinstance(result, dict) and result.get('action') == 'add_reg3d_result':
             reg_vol = result['data']
             name = result.get('name', 'Registered_3D')
@@ -2433,6 +2521,7 @@ class SpectralWidget(QWidget):
                 self.results_tree.setCurrentItem(reg_item)
             return
 
+        # Attach external cell segmentation masks (Cellpose / TIFF / NPY) onto the active Workspace and ingest provenance
         if isinstance(result, dict) and result.get('action') == 'attach_workspace_masks':
             masks_arr = np.asarray(result["masks"], dtype=np.int32)
             mask_path = result.get("mask_path")
@@ -2486,6 +2575,7 @@ class SpectralWidget(QWidget):
             logger.info(f"Attached {n_cells} masks to {ws_item.text(0)} (path={mask_path}).")
             return
 
+        # Store single-cell Spatial Lock-In and 2x2 Dual-Phase Unmixed tables and optionally launch Cell Explorer
         if isinstance(result, dict) and result.get('action') == 'add_single_cell_table':
             df = result['dataframe']
             tname = str(result.get('name') or tool_name)
@@ -2499,7 +2589,7 @@ class SpectralWidget(QWidget):
                 extra_lyrs.append(self.viewer.add_image(lspec["data"], **l_kw))
 
             if ws_item is not None and ws_dict is not None:
-                # Attach mask array + external disk mask path (if loaded from disk) onto ingest step & tree
+                # Attach the segmentation mask array and optional disk path onto the Workspace `ingest` step
                 if result.get("labels_data") is not None:
                     self._upsert_workspace_masks_tree_item(
                         ws_item,
@@ -2508,7 +2598,7 @@ class SpectralWidget(QWidget):
                         mask_path=result.get("labels_source_path"),
                         layer_name=result.get("labels_layer_name"),
                     )
-                # Sync spatial_weight back onto the most recent fft/cwt step in _pipeline_log
+                # Sync the chosen spatial weighting scheme back onto the upstream `fft` or `cwt` stage log
                 sw_val = result.get("spatial_weight")
                 if sw_val:
                     for st in reversed(ws_dict.get("_pipeline_log") or []):
@@ -2536,7 +2626,7 @@ class SpectralWidget(QWidget):
                         new_layers=extra_lyrs,
                     )
                 else:
-                    # Standard single-cell table (already produced by `fft`/`cwt` `save_cell_table=true`)
+                    # Standard single-cell table produced directly by `fft` or `cwt` (`save_cell_table = true`)
                     child_tbl = QTreeWidgetItem(ws_item)
                     child_tbl.setText(0, tname)
                     child_tbl.setText(1, f"DataFrame {df.shape}")
@@ -2575,6 +2665,7 @@ class SpectralWidget(QWidget):
                         ce.masks_layer_combo.setCurrentIndex(idx_m)
             return
 
+        # Display FM iso-frequency domain auto-segmentation (2D static, windowed timeseries, or LAP-tracked domains)
         if isinstance(result, dict) and result.get('action') == 'add_fm_segment_result':
             self.fm_seg_count += 1
             rdict = result['result_dict']
@@ -2601,6 +2692,7 @@ class SpectralWidget(QWidget):
             if result.get('translate') is not None:
                 lyr_kw['translate'] = result['translate']
 
+            # Add false-color frequency-barcode RGB composite, integer cell/domain masks, and optional LAP tracks
             added_fm_lyrs = []
             if result.get('fm_rgb') is not None:
                 rgb_kw = {'metadata': dict(base_meta)}
@@ -2700,6 +2792,7 @@ class SpectralWidget(QWidget):
                 )
             return
 
+        # Display 3D Volumetric Phase Vocoder Z-stack frequency, SNR Z-score, and 3D domain volumes
         if isinstance(result, dict) and result.get('action') == 'add_vocoder3d_result':
             vdict = result['vocoder_dict']
             self.vocoder3d_count += 1
@@ -2805,13 +2898,14 @@ class SpectralWidget(QWidget):
                 )
             return
 
+        # Compute and render a binned 2D pixel stoichiometry landscape from the selected Pixel Profile table
         if isinstance(result, dict) and result.get('action') == 'generate_landscape':
             current_item = self.results_tree.currentItem()
             if current_item is None:
                 from qtpy.QtWidgets import QMessageBox
                 QMessageBox.warning(self, "No Selection", "Please select a Pixel Profile DataFrame in the Results tree first.")
                 return
-            
+
             df = self.results_dict.get(id(current_item))
             if not isinstance(df, pd.DataFrame):
                 _, _, _, resolved_val = self._resolve_tree_item_value(current_item)
@@ -2821,10 +2915,10 @@ class SpectralWidget(QWidget):
                 from qtpy.QtWidgets import QMessageBox
                 QMessageBox.warning(self, "Invalid Selection", "Selected item is not a DataFrame.")
                 return
-            
+
             plot_config = result
-            
-            # Now compute and plot it!
+
+            # Compute binned 2D stoichiometry statistics and render the landscape figure
             from cellstream.pixels.utils import compute_2d_landscape, plot_2d_landscape
             import matplotlib.pyplot as plt
             try:
@@ -2842,27 +2936,27 @@ class SpectralWidget(QWidget):
                         f"Dropdowns have been refreshed from this table's columns; choose X/Y/Z and run again.",
                     )
                     return
-                
+
                 stats = compute_2d_landscape(
-                    df, 
-                    x_col=x_col, 
-                    y_col=y_col, 
+                    df,
+                    x_col=x_col,
+                    y_col=y_col,
                     z_col=z_col,
                     bins=plot_config.get('bins', 100),
                     min_count=plot_config.get('min_count', 10),
                     percentiles=plot_config.get('percentiles', (1.0, 99.0))
                 )
-                
-                # Add stats to results tree so it can be saved
+
+                # Store computed landscape bin statistics in Results History for `.pbz2` archival
                 root = self.results_tree.invisibleRootItem()
                 stats_item = QTreeWidgetItem([f"Landscape Stats ({z_col})", f"Dict (shape: {stats['mean'].shape})"])
                 root.addChild(stats_item)
                 self.results_dict[id(stats_item)] = stats
                 stats_item.setExpanded(True)
                 self.results_tree.setCurrentItem(stats_item)
-                
+
                 plot_2d_landscape(
-                    stats, 
+                    stats,
                     title=f"Landscape: {z_col} over {x_col} vs {y_col}",
                     x_label=x_col,
                     y_label=y_col,
@@ -2874,15 +2968,16 @@ class SpectralWidget(QWidget):
                 logger.error(f"Failed to plot 2D landscape: {e}")
             return
 
+        # Register standalone DataFrames, structured tool dictionaries (e.g. pixel Dual-Phase unmixing), or raw arrays
         if isinstance(result, pd.DataFrame):
             desc = f"DataFrame {result.shape}"
             logger.info(f"{tool_name} returned a DataFrame with {result.shape[0]} rows.")
-            
+
             root = self.results_tree.invisibleRootItem()
             tool_item = QTreeWidgetItem([tool_name, desc])
             root.addChild(tool_item)
             self.results_dict[id(tool_item)] = result
-            
+
         elif isinstance(result, dict):
             attrs = result.get("_attrs") if isinstance(result.get("_attrs"), dict) else {}
             viewer_layers = attrs.get("_viewer_layers") if isinstance(attrs, dict) else None
@@ -3021,11 +3116,11 @@ class SpectralWidget(QWidget):
                         child_item = QTreeWidgetItem([str(key), f"Array {array.shape}"])
                         tool_item.addChild(child_item)
                         self.results_dict[id(child_item)] = array
-                
+
         else:
             desc = f"Array {result.shape}"
             new_arr_lyr = self.viewer.add_image(
-                result,  
+                result,
                 name=f"{tool_name} Result",
                 metadata={"source": tool_name}
             )
@@ -3051,14 +3146,13 @@ class SpectralWidget(QWidget):
                 tool_item = QTreeWidgetItem([tool_name, desc])
                 root.addChild(tool_item)
                 self.results_dict[id(tool_item)] = result
-        
-        # Expand and select
+
         tool_item.setExpanded(True)
         self.results_tree.setCurrentItem(tool_item)
 
-    ###pixel inspector components
-    def create_controls(self):
-        """Create the parameter controls"""
+    # Interactive Pixel Inspector controls and live plot synchronization
+    def create_controls(self) -> None:
+        """Build the Pixel Inspector parameter panel for wavelet selection, detrending, and band syncing."""
         self.controls_group = QGroupBox("     Pixel Inspector Settings")
         self.controls_group.setCheckable(True)
         self.controls_group.setChecked(True)
@@ -3066,13 +3160,13 @@ class SpectralWidget(QWidget):
             "Controls for live Shift+Click single-pixel plots (time trace, FFT spectrum, and CWT/STFT spectrogram)."
         )
 
-        # Inner content widget — toggled to show/hide
+        # Collapsible inner container toggled by the Pixel Inspector group checkbox
         controls_content = QWidget()
         controls_content.setVisible(True)
         self.controls_group.toggled.connect(controls_content.setVisible)
         controls_layout = QVBoxLayout(controls_content)
-        
-        # Wavelet selector
+
+        # Mother wavelet family selector
         wavelet_layout = QHBoxLayout()
         wavelet_layout.addWidget(QLabel("Wavelet:"))
         self.wavelet_combo = QComboBox()
@@ -3087,15 +3181,15 @@ class SpectralWidget(QWidget):
         self.wavelet_combo.currentTextChanged.connect(self.wavelet_changed)
         wavelet_layout.addWidget(self.wavelet_combo)
         controls_layout.addLayout(wavelet_layout)
-        
-        # Wavelet parameters container
+
+        # Dynamic form for family-specific wavelet shape parameters (`gamma`, `beta`, `mu`, etc.)
         self.params_container = QGroupBox("Wavelet Parameters")
         self.params_layout = QFormLayout()
         self.params_container.setLayout(self.params_layout)
         controls_layout.addWidget(self.params_container)
         self.create_wavelet_params_controls()
-        
-        # Scales selector
+
+        # Wavelet frequency resolution density (`nv` voices per octave)
         nv_layout = QHBoxLayout()
         nv_layout.addWidget(QLabel("Voices / Octave (nv):"))
         self.nv_spin = QSpinBox()
@@ -3108,8 +3202,8 @@ class SpectralWidget(QWidget):
         self.nv_spin.valueChanged.connect(self.nv_changed)
         nv_layout.addWidget(self.nv_spin)
         controls_layout.addLayout(nv_layout)
-        
-        # Spectrogram display selector (CWT vs STFT mHz)
+
+        # Row-3 time-frequency spectrogram selector (multi-scale CWT vs sliding-window STFT in mHz)
         spec_mode_layout = QHBoxLayout()
         spec_mode_layout.addWidget(QLabel("Spectrogram:"))
         self.spectrogram_combo = QComboBox()
@@ -3124,7 +3218,7 @@ class SpectralWidget(QWidget):
         spec_mode_layout.addWidget(self.spectrogram_combo)
         controls_layout.addLayout(spec_mode_layout)
 
-        # High-pass rolling detrend for long timelapses
+        # High-pass rolling-mean baseline subtraction to suppress photobleaching and slow drift
         detrend_row = QHBoxLayout()
         self.detrend_check = QCheckBox("High-Pass Detrend")
         self.detrend_check.setChecked(self.detrend_pixel)
@@ -3147,7 +3241,7 @@ class SpectralWidget(QWidget):
         detrend_row.addWidget(self.detrend_win_spin)
         controls_layout.addLayout(detrend_row)
 
-        # Zscore scale checkbox
+        # Spectral SNR Z-score normalization toggle
         self.zscore_check = QCheckBox("Normalize Spectra (Z-Score)")
         self.zscore_check.setChecked(self.do_plot_zscore)
         self.zscore_check.setToolTip(
@@ -3156,8 +3250,8 @@ class SpectralWidget(QWidget):
         )
         self.zscore_check.stateChanged.connect(self.zscore_changed)
         controls_layout.addWidget(self.zscore_check)
-        
-        # X-axis Nyquist units checkbox
+
+        # Dimensionless Nyquist-fraction frequency axis toggle
         self.nyquist_check = QCheckBox("Show X-axis as Fraction of Nyquist")
         self.nyquist_check.setChecked(self.show_nyquist)
         self.nyquist_check.setToolTip(
@@ -3166,11 +3260,11 @@ class SpectralWidget(QWidget):
         )
         self.nyquist_check.stateChanged.connect(self.nyquist_changed)
         controls_layout.addWidget(self.nyquist_check)
-        
-        # Spectrogram contrast controls
+
+        # Spectrogram color-scale contrast controls (per-pixel Auto vs locked Manual comparison)
         contrast_group = QGroupBox("Spectrogram Contrast")
         contrast_layout_inner = QVBoxLayout()
-        
+
         mode_layout = QHBoxLayout()
         mode_layout.addWidget(QLabel("Mode:"))
         self.contrast_combo = QComboBox()
@@ -3183,8 +3277,8 @@ class SpectralWidget(QWidget):
         self.contrast_combo.currentTextChanged.connect(self.contrast_mode_changed)
         mode_layout.addWidget(self.contrast_combo)
         contrast_layout_inner.addLayout(mode_layout)
-        
-        # Dual-handle range slider (like napari contrast limits)
+
+        # Dual-handle range slider matching Napari layer contrast sliders
         from superqt import QDoubleRangeSlider
         self.contrast_slider_widget = QWidget()
         slider_layout = QVBoxLayout()
@@ -3201,11 +3295,11 @@ class SpectralWidget(QWidget):
         self.contrast_slider_widget.setLayout(slider_layout)
         self.contrast_slider_widget.setVisible(False)
         contrast_layout_inner.addWidget(self.contrast_slider_widget)
-        
+
         contrast_group.setLayout(contrast_layout_inner)
         controls_layout.addWidget(contrast_group)
-        
-        # Time cursor tracking toggle
+
+        # Playback time-cursor tracking toggle
         self.track_cursor_check = QCheckBox("Track Playback Cursor")
         self.track_cursor_check.setChecked(True)
         self.track_cursor_check.setToolTip(
@@ -3213,8 +3307,8 @@ class SpectralWidget(QWidget):
             "Default: True. Uncheck for smoother playback on very slow machines."
         )
         controls_layout.addWidget(self.track_cursor_check)
-        
-        # Refresh + Sync Band buttons
+
+        # Plot refresh and one-click `Sync Band -> Transforms` action buttons
         spec_btn_row = QHBoxLayout()
         spec_btn_row.setContentsMargins(0, 0, 0, 0)
         spec_btn_row.setSpacing(6)
@@ -3230,30 +3324,24 @@ class SpectralWidget(QWidget):
         spec_btn_row.addWidget(self.refresh_button, 1)
         spec_btn_row.addWidget(self.sync_band_button, 1)
         controls_layout.addLayout(spec_btn_row)
-        
-        # Wrap content widget in the group's own layout
+
         group_layout = QVBoxLayout()
         group_layout.addWidget(controls_content)
         self.controls_group.setLayout(group_layout)
-    
-    def create_wavelet_params_controls(self):
-        """Create controls for the current wavelet's parameters"""
-        # Clear existing controls
+
+    def create_wavelet_params_controls(self) -> None:
+        """Rebuild spinboxes for the active mother wavelet family's shape parameters."""
         while self.params_layout.rowCount() > 0:
             self.params_layout.removeRow(0)
-        
-        # Get parameters for current wavelet
+
         params = WAVELET_PARAMS.get(self.wavelet, {})
         self.wavelet_params = {}
-        
-        # Create controls for each parameter
+
         for param_name, param_config in params.items():
-            # Unpack configuration: (default, min, max, step)
             default, min_val, max_val, step = param_config
-            
-            # Create appropriate spin box
+
             if isinstance(default, int):
-                spinbox = QSpinBox()
+                spinbox: Union[QSpinBox, QDoubleSpinBox] = QSpinBox()
                 spinbox.setRange(int(min_val), int(max_val))
                 spinbox.setSingleStep(int(step))
             else:
@@ -3261,67 +3349,70 @@ class SpectralWidget(QWidget):
                 spinbox.setRange(min_val, max_val)
                 spinbox.setSingleStep(step)
                 spinbox.setDecimals(6)
-            
+
             spinbox.setValue(default)
             tip = WAVELET_PARAM_TOOLTIPS.get(param_name, f"Wavelet shape parameter '{param_name}'.")
             spinbox.setToolTip(tip)
             lbl = QLabel(f"{param_name}:")
             lbl.setToolTip(tip)
             spinbox.valueChanged.connect(self.param_changed)
-            
-            # Store the control and its parameter name
+
             self.wavelet_params[param_name] = spinbox
             self.params_layout.addRow(lbl, spinbox)
-        
-        # Show/hide container based on whether there are parameters
-        self.params_container.setVisible(len(params) > 0)
-    
 
-    ### handle dynamic updating of plots and setting cwt_params
-    def wavelet_changed(self, value):
+        self.params_container.setVisible(len(params) > 0)
+
+    def wavelet_changed(self, value: str) -> None:
+        """Update the mother wavelet family, rebuild shape controls, redraw pixel plots, and sync CWT GUI."""
         self.wavelet = value
         self.create_wavelet_params_controls()
         self.refresh_plots()
-        self.propagate_wavelet_params_to_cwt_widget() # propagate params to CWT_widget
+        self.propagate_wavelet_params_to_cwt_widget()
 
-    def param_changed(self, value):
+    def param_changed(self, value: float) -> None:
+        """Redraw live pixel plots and propagate updated wavelet shape parameters to the CWT widget."""
         self.refresh_plots()
         self.propagate_wavelet_params_to_cwt_widget()
 
-    def nv_changed(self, value):
+    def nv_changed(self, value: int) -> None:
+        """Update voices per octave (`nv`), redraw pixel plots, and sync the CWT widget."""
         self.nv = value
         self.refresh_plots()
         self.propagate_wavelet_params_to_cwt_widget()
-    
-    def zscore_changed(self, state):
-        self.do_plot_zscore = (state == 2)  # 2 is checked
+
+    def zscore_changed(self, state: int) -> None:
+        """Toggle spectral SNR Z-score normalization on the live FFT and spectrogram panels."""
+        self.do_plot_zscore = (state == 2)
         self.refresh_plots()
         self.propagate_wavelet_params_to_cwt_widget()
-        
-    def nyquist_changed(self, state):
+
+    def nyquist_changed(self, state: int) -> None:
+        """Toggle the FFT x-axis between physical `mHz` and dimensionless fraction of Nyquist."""
         self.show_nyquist = (state == 2)
         self.refresh_plots()
 
-    def spectrogram_mode_changed(self, mode):
+    def spectrogram_mode_changed(self, mode: str) -> None:
+        """Switch Row 3 of the Pixel Inspector between multi-scale CWT and sliding-window STFT (`mHz`)."""
         self.spectrogram_mode = str(mode)
         self.refresh_plots()
 
-    def detrend_changed(self, state):
+    def detrend_changed(self, state: int) -> None:
+        """Enable or disable rolling-mean baseline subtraction on the inspected pixel trace."""
         self.detrend_pixel = (state == 2)
         self.refresh_plots()
 
-    def detrend_window_changed(self, val):
+    def detrend_window_changed(self, val: int) -> None:
+        """Update the rolling baseline window length (in frames) and refresh detrended pixel plots."""
         self.detrend_window_frames = int(val)
         if self.detrend_pixel:
             self.refresh_plots()
-    
-    def contrast_mode_changed(self, mode):
-        """Handle contrast mode combo box changes."""
+
+    def contrast_mode_changed(self, mode: str) -> None:
+        """Switch spectrogram color scaling between per-click Auto scaling and locked Manual limits."""
         self.contrast_mode = mode
         self.contrast_slider_widget.setVisible(mode == "Manual")
         if mode == "Manual" and self.cwt_magnitudes:
-            # Initialize slider range with generous padding so user can
-            # drag handles beyond the current data range
+            # Pad slider bounds by 50% beyond current data range so users can widen or tighten contrast freely
             all_min = min(np.nanmin(m) for m in self.cwt_magnitudes)
             all_max = max(np.nanmax(m) for m in self.cwt_magnitudes)
             span = all_max - all_min if all_max > all_min else 1.0
@@ -3333,17 +3424,16 @@ class SpectralWidget(QWidget):
             self.contrast_slider.blockSignals(False)
             self._update_contrast_label(all_min, all_max)
         self.apply_contrast_from_mode()
-    
-    def apply_contrast_from_mode(self):
-        """Apply contrast limits to spectrograms based on current mode."""
+
+    def apply_contrast_from_mode(self) -> None:
+        """Apply Auto or Manual `clim` color bounds across all active channel spectrograms."""
         if not self.spectrogram_images or not self.cwt_magnitudes:
             return
-        
+
         mode = self.contrast_combo.currentText()
-        
+
         if mode == "Manual":
-            # Expand slider range if new data exceeds current bounds,
-            # but do NOT move the handles — preserves user's chosen contrast
+            # Expand slider track bounds if a newly clicked pixel exceeds previous limits, preserving handle positions
             all_min = min(np.nanmin(m) for m in self.cwt_magnitudes)
             all_max = max(np.nanmax(m) for m in self.cwt_magnitudes)
             span = all_max - all_min if all_max > all_min else 1.0
@@ -3353,7 +3443,7 @@ class SpectralWidget(QWidget):
             self.contrast_slider.setRange(range_min, range_max)
             self.contrast_slider.blockSignals(False)
             vmin, vmax = self.contrast_slider.value()
-        
+
         for im, cwt_mag in zip(self.spectrogram_images, self.cwt_magnitudes):
             if mode == "Auto":
                 v0, v1 = np.nanmin(cwt_mag), np.nanmax(cwt_mag)
@@ -3362,29 +3452,28 @@ class SpectralWidget(QWidget):
             else:
                 return
             im.set_clim(v0, v1)
-        
+
         if self.canvas:
             self.canvas.draw_idle()
-    
-    def _on_contrast_slider_changed(self, value):
-        """Handle contrast range slider value changes."""
+
+    def _on_contrast_slider_changed(self, value: Tuple[float, float]) -> None:
+        """Update spectrogram color limits interactively as the Manual range slider handles move."""
         vmin, vmax = value
         self._update_contrast_label(vmin, vmax)
         if self.contrast_combo.currentText() == "Manual":
             self.apply_contrast_from_mode()
-    
-    def _update_contrast_label(self, vmin, vmax):
-        """Update the label showing current contrast limits."""
+
+    def _update_contrast_label(self, vmin: float, vmax: float) -> None:
+        """Format the numeric readout below the Manual spectrogram contrast slider."""
         self.contrast_limits_label.setText(f"{vmin:.3f} \u2013 {vmax:.3f}")
-    
-    def _on_xlim_changed(self, changed_ax):
-        """Sync x-limits across linked axes (same row across channels, plus time\u2194CWT)."""
+
+    def _on_xlim_changed(self, changed_ax: Any) -> None:
+        """Synchronize horizontal zoom across channels (linking Time Row 0 with Spectrogram Row 2)."""
         if self._linking or self._axes is None:
             return
         self._linking = True
         try:
             xlim = changed_ax.get_xlim()
-            # Find which row the changed axis belongs to
             changed_row = None
             for r in range(3):
                 for c in range(self._n_channels):
@@ -3393,17 +3482,16 @@ class SpectralWidget(QWidget):
                         break
                 if changed_row is not None:
                     break
-            
+
             if changed_row is None:
                 return
-            
-            # Time-domain (row 0) and CWT (row 2) share the time axis;
-            # FFT (row 1) links only across channels within its own row
+
+            # Time traces (row 0) and spectrograms (row 2) share time; FFT spectra (row 1) link across channels
             if changed_row in (0, 2):
                 sync_rows = [0, 2]
             else:
                 sync_rows = [1]
-            
+
             for c in range(self._n_channels):
                 for row in sync_rows:
                     ax = self._axes[row, c]
@@ -3411,9 +3499,9 @@ class SpectralWidget(QWidget):
                         ax.set_xlim(xlim)
         finally:
             self._linking = False
-    
-    def sync_band_to_widgets(self):
-        """Sync the inspected frequency window (or dominant FFT peak band) into FFT, CWT, and STFT widgets."""
+
+    def sync_band_to_widgets(self) -> Optional[Tuple[float, float]]:
+        """Sync the inspected frequency window (or dominant FFT peak band) into FFT, CWT, STFT, and FM Segment widgets."""
         from cellstream.metadata import freq_mhz_to_cwt_scales, freq_mhz_to_fft_bins
 
         layer = self.last_layer or self.viewer.layers.selection.active
@@ -3426,6 +3514,7 @@ class SpectralWidget(QWidget):
         fs_hz = float(fs_hz)
         nyq_mhz = 0.5 * fs_hz * 1000.0
 
+        # If the user zoomed into an FFT sub-band (<90% of full axis), convert those zoomed limits to physical mHz
         lo_mhz, hi_mhz = None, None
         if self._axes is not None and self._axes.shape[0] >= 2 and len(self._axes[1, 0].lines) > 0:
             line0 = self._axes[1, 0].lines[0]
@@ -3447,7 +3536,7 @@ class SpectralWidget(QWidget):
                         lo_mhz, hi_mhz = max(0.5, x0), min(nyq_mhz, x1)
 
             if lo_mhz is None:
-                # Auto-estimate compact band around dominant non-DC peak across channels
+                # When unzoomed, locate the highest-SNR non-DC oscillatory peak across channels and span 0.45x–1.55x
                 best_amp = -np.inf
                 best_freq_mhz = 40.0
                 for ci in range(self._axes.shape[1]):
@@ -3475,7 +3564,7 @@ class SpectralWidget(QWidget):
         lo_mhz = float(round(max(0.5, lo_mhz), 1))
         hi_mhz = float(round(min(nyq_mhz, max(lo_mhz + 2.0, hi_mhz)), 1))
 
-        # 1. Update STFT widget bounds (enable frequency mode -> greys out & populates bins)
+        # 1. Push physical mHz band into STFT widget
         if hasattr(self, "stft_gui"):
             if hasattr(self.stft_gui, "use_mhz_band"):
                 self.stft_gui.use_mhz_band.value = True
@@ -3484,7 +3573,7 @@ class SpectralWidget(QWidget):
             if hasattr(self.stft_gui, "sync_band_ui"):
                 self.stft_gui.sync_band_ui("freq")
 
-        # 2. Update FFT min/max_freq_mhz + min/max_bin (enable frequency mode -> greys out & populates bins)
+        # 2. Push physical mHz band and corresponding discrete rfft bin indices into FFT widget
         lo_bin, hi_bin = freq_mhz_to_fft_bins(lo_mhz, hi_mhz, fs_hz=fs_hz, n_frames=T)
         if hasattr(self, "fft_gui"):
             if hasattr(self.fft_gui, "use_mhz_band"):
@@ -3506,7 +3595,7 @@ class SpectralWidget(QWidget):
             finally:
                 self.fft_gui._syncing_band = False
 
-        # 3. Update CWT mHz bounds + equivalent scales (enable frequency mode -> greys out & populates scales)
+        # 3. Push physical mHz band and mother-wavelet scale indices (adjusted for temporal stride) into CWT widget
         if hasattr(self, "cwt_gui"):
             if hasattr(self.cwt_gui, "use_mhz_band"):
                 self.cwt_gui.use_mhz_band.value = True
@@ -3534,7 +3623,7 @@ class SpectralWidget(QWidget):
             except Exception as exc:
                 logger.debug(f"Scale conversion skipped during Sync Band: {exc}")
 
-        # 4. Update 2D FM Auto-Segment frequency bounds
+        # 4. Push physical mHz band into 2D FM Auto-Segment widget
         if hasattr(self, "fm_segment_gui"):
             if hasattr(self.fm_segment_gui, "min_freq_mhz"):
                 self.fm_segment_gui.min_freq_mhz.value = lo_mhz
@@ -3544,8 +3633,8 @@ class SpectralWidget(QWidget):
         self.status_label.setText(f"Synced band {lo_mhz:.1f}–{hi_mhz:.1f} mHz -> FFT / CWT / STFT / FM Segment")
         return (lo_mhz, hi_mhz)
 
-    def refresh_plots(self):
-        """Refresh plots with current settings"""
+    def refresh_plots(self) -> None:
+        """Recompute and redraw the 3-row Pixel Inspector figure for the active cell trace or clicked pixel."""
         if getattr(self, "_last_custom_traces", None) is not None:
             meta_c = getattr(self, "_last_custom_trace_meta", None) or {}
             lyr_c = meta_c.get("layer") or self.last_layer
@@ -3564,15 +3653,16 @@ class SpectralWidget(QWidget):
         if self.last_layer and self.last_x is not None and self.last_y is not None:
             self.process_pixel(self.last_layer, self.last_x, self.last_y, z=self.last_z)
             self.propagate_wavelet_params_to_cwt_widget()
-    
-    def get_wavelet_tuple(self):
-        """Create the wavelet tuple with current parameters"""
-        params_dict = {}
+
+    def get_wavelet_tuple(self) -> Tuple[str, Dict[str, Union[int, float]]]:
+        """Return `(wavelet_name, parameter_dict)` reflecting current Pixel Inspector wavelet spinbox values."""
+        params_dict: Dict[str, Union[int, float]] = {}
         for param_name, spinbox in self.wavelet_params.items():
             params_dict[param_name] = spinbox.value()
         return (self.wavelet, params_dict)
-    
-    def toggle_activation(self, active):
+
+    def toggle_activation(self, active: bool) -> None:
+        """Register or unregister the `Shift + Click` Napari mouse callback for live pixel inspection."""
         if active:
             if self.cid is None:
                 self.cid = self.viewer.mouse_drag_callbacks.append(self.on_click)
@@ -3585,21 +3675,22 @@ class SpectralWidget(QWidget):
             self.status_label.setText("Status: INACTIVE - Click button to activate")
             self.activate_button.setText("Activate Pixel Inspector")
 
-    def update_time_cursor(self, event=None):
+    def update_time_cursor(self, event: Any = None) -> None:
+        """Move the vertical playback time-cursor line across time and spectrogram axes as the user scrubs frames."""
         if self.canvas is None or not hasattr(self, "time_cursor_lines"):
             return
-        
-        # Skip redraws if tracking is disabled
+
         if not self.track_cursor_check.isChecked():
             return
-        
-        now=time.time()
+
+        # Throttle Matplotlib canvas redraws during rapid Napari time-slider scrubbing
+        now = time.time()
         if now - self.last_update_time < self.update_interval:
-           return  # Skip update if too soon
-       
-        current_t = self.viewer.dims.current_step[0]  # assumes time axis is 0
+            return
+
+        current_t = self.viewer.dims.current_step[0]
         self.current_time_index = current_t
-    
+
         if getattr(self, "_time_cursor_specs", None):
             for line, scale_x in self._time_cursor_specs:
                 if scale_x is not None:
@@ -3607,21 +3698,21 @@ class SpectralWidget(QWidget):
         else:
             for line in self.time_cursor_lines:
                 line.set_xdata([current_t])
-    
+
         self.canvas.draw_idle()
         self.last_update_time = now
-    
-    def on_click(self, viewer, event):
-        """Handle click events with Shift modifier"""
+
+    def on_click(self, viewer: Any, event: Any) -> None:
+        """Convert a `Shift + Left-Click` on the active Napari image layer into voxel coordinates and plot its trace."""
         if event.button != 1 or "Shift" not in event.modifiers:
             return
-            
+
         try:
             layer = viewer.layers.selection.active
             if layer is None:
                 return
-                
-            # Convert click position to data coordinates
+
+            # Map world canvas coordinates into integer `(x, y)` pixel indices (and Z-plane index for 5D volumes)
             pos_data = layer.world_to_data(event.position)
             spatial_coords = pos_data[-2:]
             x, y = map(int, spatial_coords)
@@ -3634,22 +3725,20 @@ class SpectralWidget(QWidget):
                     z_idx = int(np.clip(int(viewer.dims.current_step[1]), 0, Z - 1))
                 else:
                     z_idx = Z // 2
-            
-            # Store the clicked position for refreshing
+
             self.last_layer = layer
             self.last_x = x
             self.last_y = y
             self.last_z = z_idx
-            
-            # Process the pixel data
+
             self.process_pixel(layer, x, y, z=z_idx)
-                
+
         except Exception as e:
             logger.error(f"Error processing click: {e}")
 
-    def process_pixel(self, layer, x, y, z: Optional[int] = None):
-        """Process and display data for a single pixel (or 5D voxel)."""
-        # Get and normalize data dimensions
+    def process_pixel(self, layer: Any, x: int, y: int, z: Optional[int] = None) -> None:
+        """Extract per-channel timeseries traces at pixel `(x, y)` (or 5D voxel `(z, x, y)`) and render spectral plots."""
+        # Normalize 3D `(T, Y, X)`, 4D `(T, C, Y, X)`, 5D `(T, Z, C, Y, X)`, and `LazyMovieStream` shapes
         data = layer.data
         is_lazy = bool(getattr(data, "is_lazy", False))
         is_5d = (data.ndim == 5)
@@ -3662,7 +3751,7 @@ class SpectralWidget(QWidget):
             self.last_z = z_idx
         elif data.ndim == 3:
             if not is_lazy:
-                data = data[:, np.newaxis, ...]  # Add channel dimension
+                data = data[:, np.newaxis, ...]
                 T, C, X, Y = data.shape
             else:
                 T, X, Y = data.shape
@@ -3672,8 +3761,7 @@ class SpectralWidget(QWidget):
         else:
             T, C, X, Y = data.shape
             z_idx = None
-        
-        # Validate coordinates
+
         if not (0 <= x < X and 0 <= y < Y):
             logger.warning(f"Coordinates out of bounds: ({x}, {y})")
             return
@@ -3681,6 +3769,7 @@ class SpectralWidget(QWidget):
         self._last_custom_traces = None
         self._last_custom_trace_meta = None
 
+        # Read single-pixel fluorescence intensity across all T frames and C channels
         traces_lazy = data.read_pixel_trace(x, y, z=z_idx) if is_lazy else None
         traces_tc = np.empty((T, C), dtype=np.float64)
         channel_titles = []
@@ -3715,7 +3804,7 @@ class SpectralWidget(QWidget):
         channel_names: Optional[list] = None,
         layer: Optional[Any] = None,
         is_custom_trace: bool = True,
-    ):
+    ) -> None:
         """Render a `(T, C)` trace array into the 3-row `(Time, FFT mHz, CWT/STFT)` Inspector panel."""
         arr_tc = np.asarray(traces_tc, dtype=np.float64)
         if arr_tc.ndim == 1:
@@ -3736,13 +3825,14 @@ class SpectralWidget(QWidget):
             if layer is not None:
                 self.last_layer = layer
 
-        # Clear tracking lists (fixes memory leak of orphaned Line2D references)
+        # Reset Matplotlib artist references from the previous figure to avoid retaining stale Line2D objects
         self.time_cursor_lines = []
         self._time_cursor_specs = []
         self.spectrogram_images = []
         self.cwt_magnitudes = []
         self._axes = None
 
+        # Resolve physical sampling frequency (`fs_hz`) and frame interval (`dt_s`) from layer acquisition metadata
         acq_meta = dict(acq_meta or {})
         fs_hz = acq_meta.get("fs_hz")
         dt_s = acq_meta.get("dt_s")
@@ -3757,6 +3847,7 @@ class SpectralWidget(QWidget):
             except (TypeError, ValueError, ZeroDivisionError):
                 dt_s = None
 
+        # Display elapsed time in hours automatically for multi-hour recordings (>= 3600 s); otherwise use frame index
         use_hours = bool(dt_s is not None and float(dt_s) > 0 and T * float(dt_s) >= 3600.0)
         if use_hours:
             x_scale = float(dt_s) / 3600.0
@@ -3766,8 +3857,8 @@ class SpectralWidget(QWidget):
             x_scale = 1.0
             t_axis = np.arange(T, dtype=np.float64)
             t_label = "Time"
-        
-        # Clear previous plot and toolbar
+
+        # Dispose of any existing Matplotlib canvas and zoom/pan toolbar before embedding a new figure
         if self.canvas:
             if self.toolbar:
                 self.plot_container.layout().removeWidget(self.toolbar)
@@ -3777,32 +3868,31 @@ class SpectralWidget(QWidget):
             self.canvas.deleteLater()
             self.canvas = None
 
-        # Make new plot
         plt.style.use('dark_background')
         fig = Figure()
         self.canvas = FigureCanvas(fig)
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding) #dynamic layout
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.plot_container.layout().addWidget(self.canvas)
-        
-        # Add navigation toolbar for interactive zoom/pan
+
         self.toolbar = NavigationToolbar(self.canvas, self.plot_container)
         self.plot_container.layout().addWidget(self.toolbar)
-        
-        # Create subplots: 3 rows (time, FFT, CWT/STFT) x C columns
+
+        # Build a 3-row x C-column grid: Row 0 = Time Trace, Row 1 = 1D FFT Spectrum, Row 2 = Time-Frequency Spectrogram
         if C > 1:
             axes = fig.subplots(3, C, squeeze=False)
         else:
             axes = fig.subplots(3, 1, squeeze=False)
-        
+
         for c in range(C):
+            # Mean-center trace to remove DC offset, and optionally subtract a rolling local baseline for photobleaching
             ts = arr_tc[:, c].astype(np.float64, copy=True)
             ts -= np.mean(ts)
             if getattr(self, "detrend_pixel", False) and T >= 5:
                 from scipy.ndimage import uniform_filter1d
                 win_w = max(3, min(int(getattr(self, "detrend_window_frames", 15)), T))
                 ts = ts - uniform_filter1d(ts, size=win_w, mode="reflect")
-            
-            # Time domain plot
+
+            # Row 0: Mean-centered (and optionally detrended) fluorescence time trace with live playback cursor
             logger.debug("Plotting time domain")
             ax = axes[0, c] if C > 1 else axes[0, 0]
             ax.clear()
@@ -3814,22 +3904,22 @@ class SpectralWidget(QWidget):
                 title_t = f"Channel {c} - Time Domain{det_tag}" if C > 1 else f"Time Domain{det_tag}"
             ax.set_title(title_t, fontsize=9.0 if C > 1 else None)
             ax.set_xlabel(t_label)
-            
+
             cursor = ax.axvline(self.current_time_index * x_scale, color='red', linestyle='dotted')
             self.time_cursor_lines.append(cursor)
             self._time_cursor_specs.append((cursor, x_scale))
 
+            # Row 1: One-sided FFT amplitude spectrum in physical mHz (optionally Z-scored against spectral background)
             logger.debug("Plotting freq domain")
-            # Frequency domain plot
             ax = axes[1, c] if C > 1 else axes[1, 0]
             ax.clear()
             fft = np.abs(np.fft.rfft(ts))
-            
+
             if self.do_plot_zscore:
                 fft_mean = np.mean(fft)
                 fft_std = max(float(np.std(fft)), 1e-9)
                 fft = (fft - fft_mean) / fft_std
-            
+
             self.fmax = min(self.fft_gui.max_bin.value, fft.shape[0])
 
             if getattr(self, 'show_nyquist', False):
@@ -3846,7 +3936,7 @@ class SpectralWidget(QWidget):
             ax.plot(x_vals, fft[:self.fmax], color='#FF91A4')
             ax.set_title("Frequency Domain")
 
-            # Spectrogram plot (CWT or STFT mHz)
+            # Row 2: Time-frequency spectrogram — either sliding Hann-window STFT (`mHz`) or multi-scale CWT scalogram
             ax = axes[2, c] if C > 1 else axes[2, 0]
             ax.clear()
             spec_mode = getattr(self, "spectrogram_mode", "CWT")
@@ -3882,6 +3972,7 @@ class SpectralWidget(QWidget):
                     y_lo, y_hi = 0.0, float(max(1, stft_c.shape[0] - 1))
                     y_lbl = "Bin"
                 cwt_mag = stft_c
+                # Column-wise Z-scoring normalizes each time slice independently so damped oscillations stay clear
                 if self.do_plot_zscore:
                     m_s = np.mean(cwt_mag, axis=0, keepdims=True)
                     s_s = np.maximum(np.std(cwt_mag, axis=0, keepdims=True), 1e-6)
@@ -3924,28 +4015,25 @@ class SpectralWidget(QWidget):
 
             self.spectrogram_images.append(im)
             self.cwt_magnitudes.append(cwt_mag)
-            
+
             cursor = ax.axvline(self.current_time_index * x_scale, color='red', linestyle='dotted')
             self.time_cursor_lines.append(cursor)
             self._time_cursor_specs.append((cursor, x_scale))
-            
-            #fig.colorbar(im, ax=ax)
-        
-        # Store axes reference and link time/CWT x-axes across channels
+
+        # Link horizontal zoom across channels (and link Row 0 time traces with Row 2 spectrograms)
         self._axes = axes
         self._n_channels = C
         for c in range(C):
-            for row in range(3):  # all rows: time, FFT, CWT — linked across channels
+            for row in range(3):
                 axes[row, c].callbacks.connect('xlim_changed', self._on_xlim_changed)
-        
-        # Apply current contrast settings to spectrograms
+
         self.apply_contrast_from_mode()
-            
+
         fig.tight_layout()
         self.canvas.draw()
 
-    def closeEvent(self, event):
-        """Clean up when widget is closed"""
+    def closeEvent(self, event: Any) -> None:
+        """Stop telemetry timers, disconnect viewer callbacks, close lazy movie streams, and close Cell Explorer."""
         if hasattr(self, "_telemetry_timer") and self._telemetry_timer is not None:
             try:
                 self._telemetry_timer.stop()
@@ -3995,8 +4083,8 @@ class SpectralWidget(QWidget):
 
         super().closeEvent(event)
 
-    def populate_tree(self, root_item, data):
-        """Recursively populate the tree items under the root_item."""
+    def populate_tree(self, root_item: QTreeWidgetItem, data: Any) -> None:
+        """Recursively populate Results History tree nodes for nested dictionaries, arrays, and cell tables."""
         import pandas as pd
 
         if isinstance(data, dict):
@@ -4021,10 +4109,10 @@ class SpectralWidget(QWidget):
         else:
             root_item.setText(1, f"{type(data).__name__}: {str(data)}")
 
-    def _resolve_tree_item_value(self, item):
+    def _resolve_tree_item_value(self, item: QTreeWidgetItem) -> Tuple[QTreeWidgetItem, Any, List[str], Any]:
         """Return `(root_item, root_data, path, leaf_value)` for a `QTreeWidgetItem`."""
         chain = []
-        curr = item
+        curr: Optional[QTreeWidgetItem] = item
         while curr is not None:
             chain.append(curr)
             curr = curr.parent()
@@ -4036,10 +4124,8 @@ class SpectralWidget(QWidget):
         if root_data is None:
             return root_item, None, path, None
 
-        # Anchor at the deepest node registered directly in `results_dict`
-        # (essential for Workspace children whose display label differs from their dict key,
-        # e.g. `Workspace -> FFT_Result -> queried_amplitude`, `Workspace -> Lag Aligned`,
-        # or `Workspace -> Single-Cell Data`).
+        # Anchor at the deepest ancestor registered directly in `results_dict`
+        # so Workspace children whose display label differs from their dict key resolve accurately
         anchor_idx = 0
         val = root_data
         for idx in range(len(chain) - 1, 0, -1):
@@ -4063,7 +4149,7 @@ class SpectralWidget(QWidget):
 
     def open_cell_explorer(
         self,
-        df,
+        df: Any,
         root_data: Optional[dict] = None,
         root_name: str = "Result",
         table_key: str = "cell_data",
@@ -4088,7 +4174,7 @@ class SpectralWidget(QWidget):
         self.cell_explorer.activateWindow()
         return self.cell_explorer
 
-    def open_selected_in_cell_explorer(self, *_: Any):
+    def open_selected_in_cell_explorer(self, *_: Any) -> CellExplorerWidget:
         """Open Single-Cell Explorer on the selected Results History DataFrame/result, or measure active layers."""
         import pandas as pd
 
@@ -4096,6 +4182,7 @@ class SpectralWidget(QWidget):
         if current_item is None and self.results_tree.topLevelItemCount() > 0:
             current_item = self.results_tree.topLevelItem(self.results_tree.topLevelItemCount() - 1)
 
+        # Search the highlighted node, its Workspace `/tables`, or synthesize a cell table from spatial maps + masks
         if current_item is not None:
             root_item, root_data, path, val = self._resolve_tree_item_value(current_item)
             root_name = root_item.text(0)
@@ -4162,7 +4249,7 @@ class SpectralWidget(QWidget):
                         table_key="cell_data",
                     )
 
-        # Fallback: open explorer and measure directly from active Napari Labels + Image layers
+        # Fallback: open Single-Cell Explorer and measure directly from active Napari Labels + Image layers
         if self.cell_explorer is None:
             self.cell_explorer = CellExplorerWidget(viewer=self.viewer, spectral_widget=self)
             self.cell_explorer.setWindowFlags(
@@ -4174,7 +4261,11 @@ class SpectralWidget(QWidget):
         self.cell_explorer.activateWindow()
         return self.cell_explorer
 
-    def _on_results_tree_current_changed(self, current, previous=None):
+    def _on_results_tree_current_changed(
+        self,
+        current: Optional[QTreeWidgetItem],
+        previous: Optional[QTreeWidgetItem] = None,
+    ) -> None:
         """Sync DataFrame-dependent widget dropdowns (e.g. 2D Landscape) to the highlighted table."""
         if current is None:
             return
@@ -4189,11 +4280,11 @@ class SpectralWidget(QWidget):
         except Exception:
             pass
 
-    def on_tree_item_double_clicked(self, item, column):
+    def on_tree_item_double_clicked(self, item: QTreeWidgetItem, column: int) -> None:
         """Handle double clicks on leaf tree items to add layers to canvas or open Single-Cell Explorer."""
         import pandas as pd
 
-        # Only act on leaf items (items with no children)
+        # Only act on leaf items (items without nested child rows)
         if item.childCount() > 0:
             return
 
@@ -4211,7 +4302,7 @@ class SpectralWidget(QWidget):
             )
             return
 
-        # Open Single-Cell Scatter & Gating Explorer when double-clicking a DataFrame
+        # Launch Single-Cell Scatter & Gating Explorer when double-clicking any cell or track DataFrame
         if isinstance(val, pd.DataFrame):
             self.open_cell_explorer(
                 df=val,
@@ -4222,7 +4313,7 @@ class SpectralWidget(QWidget):
             logger.info(f"Opened Single-Cell Explorer for {path[0]} -> {path[-1]} ({len(val)} rows).")
             return
 
-        # Add to canvas if it's a LazyMovieStream, tensor, numpy array, or array-like (e.g. Zarr array)
+        # Re-add LazyMovieStream, tensor, NumPy array, or Zarr array leaves onto the Napari canvas
         is_lazy = bool(getattr(val, "is_lazy", False))
         val_shape = getattr(val, "shape", None)
         has_2d_shape = isinstance(val_shape, tuple) and len(val_shape) >= 2
@@ -4232,15 +4323,15 @@ class SpectralWidget(QWidget):
             or (has_2d_shape and hasattr(val, "dtype") and hasattr(val, "__getitem__"))
         )
         if is_array_like:
-            # Form a clean layer name by joining the path elements (strip verbose 'Workspace: ' prefix)
+            # Build a concise Napari layer name from tree hierarchy labels (stripping 'Workspace: ')
             clean_parts = [
                 p[len("Workspace: "):].strip() if str(p).startswith("Workspace: ") else str(p)
                 for p in path
             ]
             layer_name = "_".join(p for p in clean_parts if p)
 
-            # Resolve acquisition metadata from deepest step dict first, falling back to root Workspace
-            layer_meta = {}
+            # Inherit physical `dt_s` and micron voxel metadata from the enclosing step or root Workspace
+            layer_meta: Dict[str, Any] = {}
             curr_anc = item.parent()
             while curr_anc is not None:
                 anc_obj = self.results_dict.get(id(curr_anc))
@@ -4259,7 +4350,7 @@ class SpectralWidget(QWidget):
 
             if is_lazy:
                 layer_meta["is_lazy_stream"] = True
-                add_kw = {"name": layer_name, "colormap": "gray", "metadata": layer_meta}
+                add_kw: Dict[str, Any] = {"name": layer_name, "colormap": "gray", "metadata": layer_meta}
                 try:
                     lo, hi = val.sample_contrast_limits(1.0, 99.6, n_samples=5)
                     add_kw["contrast_limits"] = (lo, hi)
@@ -4279,6 +4370,7 @@ class SpectralWidget(QWidget):
             elif not isinstance(val, np.ndarray):
                 val = np.asarray(val)
 
+            # Route integer cell/domain segmentation masks to `add_labels` rather than `add_image`
             leaf_key = path[-1] if path else ""
             if is_mask_key_or_array(leaf_key, val):
                 val_lbl = val.astype(np.int32, copy=False)
@@ -4292,7 +4384,7 @@ class SpectralWidget(QWidget):
                 logger.info(f"Added mask Labels layer {layer_name} to napari canvas.")
                 return
 
-            # Static full-field FFT maps saved as (1, C, Y, X) in Zarr align across all T frames when squeezed to (C, Y, X)
+            # Static full-field FFT maps saved as `(1, C, Y, X)` in Zarr broadcast across all T frames when squeezed to `(C, Y, X)`
             val_disp = val
             if val_disp.ndim == 4 and val_disp.shape[0] == 1 and any("fft" in str(p).lower() for p in path):
                 val_disp = val_disp[0]
@@ -4319,9 +4411,9 @@ class SpectralWidget(QWidget):
         include_raw_timeseries: Optional[bool] = None,
         include_full_spectra: bool = False,
         show_dialog: bool = True,
-    ):
+    ) -> Optional[str]:
         """Save the selected Workspace Session or result root to a Zarr store (with optional raw-data pruning)."""
-        # Guard against QPushButton.clicked passing boolean `checked`
+        # Guard against `QPushButton.clicked` passing a boolean `checked` positional argument
         if not isinstance(file_path, (str, os.PathLike)) or not str(file_path).strip():
             file_path = None
         else:
@@ -4343,7 +4435,7 @@ class SpectralWidget(QWidget):
                 QMessageBox.warning(self, "No Data", "Could not find the data associated with the selected item.")
             return None
 
-        # Dedicated Workspace Session writer (supports raw-movie pruning + full-spectra toggle)
+        # Dedicated Workspace Session writer supporting compact (raw-pruned) or full archival `.zarr` output
         if is_workspace_dict(data):
             inc_raw = include_raw_timeseries
             inc_4d = bool(include_full_spectra)
@@ -4409,7 +4501,7 @@ class SpectralWidget(QWidget):
         import pandas as pd
         target_df = selected_val if isinstance(selected_val, pd.DataFrame) else (data if isinstance(data, pd.DataFrame) else None)
         if target_df is not None:
-            # Save DataFrames as Parquet (or CSV fallback if pyarrow is absent)
+            # Export standalone DataFrames directly as Parquet (falling back to CSV if PyArrow is unavailable)
             name_src = "_".join(path) if isinstance(selected_val, pd.DataFrame) else root_item.text(0)
             suggested_name = name_src.replace(" ", "_").replace("=", "-").replace(",", "") + ".parquet"
             file_path, _ = QFileDialog.getSaveFileName(
@@ -4419,7 +4511,7 @@ class SpectralWidget(QWidget):
                 "Parquet / CSV Files (*.parquet *.csv);;Parquet Files (*.parquet);;CSV Files (*.csv);;All Files (*)"
             )
             if not file_path:
-                return
+                return None
             try:
                 from cellstream.io import save_dataframe_safely
                 saved_path = save_dataframe_safely(target_df, file_path)
@@ -4429,10 +4521,10 @@ class SpectralWidget(QWidget):
                 logger.error(f"Error writing DataFrame: {e}")
                 from qtpy.QtWidgets import QMessageBox
                 QMessageBox.critical(self, "Save Failed", f"Failed to save DataFrame:\n{str(e)}")
-            return
-            
+            return None
+
         if isinstance(data, dict) and 'edges' in data and 'mean' in data:
-            # It's a landscape stats dict
+            # Export 2D pixel stoichiometry landscape bin statistics to compressed `.pbz2`
             suggested_name = root_item.text(0).replace(" ", "_").replace("=", "-").replace(",", "") + ".pbz2"
             file_path, _ = QFileDialog.getSaveFileName(
                 self,
@@ -4441,7 +4533,7 @@ class SpectralWidget(QWidget):
                 "Compressed Pickle (*.pbz2);;All Files (*)"
             )
             if not file_path:
-                return
+                return None
             try:
                 from cellstream.pixels.utils import save_landscape
                 save_landscape(data, file_path)
@@ -4451,9 +4543,8 @@ class SpectralWidget(QWidget):
                 logger.error(f"Error saving landscape stats: {e}")
                 from qtpy.QtWidgets import QMessageBox
                 QMessageBox.critical(self, "Save Failed", f"Failed to save Landscape Stats:\n{str(e)}")
-            return
+            return None
 
-        # Suggest filename based on root item name for normal arrays
         suggested_name = root_item.text(0).replace(" ", "_").replace("=", "-").replace(",", "") + ".zarr"
         file_path, _ = QFileDialog.getSaveFileName(
             self,
@@ -4462,9 +4553,9 @@ class SpectralWidget(QWidget):
             "Zarr Store (*.zarr);;All Files (*)"
         )
         if not file_path:
-            return
+            return None
 
-        # Write to zarr (embedding DataFrames inside <zarr>/tables/* AND saving companion Parquet sidecars)
+        # Write feature arrays to Zarr while embedding DataFrames under `/tables/*` and companion `.parquet` sidecars
         try:
             zarr_payload = data
             embedded_dfs = {}
@@ -4494,22 +4585,22 @@ class SpectralWidget(QWidget):
                 from cellstream.io import write_to_zarr
                 write_to_zarr(zarr_payload, file_path)
             except ImportError:
-                # Fallback to local implementation
                 self.local_write_to_zarr(zarr_payload, file_path)
 
             if embedded_dfs:
                 root_out = zarr.open_group(str(file_path), mode="a")
                 for tbl_key, tbl_df in embedded_dfs.items():
                     write_dataframe_to_zarr_group(root_out, tbl_key, tbl_df)
-            
+
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.information(self, "Save Successful", f"Successfully saved to:\n{file_path}")
         except Exception as e:
             logger.error(f"Error writing to zarr: {e}")
             from qtpy.QtWidgets import QMessageBox
             QMessageBox.critical(self, "Save Failed", f"Failed to save to Zarr:\n{str(e)}")
+        return None
 
-    def export_selected_dataframe(self, file_path: Optional[str] = None):
+    def export_selected_dataframe(self, file_path: Optional[str] = None) -> Optional[str]:
         """Export the selected Results History DataFrame to Parquet or CSV."""
         import pandas as pd
         from qtpy.QtWidgets import QMessageBox
@@ -4521,6 +4612,7 @@ class SpectralWidget(QWidget):
             QMessageBox.warning(self, "No Selection", "Select a DataFrame in Results History first.")
             return None
 
+        # Resolve a DataFrame either directly from the highlighted node or from its enclosing Workspace `/tables`
         _, root_data, _, resolved_val = self._resolve_tree_item_value(current_item)
         data = resolved_val if resolved_val is not None else self.results_dict.get(id(current_item))
         if isinstance(data, dict):
@@ -4581,7 +4673,7 @@ class SpectralWidget(QWidget):
         """Preview and export the selected Workspace Session or result as a runnable `cellstream` .toml pipeline."""
         from qtpy.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit
 
-        # Guard against QPushButton.clicked passing boolean `checked`
+        # Guard against `QPushButton.clicked` passing a boolean `checked` positional argument
         if not isinstance(file_path, (str, os.PathLike)) or not str(file_path).strip():
             file_path = None
         else:
@@ -4625,6 +4717,7 @@ class SpectralWidget(QWidget):
             init_mode = "full" if bool(keep_raw_timeseries) else "compact"
 
         def _render(batch_m: bool, out_m: str) -> str:
+            """Re-serialize the pipeline preview whenever batch folder mode or storage tier changes."""
             return build_pipeline_toml_for_result(
                 root_name,
                 data,
@@ -4674,7 +4767,8 @@ class SpectralWidget(QWidget):
             preview.setPlainText(toml_text)
             dlay.addWidget(preview, 1)
 
-            def _refresh_preview(*_):
+            def _refresh_preview(*_: Any) -> None:
+                """Refresh the read-only TOML preview text when dialog controls are toggled."""
                 sel_mode = str(mode_combo.currentData() or "compact")
                 preview.setPlainText(_render(cb_batch.isChecked(), sel_mode))
 
@@ -4806,7 +4900,7 @@ class SpectralWidget(QWidget):
         self,
         toml_text: Optional[str] = None,
         *,
-        file_path: Optional[str | os.PathLike] = None,
+        file_path: Optional[Union[str, os.PathLike]] = None,
         preset_id: Optional[str] = None,
         source_label: Optional[str] = None,
         show_dialog: bool = True,
@@ -4898,6 +4992,7 @@ class SpectralWidget(QWidget):
             bb.addButton(QDialogButtonBox.Cancel)
 
             def _validate_editor() -> None:
+                """Live-validate edited TOML text against the active Workspace dimensions and masks."""
                 try:
                     p_chk = parse_workflow_toml(editor.toPlainText())
                     warns = validate_workflow_against_workspace(p_chk, ws_dict)
@@ -4915,6 +5010,7 @@ class SpectralWidget(QWidget):
                     run_btn.setEnabled(False)
 
             def _browse_inside() -> None:
+                """Allow replacing the editor contents from another `.toml` file inside the preview dialog."""
                 fp, _ = QFileDialog.getOpenFileName(dlg, "Load TOML Workflow", "", "TOML Workflows (*.toml);;All Files (*)")
                 if fp:
                     with open(fp, "r", encoding="utf-8") as fh:
@@ -4941,15 +5037,17 @@ class SpectralWidget(QWidget):
             _abort_flag = False
 
         abort_box = _WfAbortBox()
-        cancel_holder = {"fn": None}
+        cancel_holder: Dict[str, Optional[Callable[[], None]]] = {"fn": None}
 
-        def _invoke_cancel():
+        def _invoke_cancel() -> None:
+            """Trigger cancellation from either the Napari progress bar or the inline Cancel button."""
             fn = cancel_holder.get("fn")
             if fn is not None:
                 fn()
             else:
                 abort_box._abort_flag = True
 
+        # Set up nested Napari activity progress bars (overall pipeline stages + inner batch/frame progress)
         pbar_overall, em_overall, _ = _setup_progress(
             abort_box,
             f"Workflow (0/{n_stages})",
@@ -4963,7 +5061,7 @@ class SpectralWidget(QWidget):
         em_overall.stage_signal.emit(f"Workflow (0/{n_stages})", n_stages)
         em_sub.stage_signal.emit("Preparing movie", 0)
 
-        # Keep the inline status bar synchronized on the Qt main thread as stages & sub-steps run
+        # Keep the inline status bar synchronized on the Qt main thread as stages and sub-steps execute
         em_overall.desc_signal.connect(lambda d: self.status_label.setText(f"{wf_title} • {d}"))
         em_sub.stage_signal.connect(lambda d, _t: self.status_label.setText(f"{wf_title} • {d}"))
 
@@ -4974,7 +5072,8 @@ class SpectralWidget(QWidget):
         overall_done = {"n": 0}
 
         @thread_worker
-        def _replay_worker():
+        def _replay_worker() -> Dict[str, Any]:
+            """Execute all parsed `.toml` stages in a background thread while forwarding batch progress."""
             import cellstream.fft.utils as fft_utils
             import cellstream.spectral as cs_spec
             import cellstream.stft.utils as stft_utils
@@ -4983,7 +5082,13 @@ class SpectralWidget(QWidget):
             orig_spec_tqdm = getattr(cs_spec, "tqdm", None)
             orig_stft_tqdm = getattr(stft_utils, "tqdm", None)
 
-            def _wrapped_tqdm(iterable=None, total=None, desc=None, **kwargs):
+            def _wrapped_tqdm(
+                iterable: Any = None,
+                total: Optional[int] = None,
+                desc: Optional[str] = None,
+                **kwargs: Any,
+            ) -> Any:
+                """Redirect internal `cellstream` tqdm loops into the Qt-safe sub-stage progress emitter."""
                 lbl = f"{stage_ctx['prefix']} {desc}" if desc else f"{stage_ctx['prefix']} Computing batches"
                 return MockTqdm(iterable=iterable, total=total, desc=lbl, **kwargs)
 
@@ -4993,7 +5098,8 @@ class SpectralWidget(QWidget):
 
             read_state = {"init": False, "last": 0}
 
-            def _read_prog(done: int, total: int):
+            def _read_prog(done: int, total: int) -> None:
+                """Report lazy-stream frame materialization progress and honor user cancellation."""
                 if abort_box._abort_flag:
                     raise RuntimeError("Workflow replay cancelled by user.")
                 if not read_state["init"]:
@@ -5004,7 +5110,8 @@ class SpectralWidget(QWidget):
                 if delta > 0:
                     em_sub.update_signal.emit(delta)
 
-            def _stage_prog(done: int, tot: int, msg: str):
+            def _stage_prog(done: int, tot: int, msg: str) -> None:
+                """Advance the top-level stage progress bar as each `.toml` job completes."""
                 cur_n = min(int(tot), max(0, int(done)))
                 stage_ctx["prefix"] = f"[{min(cur_n + 1, int(tot))}/{int(tot)}]"
                 em_overall.desc_signal.emit(str(msg))
@@ -5013,7 +5120,8 @@ class SpectralWidget(QWidget):
                     em_overall.update_signal.emit(delta)
                     overall_done["n"] = cur_n
 
-            def _substage_prog(desc: str, tot: int):
+            def _substage_prog(desc: str, tot: int) -> None:
+                """Reset the nested progress bar for a new sub-operation within the active stage."""
                 em_sub.stage_signal.emit(str(desc), int(tot))
 
             try:
@@ -5037,11 +5145,12 @@ class SpectralWidget(QWidget):
 
         worker = _replay_worker()
 
-        # Morph `Load / Apply .toml` into a live red `Cancel Workflow` button during execution
+        # Convert `Load / Apply .toml` into a live `Cancel Workflow` button while the background worker runs
         orig_btn_text = self.apply_workflow_button.text()
         orig_btn_style = self.apply_workflow_button.styleSheet()
 
-        def _cancel_workflow():
+        def _cancel_workflow() -> None:
+            """Set the cooperative abort flag and request worker shutdown on user cancel."""
             if abort_box._abort_flag:
                 return
             abort_box._abort_flag = True
@@ -5057,7 +5166,8 @@ class SpectralWidget(QWidget):
         self.apply_workflow_button.setStyleSheet("color: #ff6b6b; font-weight: 600;")
         self.apply_workflow_button.clicked.connect(_cancel_workflow)
 
-        def _cleanup_workflow():
+        def _cleanup_workflow() -> None:
+            """Restore the `Load / Apply .toml` menu button and close progress bars after worker completion."""
             try:
                 self.apply_workflow_button.clicked.disconnect(_cancel_workflow)
             except Exception:
@@ -5077,6 +5187,7 @@ class SpectralWidget(QWidget):
             restore_dock()
 
         def _on_done(replay_out: dict) -> None:
+            """Attach replayed stage outputs onto the active Workspace on the Qt main thread."""
             self._apply_workflow_replay_results(
                 ws_item,
                 ws_dict,
@@ -5085,6 +5196,7 @@ class SpectralWidget(QWidget):
             )
 
         def _on_err(exc: Exception) -> None:
+            """Report unexpected workflow execution errors unless cancelled by the user."""
             logger.error(f"Workflow replay failed: {exc}")
             self.status_label.setText(f"Workflow replay stopped: {exc}")
             if show_dialog and not abort_box._abort_flag:
@@ -5105,7 +5217,6 @@ class SpectralWidget(QWidget):
         open_explorer: bool = True,
     ) -> None:
         """Attach every replayed workflow stage's outputs onto `ws_item`, Napari layers, and Cell Explorer."""
-        ws_id = (ws_dict.get("_attrs") or {}).get("workspace_id", "")
         ws_acq = (ws_dict.get("_attrs") or {}).get("acquisition") or {}
         last_df = None
         last_tbl_key = "fft_cells"
@@ -5179,11 +5290,11 @@ class SpectralWidget(QWidget):
         linked_item: Optional[QTreeWidgetItem] = None,
         file_path: Optional[str] = None,
         show_dialog: bool = True,
-    ):
+    ) -> Any:
         """Zero-copy lazy-stream the linked original raw movie (`.nd2`/`.tif`) for a compact `.zarr` Workspace."""
         from cellstream.io import LazyMovieStream
 
-        # Resolve (ws_item, ws_dict) cleanly from whichever handle was provided
+        # Resolve `(ws_item, ws_dict)` from whichever handle was passed by Results History or Cell Explorer
         if ws_dict is None and ws_item is not None:
             cand = self.results_dict.get(id(ws_item))
             if isinstance(cand, dict):
@@ -5209,6 +5320,7 @@ class SpectralWidget(QWidget):
             or ""
         ).strip()
 
+        # Prompt the user to locate the raw microscopy file if it was moved to another drive or directory
         if not src_p or not os.path.isfile(src_p):
             if not show_dialog:
                 return None
@@ -5224,6 +5336,7 @@ class SpectralWidget(QWidget):
             src_p = str(picked)
 
         try:
+            # Attach the original video via `LazyMovieStream` so multi-GB recordings open without copying frames
             lazy_stream = LazyMovieStream(src_p)
             stream_acq = dict(acq)
             if hasattr(lazy_stream, "metadata") and isinstance(lazy_stream.metadata, dict):
@@ -5250,7 +5363,7 @@ class SpectralWidget(QWidget):
             if ws_id:
                 self._layer_to_ws_id[id(lyr)] = ws_id
 
-            # Update the `raw_timeseries (linked)` tree row in-place (or insert if called from Cell Explorer)
+            # Convert the `raw_timeseries (linked)` placeholder row into a live `LazyStream` node in Results History
             if linked_item is None and ws_item is not None:
                 for i in range(ws_item.childCount()):
                     ch = ws_item.child(i)
@@ -5280,9 +5393,13 @@ class SpectralWidget(QWidget):
                 QMessageBox.critical(self, "Could Not Load Linked Video", f"Failed to stream '{src_p}':\n{exc}")
             return None
 
-    def load_result_from_zarr(self, dir_path: Optional[str] = None, show_dialog: bool = True):
+    def load_result_from_zarr(
+        self,
+        dir_path: Optional[str] = None,
+        show_dialog: bool = True,
+    ) -> Optional[Tuple[QTreeWidgetItem, Any]]:
         """Load a saved Zarr store directory (and any companion single-cell tables) into Results History."""
-        # Note: QPushButton.clicked passes a boolean `checked` arg, so verify dir_path is a real path
+        # Guard against `QPushButton.clicked` passing a boolean `checked` positional argument
         if not isinstance(dir_path, (str, os.PathLike)) or not str(dir_path).strip():
             dir_path = QFileDialog.getExistingDirectory(
                 self,
@@ -5295,19 +5412,16 @@ class SpectralWidget(QWidget):
             dir_path = str(dir_path)
 
         try:
-            # Open zarr store (compatible with both Zarr v2 and v3)
+            # Open the directory store (supporting both Zarr v2 and Zarr v3 layouts) and read array hierarchy
             root = zarr.open(dir_path, mode="r")
-            
-            # Load zarr to dictionary recursively
             data = self.local_load_zarr_to_dict(root)
 
-            # Auto-discover companion or embedded single-cell DataFrames (`fft_cells_table`, `cells_table`, cropped `cells/`, etc.)
+            # Auto-discover embedded `/tables/*` or companion `.parquet` single-cell DataFrames
             if isinstance(data, dict):
                 cell_tables = discover_zarr_cell_dataframes(dir_path, root, loaded_dict=data)
                 for tbl_key, tbl_df in cell_tables.items():
                     data[tbl_key] = tbl_df
-            
-            # Generate root name based on directory name
+
             norm_dir = os.path.normpath(dir_path)
             dir_name = os.path.basename(norm_dir)
             if not dir_name:
@@ -5315,6 +5429,7 @@ class SpectralWidget(QWidget):
 
             root_name = f"Loaded_{dir_name}"
 
+            # Register structured Zarr groups as full Workspace Sessions preserving recorded pipeline provenance
             if isinstance(data, dict):
                 z_attrs = data.get("_attrs") if isinstance(data.get("_attrs"), dict) else {}
                 acq_z = z_attrs.get("acquisition") if isinstance(z_attrs.get("acquisition"), dict) else {}
@@ -5339,12 +5454,12 @@ class SpectralWidget(QWidget):
                 self.results_dict[id(root_item)] = data
                 root_item.setExpanded(True)
                 self.results_tree.setCurrentItem(root_item)
-            
+
             if show_dialog:
                 from qtpy.QtWidgets import QMessageBox
                 QMessageBox.information(self, "Load Successful", f"Successfully loaded Zarr store from:\n{dir_path}")
             return root_item, data
-            
+
         except Exception as e:
             logger.error(f"Error loading from zarr: {e}")
             if show_dialog:
@@ -5352,7 +5467,7 @@ class SpectralWidget(QWidget):
                 QMessageBox.critical(self, "Load Failed", f"Failed to load Zarr store:\n{str(e)}")
             raise
 
-    def delete_selected_result(self):
+    def delete_selected_result(self) -> None:
         """Delete the selected result (or Workspace step, updating its WYSIWYG TOML log) from tree & memory."""
         current_item = self.results_tree.currentItem()
         if current_item is None:
@@ -5360,7 +5475,7 @@ class SpectralWidget(QWidget):
             QMessageBox.warning(self, "No Selection", "Please select a result to delete.")
             return
 
-        # WYSIWYG: if deleting a child step inside a Workspace Session, remove its step from `_pipeline_log`
+        # When deleting a child step inside a Workspace Session, prune its stage entry from `_pipeline_log`
         parent = current_item.parent()
         ws_item_to_refresh = None
         step_meta = self._item_step_meta.pop(id(current_item), None)
@@ -5377,7 +5492,7 @@ class SpectralWidget(QWidget):
                     )
                     ws_item_to_refresh = ws_item
         elif parent is None:
-            # Deleting an entire Workspace root: clean up registries
+            # When deleting an entire Workspace root, remove all layer-to-workspace mappings
             root_obj = self.results_dict.get(id(current_item))
             if is_workspace_dict(root_obj):
                 ws_id = (root_obj.get("_attrs") or {}).get("workspace_id")
@@ -5386,10 +5501,10 @@ class SpectralWidget(QWidget):
                     for lid in [k for k, v in self._layer_to_ws_id.items() if v == ws_id]:
                         self._layer_to_ws_id.pop(lid, None)
 
-        # Gather all numpy arrays we are deleting to check if they're in the viewer
-        data_objects = []
+        data_objects: List[np.ndarray] = []
 
-        def collect_and_remove(item):
+        def collect_and_remove(item: QTreeWidgetItem) -> None:
+            """Recursively unbind `results_dict` references and collect deleted arrays for Napari layer cleanup."""
             item_id = id(item)
             self._item_step_meta.pop(item_id, None)
             if item_id in self.results_dict:
@@ -5406,14 +5521,13 @@ class SpectralWidget(QWidget):
 
         collect_and_remove(current_item)
 
-        # Remove layers from napari viewer that share memory with deleted objects
+        # Remove any Napari layers backed by the deleted arrays so underlying memory can be reclaimed
         layers_to_remove = []
         for layer in self.viewer.layers:
             if not isinstance(layer.data, np.ndarray):
                 continue
-                
+
             for obj in data_objects:
-                # Check if layer data is the object or shares the same memory base
                 if layer.data is obj or (layer.data.base is not None and layer.data.base is obj):
                     layers_to_remove.append(layer)
                     break
@@ -5424,7 +5538,6 @@ class SpectralWidget(QWidget):
         for layer in layers_to_remove:
             self.viewer.layers.remove(layer)
 
-        # Remove from tree
         if parent is not None:
             parent.removeChild(current_item)
         else:
@@ -5434,20 +5547,31 @@ class SpectralWidget(QWidget):
         if ws_item_to_refresh is not None:
             self._refresh_workspace_summary(ws_item_to_refresh)
 
-        # Force garbage collection to free memory immediately
         import gc
         gc.collect()
 
-    def local_write_to_zarr(self, data, path, chunks=True, compressor="default"):
-        """Fallback local implementation of write_to_zarr."""
+    def local_write_to_zarr(
+        self,
+        data: Any,
+        path: str,
+        chunks: Any = True,
+        compressor: Any = "default",
+    ) -> None:
+        """Write an array, tensor, or nested dictionary to a Zarr directory store using Blosc Zstandard compression."""
         if compressor == "default":
             compressor = zarr.Blosc(cname="zstd", clevel=5, shuffle=zarr.Blosc.BITSHUFFLE)
 
         if isinstance(data, (torch.Tensor, np.ndarray)):
             if isinstance(data, torch.Tensor):
                 data = data.detach().cpu().numpy()
-            z = zarr.open(path, mode="w", shape=data.shape, dtype=data.dtype, 
-                          chunks=chunks, compressor=compressor)
+            z = zarr.open(
+                path,
+                mode="w",
+                shape=data.shape,
+                dtype=data.dtype,
+                chunks=chunks,
+                compressor=compressor,
+            )
             z[:] = data
         elif isinstance(data, dict):
             store = zarr.DirectoryStore(path)
@@ -5456,8 +5580,14 @@ class SpectralWidget(QWidget):
         else:
             raise TypeError(f"Unsupported data type for write_to_zarr: {type(data)}")
 
-    def local_write_dict_to_zarr_group(self, group, d, chunks=True, compressor=None):
-        """Fallback local implementation of write dict to zarr group."""
+    def local_write_dict_to_zarr_group(
+        self,
+        group: Any,
+        d: Dict[str, Any],
+        chunks: Any = True,
+        compressor: Any = None,
+    ) -> None:
+        """Recursively serialize a Python dictionary of arrays and scalar metadata into a Zarr group."""
         for k, v in d.items():
             key = str(k)
             if isinstance(v, dict):
@@ -5476,27 +5606,25 @@ class SpectralWidget(QWidget):
                 except Exception:
                     print(f"Warning: Could not save key {key} of type {type(v)} to Zarr.")
 
-    def local_load_zarr_to_dict(self, zarr_item):
-        """Recursively loads a Zarr v2/v3 group or array into standard nested Python dictionaries/arrays."""
+    def local_load_zarr_to_dict(self, zarr_item: Any) -> Any:
+        """Recursively load a Zarr v2 or v3 group or array into nested Python dictionaries and NumPy arrays."""
         if hasattr(zarr_item, "items") or hasattr(zarr_item, "members"):
-            d = {}
+            d: Dict[str, Any] = {}
             iterator = zarr_item.items() if hasattr(zarr_item, "items") else zarr_item.members()
             for name, child in iterator:
-                # Protect against pulling virtual keys or raw embedded table column groups into the array tree
+                # Skip virtual metadata keys and embedded `/tables` column groups (handled by table discovery)
                 if name in ("_attrs", "tables"):
                     continue
                 d[name] = self.local_load_zarr_to_dict(child)
-            
-            # Group all attributes into a single nested dictionary
+
             if hasattr(zarr_item, "attrs") and len(zarr_item.attrs) > 0:
                 d["_attrs"] = {}
                 for attr_key, attr_val in zarr_item.attrs.items():
                     d["_attrs"][attr_key] = attr_val
-                    
+
             return d
-            
+
         elif hasattr(zarr_item, "shape") and hasattr(zarr_item, "dtype"):
-            # Ensure we wrap the read safely across versions
             return np.asarray(zarr_item[...])
         else:
             return zarr_item

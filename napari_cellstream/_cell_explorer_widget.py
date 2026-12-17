@@ -19,7 +19,7 @@ the unified `cellstream` Zarr + Napari full-field workflow:
        plot and displays its full metric summary.
   4. Chained polygon & box gating (`AND` history) with live `Gated Masks` FOV
      filtering, `cellstream-explorer`-compatible JSON scheme Save/Load, table
-     export, and one-click push back to `Results History`.
+     export, and direct push back to `Results History`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -495,7 +495,7 @@ def _choose_smart_default_columns(cols: Sequence[str]) -> Tuple[str, str, str]:
     if len(cols) == 1:
         return (cols[0], cols[0], "None")
 
-    def _find_first(predicates) -> Optional[str]:
+    def _find_first(predicates: Sequence[Callable[[str], bool]]) -> Optional[str]:
         for pred in predicates:
             for c in cols:
                 cl = c.lower()
@@ -505,7 +505,7 @@ def _choose_smart_default_columns(cols: Sequence[str]) -> Tuple[str, str, str]:
                     return c
         return None
 
-    # Dual-phase unmixed tables (`seat_1_amp` vs `seat_2_amp`) take top visual priority!
+    # Dual-phase unmixed tables (`seat_1_amp` vs `seat_2_amp`) take top visual priority
     col_lower = {c.lower(): c for c in cols}
     if "seat_1_amp" in col_lower and "seat_2_amp" in col_lower:
         x_col = col_lower["seat_1_amp"]
@@ -673,6 +673,7 @@ def compute_cell_inspector_traces(
 
     mode_low = str(mode).strip().lower()
     if mode_low.startswith("cell mean"):
+        # Plain unweighted spatial average (note: traveling wave crests and troughs partially cancel across the cell)
         traces_tc = np.nanmean(pix, axis=-1)
         return {
             "traces_tc": traces_tc,
@@ -681,7 +682,7 @@ def compute_cell_inspector_traces(
             "n_pixels": int(N),
         }
 
-    # Linearly detrend each pixel along time before carrier phase estimation & Hilbert alignment
+    # Linearly detrend each pixel along time to remove slow photobleaching ramps before carrier phase estimation
     pix_clean = np.nan_to_num(pix, nan=0.0)
     pix_c = pix_clean - np.mean(pix_clean, axis=0, keepdims=True)
     t_lin = np.linspace(-1.0, 1.0, T, dtype=np.float64)
@@ -689,12 +690,13 @@ def compute_cell_inspector_traces(
     slope = np.sum(pix_c * t_lin[:, None, None], axis=0, keepdims=True) / denom_t
     pix_det = pix_c - slope * t_lin[:, None, None]
 
-    # Estimate shared cell carrier frequency bin k0 & complex pixel phases strictly from carrier channel
+    # Estimate the cell's dominant carrier frequency bin k0 and each pixel's carrier phase strictly from the carrier channel
     car_ch = int(np.clip(int(carrier_channel), 0, C - 1))
     win = np.hanning(T) if T >= 4 else np.ones(T, dtype=np.float64)
     f_car = np.fft.rfft(pix_det[:, car_ch, :] * win[:, None], axis=0)  # (n_f, N)
     n_f = int(f_car.shape[0])
 
+    # Restrict the carrier peak search to the biological mHz oscillation band when camera frame interval dt_s is known
     k_lo, k_hi = min(2, max(1, n_f - 1)), max(1, n_f - 1)
     if dt_s is not None and float(dt_s) > 0:
         freqs_mhz = np.fft.rfftfreq(T, d=float(dt_s)) * 1000.0
@@ -727,11 +729,13 @@ def compute_cell_inspector_traces(
             "carrier_freq_mhz": freq0_mhz,
         }
 
-    u = np.conj(z_car)  # |u_i| = A_car(i), arg(u_i) = -phi_car(i)
+    # Complex conjugate u_i = conj(z_car_i) rotates each pixel back by -phi_car(i) and weights it by local carrier amplitude
+    u = np.conj(z_car)
     coherence_r = float(np.abs(np.sum(u)) / amp_sum)
 
     if mode_low.startswith("pole"):
-        # Remove uniform common-mode leakage from spatial wave vector before finding standing-wave axis
+        # Partition the cell into opposite standing-wave poles (Pole A vs Pole B) along principal phase axis theta0
+        # using pure real spatial weights so `(Pole A - Pole B) / 2` preserves sharp pole-to-pole wave waveforms
         z_pole = (z_car - np.mean(z_car)) if (coherence_r <= 0.85 and N >= 2) else z_car
         sq_sum = np.sum(z_pole ** 2)
         sq_scale = float(np.sum(np.abs(z_pole) ** 2))
@@ -760,7 +764,8 @@ def compute_cell_inspector_traces(
             "carrier_freq_mhz": freq0_mhz,
         }
 
-    # Default: Continuous carrier-phase Hilbert alignment with exact common-mode rejection on waves
+    # Continuous carrier-phase alignment: rotate every pixel's Hilbert analytic signal by its carrier phase offset
+    # so traveling wave crests align constructively across the cell while zero-sum centering rejects global flicker
     if coherence_r <= 0.85 and N >= 2:
         w_cpx = u - np.mean(u)
     else:
@@ -797,7 +802,7 @@ class CellExplorerWidget(QWidget):
         viewer: Any,
         spectral_widget: Optional[Any] = None,
         parent: Optional[QWidget] = None,
-    ):
+    ) -> None:
         super().__init__(parent)
         self.viewer = viewer
         self.spectral_widget = spectral_widget
@@ -942,7 +947,7 @@ class CellExplorerWidget(QWidget):
         self.hist_col_combo = self._make_shrinkable_combo(min_chars=4)
         self.hist_col_combo.setToolTip(
             "Feature shown in the 1D histogram & range gate ('= Scatter X' follows the scatter X axis, "
-            "or choose a 3rd variable such as area_px or ch0_z_score to threshold while watching X vs Y respond live!)"
+            "or choose a 3rd variable such as area_px or ch0_z_score to threshold while watching X vs Y respond live)"
         )
         self.hist_col_combo.currentIndexChanged.connect(self._on_hist_column_changed)
         hist_hdr.addWidget(self.hist_col_combo, 1)
@@ -1422,7 +1427,7 @@ class CellExplorerWidget(QWidget):
 
         if auto_populate_canvas:
             # Clear stale references from any previously inspected Workspace/FOV so we bind
-            # strictly to THIS dataset's companion movie and masks!
+            # strictly to this dataset's companion movie and masks.
             self._timeseries_layer = None
             self._masks_layer = None
             self._ensure_companion_fov_layers()
@@ -1562,7 +1567,7 @@ class CellExplorerWidget(QWidget):
         if attrs.get("source_path"):
             layer_meta["source_path"] = str(attrs["source_path"])
 
-        # 1. Bind specifically to THIS Workspace's timeseries movie (never silently reuse another Workspace's movie!)
+        # 1. Bind specifically to this Workspace's timeseries movie rather than another open Workspace
         matched_movie = self._match_workspace_timeseries_layer()
         if matched_movie is not None:
             self._timeseries_layer = matched_movie
@@ -1628,7 +1633,7 @@ class CellExplorerWidget(QWidget):
                                     kw["scale"] = sc
                             self.viewer.add_image(ml_arr, **kw)
 
-        # 2. Bind specifically to THIS Workspace's `masks` Labels layer (match by identity or exact label content!)
+        # 2. Bind specifically to this Workspace's `masks` Labels layer by object identity or exact label content
         mask_raw = None
         mask_arr = None
         mask_key_found = None
@@ -2089,7 +2094,7 @@ class CellExplorerWidget(QWidget):
                 zorder=2,
             )
 
-        # Foreground bars: cells passing committed gates (recolored live per bin during 1D preview drag!)
+        # Foreground bars: cells passing committed gates (recolored live per bin during 1D preview drag)
         base_mask = valid & (self.inside_gate if len(self.inside_gate) == len(self.df) else True)
         cnt_fg, _ = np.histogram(vals[base_mask], bins=edges) if np.any(base_mask) else (np.zeros(n_bins), edges)
         bars = self.hist_ax.bar(
@@ -2121,7 +2126,7 @@ class CellExplorerWidget(QWidget):
                 self.hist_ax.axvline(float(g["low"]), color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
                 self.hist_ax.axvline(float(g["high"]), color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
 
-        # Overlay selected cell marker (syncs when clicking any scatter dot or FOV cell!)
+        # Overlay selected cell marker (syncs when clicking any scatter dot or FOV cell)
         if self.selected_cell_id is not None:
             cids = self.df[self.id_col].astype(int).to_numpy()
             sel_idx = np.where((cids == int(self.selected_cell_id)) & valid)[0]
@@ -2581,7 +2586,7 @@ class CellExplorerWidget(QWidget):
         return int(np.clip(car_ch, 0, max(0, int(n_channels) - 1)))
 
     def _lookup_precomputed_cell_trace(self, cell_id: int, mode: str) -> Optional[Dict[str, Any]]:
-        """Instant O(1) lookup from pre-stapled `root_data['cell_traces']` (works offline on compact `.zarr`s!)."""
+        """Look up precomputed per-cell traces in O(1) from `root_data['cell_traces']` on compact `.zarr` stores."""
         if not isinstance(self.root_data, dict):
             return None
         ct = self.root_data.get("cell_traces")
@@ -2638,8 +2643,8 @@ class CellExplorerWidget(QWidget):
             return
         mode = self.inspector_mode_combo.currentText() if hasattr(self, "inspector_mode_combo") else "Peak Carrier px"
 
-        # Fast-path: instant (<2 ms) rendering from pre-stapled `cell_traces` bank in compact `.zarr`s
-        # (works seamlessly across Peak px / Phase-Aligned / Pole A-B / Cell Mean without loading raw video!)
+        # Fast-path: immediate (<2 ms) rendering from precomputed `cell_traces` bank in compact `.zarr` stores
+        # (supports Peak px, Phase-Aligned, Pole A-B, and Cell Mean modes without loading the raw movie)
         if hasattr(self.spectral_widget, "plot_timeseries_traces"):
             pre = self._lookup_precomputed_cell_trace(int(cell_id), mode)
             if pre is not None:
@@ -2678,7 +2683,7 @@ class CellExplorerWidget(QWidget):
                     raw_d = self.root_data[k]
                     break
         if raw_d is None and isinstance(self.root_data, dict):
-            # Compact `.zarr` without embedded timeseries: lazily stream from original `source_path` on disk!
+            # Compact `.zarr` without embedded timeseries: lazily stream from original `source_path` on disk
             cached_lazy = self.root_data.get("_lazy_source_stream")
             if cached_lazy is not None:
                 raw_d = cached_lazy
@@ -2863,7 +2868,7 @@ class CellExplorerWidget(QWidget):
         if matched is not None:
             self._timeseries_layer = matched
             return matched
-        # Prefer raw/processed 4D/5D/lazy movies (skip derived FFT/CWT/STFT spectral maps!)
+        # Prefer raw/processed 4D/5D/lazy movies and skip derived FFT/CWT/STFT spectral maps
         movie_lyrs = [lyr for lyr in self.viewer.layers if _is_raw_movie_layer(lyr)]
         if movie_lyrs:
             self._timeseries_layer = movie_lyrs[-1]

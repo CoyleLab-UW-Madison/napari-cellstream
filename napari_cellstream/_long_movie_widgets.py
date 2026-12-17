@@ -5,10 +5,12 @@ Streaming tools for multi-hour recordings in the **Long Movie** tab:
   1. `wave_navigator_scout_widget`: Scans rolling temporal windows across a lazy
      stream to map when and where cells oscillate.
   2. `extract_stream_roi_widget`: Materializes a spatial/temporal ROI into RAM
-     (with one-click `Grab Bounds from Shapes / View`).
+     (with direct `Grab Bounds from Shapes / View`).
   3. `fm_ridge_tracker_widget`: Cleans STFT/CWT ridges via bimodal Otsu gating
      and classifies 5-state frequency-modulation trajectories.
 """
+
+from typing import Any, Dict, List, Optional, Tuple
 
 from magicgui import magicgui
 from magicgui.widgets import PushButton
@@ -22,7 +24,8 @@ import torch
 from ._image_tools_widgets import _add_cancel_button, _setup_progress
 
 
-def _get_acq_from_layer(layer) -> tuple:
+def _get_acq_from_layer(layer: Any) -> Tuple[Dict[str, Any], float]:
+    """Extract acquisition metadata dictionary and frame interval `dt_s` (seconds) from a napari layer."""
     meta = dict((getattr(layer, "metadata", None) or {}).get("acquisition") or {})
     dt_s = meta.get("dt_s")
     if dt_s is None and meta.get("fs_hz"):
@@ -66,7 +69,8 @@ def wave_navigator_scout_widget(
     detrend_window: int = 15,
     downsample_by: float = 0.5,
     use_gpu: bool = True,
-):
+) -> Any:
+    """Scan sliding temporal windows across a streamed or in-memory timelapse to map active oscillatory epochs."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -93,12 +97,13 @@ def wave_navigator_scout_widget(
     pbar, emitter, _ = _setup_progress(wave_navigator_scout_widget, "Wave Navigator Scout...")
 
     @thread_worker
-    def _scout_worker():
+    def _scout_worker() -> Dict[str, Any]:
         from cellstream.metadata import freq_mhz_to_fft_bins
         from cellstream.utils import downsample as ds_fn, get_compute_device
 
         dev = get_compute_device(use_gpu=bool(use_gpu))
         fs_hz = 1.0 / max(dt_s, 1e-12)
+        # Convert target physical frequency band (mHz) into discrete FFT bin indices for the scout window length
         lo_bin, hi_bin = freq_mhz_to_fft_bins(
             min_freq_mhz=min_freq_mhz,
             max_freq_mhz=max_freq_mhz,
@@ -116,13 +121,13 @@ def wave_navigator_scout_widget(
         starts = list(range(0, max(1, T_total - win_frames + 1), step_frames))
         emitter.total_signal.emit(max(1, len(starts)))
 
-        amp_list = []
-        freq_list = []
-        z_list = []
-        centers = []
+        amp_list: List[np.ndarray] = []
+        freq_list: List[np.ndarray] = []
+        z_list: List[np.ndarray] = []
+        centers: List[float] = []
 
-        def _process_window(w_t: torch.Tensor, t0: int, t1: int):
-            # w_t shape: (W, C, Y, X) or (W, 1, Y, X)
+        def _process_window(w_t: torch.Tensor, t0: int, t1: int) -> None:
+            # Detrend slow drift, apply Hann taper, and find dominant in-band frequency and spectral Z-score per pixel
             if detrend_window >= 3:
                 w_t = _detrend_window_tensor(w_t, int(detrend_window))
             w_ch = w_t[:, 0].to(device=dev, dtype=torch.float32)
@@ -262,7 +267,8 @@ def extract_stream_roi_widget(
     t_stride: int = 1,
     downsample_by: float = 1.0,
     name_suffix: str = "ROI",
-):
+) -> Any:
+    """Materialize a spatial and temporal sub-volume from a lazy stream or timelapse layer into RAM."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -293,13 +299,13 @@ def extract_stream_roi_widget(
     pbar, emitter, _ = _setup_progress(extract_stream_roi_widget, "Extracting Stream ROI...")
 
     @thread_worker
-    def _extract_worker():
+    def _extract_worker() -> Dict[str, Any]:
         from cellstream.utils import downsample as ds_fn
 
         if getattr(raw_data, "is_lazy", False):
             state = {"init": False}
 
-            def _prog(done, total):
+            def _prog(done: int, total: int) -> None:
                 if getattr(extract_stream_roi_widget, "_abort_flag", False):
                     raise RuntimeError("Job cancelled by user.")
                 if not state["init"]:
@@ -357,7 +363,10 @@ def extract_stream_roi_widget(
     return worker
 
 
-def grab_roi_bounds(viewer=None, widget=None):
+def grab_roi_bounds(
+    viewer: Optional[Any] = None,
+    widget: Optional[Any] = None,
+) -> Optional[Tuple[int, int, int, int]]:
     """Populate `extract_stream_roi_widget` Y/X bounds from active Shapes rectangle or zoomed viewport."""
     v = viewer if viewer is not None else current_viewer()
     w = widget if widget is not None else extract_stream_roi_widget
@@ -442,7 +451,8 @@ def fm_ridge_tracker_widget(
     smooth_sigma: float = 1.0,
     upscale: int = 2,
     channel: int = 0,
-):
+) -> Any:
+    """Clean STFT/CWT frequency ridges via bimodal Otsu gating and classify 5-state FM trajectories."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -461,7 +471,7 @@ def fm_ridge_tracker_widget(
     z_arr = None
     dt_s = 8.0
 
-    def _to_tyx(val):
+    def _to_tyx(val: Any) -> np.ndarray:
         a = val.detach().cpu().numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
         ch_i = min(max(0, int(channel)), a.shape[1] - 1) if a.ndim >= 4 else 0
         while a.ndim > 3:
@@ -515,18 +525,18 @@ def fm_ridge_tracker_widget(
     pbar, emitter, _ = _setup_progress(fm_ridge_tracker_widget, "Tracking FM Ridges & Flashes...")
 
     @thread_worker
-    def _tracker_worker():
+    def _tracker_worker() -> Dict[str, Any]:
         import matplotlib
-        from cellstream.manifolds import clean_frequency_series_otsu, classify_fm_states_and_slow_mod
+        from cellstream.manifolds import classify_fm_states_and_slow_mod, clean_frequency_series_otsu
 
         emitter.total_signal.emit(3)
         T_out, H, W = freq_arr.shape
 
-        # Convert raw bins to mHz if frequencies appear < 2.0 (Hz units)
+        # Normalize frequency units into millihertz (mHz) if upstream maps were stored in Hz (< 0.5)
         med_pos = float(np.nanmedian(freq_arr[freq_arr > 0])) if np.any(freq_arr > 0) else 0.0
         f_mhz = freq_arr * 1000.0 if (0.0 < med_pos < 0.5) else freq_arr
 
-        # Vectorized active oscillatory mask and Otsu-cleaned trace
+        # Gate genuinely oscillating pixels per frame (SNR >= z_min and frequency inside target biological band)
         gate = (z_arr >= float(z_min)) & (f_mhz >= float(min_freq_mhz)) & (f_mhz <= float(max_freq_mhz))
         act_cnt = gate.sum(axis=(1, 2))
         has_act = act_cnt > 0

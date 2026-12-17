@@ -10,18 +10,23 @@ convolution, and phase-field velocity / defect / FTLE analysis).
 
 import logging
 import os
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
-from napari.layers import Image, Labels
 from napari import current_viewer
+from napari.layers import Image, Labels
+from napari.qt.threading import thread_worker
+from napari.utils import progress
+import numpy as np
+from qtpy.QtCore import QObject, Signal
 from qtpy.QtWidgets import QMessageBox, QWidget
 import torch
-import numpy as np
-from napari.qt.threading import thread_worker
 
-from cellstream.image import downsample
+from cellstream.filters import apply_fir_filter, create_bandpass_filter, create_ir_filter
 from cellstream.hilbert import hilbert_transform
-from cellstream.filters import create_ir_filter, apply_fir_filter, create_bandpass_filter
+from cellstream.image import downsample
 from cellstream.utils import empty_device_cache, get_compute_device
 from cellstream.viz import color_by_axis
 
@@ -31,8 +36,8 @@ _logger = logging.getLogger(__name__)
 def resolve_ram_budget_or_prompt(
     op_name: str,
     est_bytes: float,
-    ds_scale: float | None = None,
-) -> tuple[bool, float | None]:
+    ds_scale: Optional[float] = None,
+) -> Tuple[bool, Optional[float]]:
     """Check estimated working-set RAM against available system memory and prompt if tight."""
     try:
         import psutil
@@ -77,10 +82,10 @@ def resolve_ram_budget_or_prompt(
 
 
 def layer_data_to_float_tensor(
-    data,
-    downsample_by: float | None = None,
+    data: Any,
+    downsample_by: Optional[float] = None,
     max_lazy_elems: int = 0,
-    progress_cb=None,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> torch.Tensor:
     """Materialize a napari layer's array/LazyMovieStream/Tensor into a contiguous float32 Tensor."""
     ds = float(downsample_by) if (downsample_by is not None and 0.0 < float(downsample_by) < 0.999) else None
@@ -105,11 +110,11 @@ def layer_data_to_float_tensor(
 
 
 def materialize_layer_source(
-    data,
-    downsample_by: float | None = None,
+    data: Any,
+    downsample_by: Optional[float] = None,
     keep_compact: bool = False,
-    progress_cb=None,
-):
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> Any:
     """Materialize layer data, keeping compact native dtype (e.g. uint16) when downstream supports it."""
     ds = float(downsample_by) if (downsample_by is not None and 0.0 < float(downsample_by) < 0.999) else None
     if keep_compact and ds is None:
@@ -118,12 +123,9 @@ def materialize_layer_source(
         return data
     return layer_data_to_float_tensor(data, downsample_by=ds, max_lazy_elems=0, progress_cb=progress_cb)
 
-import time
-from napari.utils import progress
-from qtpy.QtCore import QObject, Signal
-
 
 def _format_eta_seconds(rem_s: float) -> str:
+    """Format remaining wall-clock seconds into a concise human-readable ETA badge."""
     if not np.isfinite(rem_s) or rem_s < 0.0:
         return "estimating..."
     sec = int(round(rem_s))
@@ -138,7 +140,7 @@ def _format_eta_seconds(rem_s: float) -> str:
     return f"~{hrs}h {m:02d}m left"
 
 
-def get_active_layer_timing(viewer=None) -> tuple[int | None, float | None]:
+def get_active_layer_timing(viewer: Optional[Any] = None) -> Tuple[Optional[int], Optional[float]]:
     """Return `(n_frames, fs_hz)` for the active Image layer if available."""
     v = viewer if viewer is not None else current_viewer()
     if v is None:
@@ -168,20 +170,28 @@ def get_active_layer_timing(viewer=None) -> tuple[int | None, float | None]:
 
 
 class ProgressEmitter(QObject):
+    """Qt signal bridge forwarding background worker progress updates safely onto the GUI thread."""
+
     stage_signal = Signal(str, int)
     total_signal = Signal(int)
     update_signal = Signal(int)
     desc_signal = Signal(str)
 
 
-def _setup_progress(widget_obj, description="Processing...", nest_under=None, cancel_cb=None):
-    pbar = None
+def _setup_progress(
+    widget_obj: Any,
+    description: str = "Processing...",
+    nest_under: Optional[Any] = None,
+    cancel_cb: Optional[Callable[[], Any]] = None,
+) -> Tuple[Any, ProgressEmitter, Any]:
+    """Create a thread-safe napari progress bar, Qt signal emitter, and drop-in `MockTqdm` adapter."""
+    pbar: Any = None
     if cancel_cb is not None:
         try:
             from napari.utils.progress import cancelable_progress
 
             class _CallbackCancelProgress(cancelable_progress):
-                def cancel(self_prog) -> None:
+                def cancel(self) -> None:
                     super().cancel()
                     try:
                         cancel_cb()
@@ -197,9 +207,9 @@ def _setup_progress(widget_obj, description="Processing...", nest_under=None, ca
         except TypeError:
             pbar = progress(total=1)
     emitter = ProgressEmitter()
-    state = {"desc": description, "total": 1, "done": 0, "t0": time.perf_counter()}
+    state: Dict[str, Any] = {"desc": description, "total": 1, "done": 0, "t0": time.perf_counter()}
 
-    def _apply_stage(desc: str, total_val: int):
+    def _apply_stage(desc: str, total_val: int) -> None:
         raw_tot = int(total_val)
         state["desc"] = str(desc)
         state["done"] = 0
@@ -222,14 +232,14 @@ def _setup_progress(widget_obj, description="Processing...", nest_under=None, ca
         pbar.events.value(value=0)
         pbar.events.eta(value=f"0/{tot} ({tot} left, 0%) • starting...")
 
-    def set_total(val: int):
+    def set_total(val: int) -> None:
         _apply_stage(state["desc"], val)
 
-    def set_desc(desc: str):
+    def set_desc(desc: str) -> None:
         state["desc"] = str(desc)
         pbar.events.description(value=state["desc"])
 
-    def advance(delta: int):
+    def advance(delta: int) -> None:
         tot = state["total"]
         if tot <= 0:
             return
@@ -252,7 +262,15 @@ def _setup_progress(widget_obj, description="Processing...", nest_under=None, ca
     emitter.update_signal.connect(advance)
 
     class MockTqdm:
-        def __init__(self, iterable=None, total=None, desc=None, **kwargs):
+        """Drop-in `tqdm` replacement routing worker loop ticks to napari's Activity Dock with user-cancel checks."""
+
+        def __init__(
+            self,
+            iterable: Any = None,
+            total: Optional[int] = None,
+            desc: Optional[str] = None,
+            **kwargs: Any,
+        ) -> None:
             if iterable is not None:
                 try:
                     self.total = len(iterable)
@@ -267,43 +285,45 @@ def _setup_progress(widget_obj, description="Processing...", nest_under=None, ca
             stage_desc = str(desc) if desc else state["desc"]
             emitter.stage_signal.emit(stage_desc, max(0, int(self.total)))
 
-        def update(self, n=1):
-            if getattr(widget_obj, '_abort_flag', False):
+        def update(self, n: int = 1) -> None:
+            if getattr(widget_obj, "_abort_flag", False):
                 raise RuntimeError("Job cancelled by user.")
             self.n += n
             emitter.update_signal.emit(int(n))
 
-        def __iter__(self):
+        def __iter__(self) -> Iterator[Any]:
             if self.iterable is not None:
                 for x in self.iterable:
                     yield x
                     self.update(1)
 
-        def close(self):
+        def close(self) -> None:
             pass
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *args):
+        def __exit__(self, *args: Any) -> None:
             self.close()
 
     return pbar, emitter, MockTqdm
 
-def _add_cancel_button(widget_obj, worker, pbar):
+
+def _add_cancel_button(widget_obj: Any, worker: Any, pbar: Any) -> None:
+    """Attach a temporary `Cancel Job` button onto `widget_obj` for the lifetime of `worker`."""
     cancel_btn = PushButton(text="Cancel Job")
     cancel_btn.show()
     widget_obj.append(cancel_btn)
-    
-    def do_cancel():
+
+    def do_cancel() -> None:
         widget_obj._abort_flag = True
         cancel_btn.text = "Cancelling..."
         cancel_btn.enabled = False
         worker.quit()
-        
+
     cancel_btn.changed.connect(do_cancel)
-    
-    def cleanup():
+
+    def cleanup() -> None:
         pbar.close()
         cancel_btn.hide()
         try:
@@ -320,11 +340,14 @@ def _add_cancel_button(widget_obj, worker, pbar):
 def downsample_gui_widget(
     downsample_by: float = 1,
     is_mask: bool = False,
-):
+) -> Any:
+    """Spatially downsample the active image or mask layer in XY (using nearest-neighbor sampling when `is_mask=True`)."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     downsample_gui_widget._abort_flag = False
@@ -332,7 +355,7 @@ def downsample_gui_widget(
     pbar, emitter, _ = _setup_progress(downsample_gui_widget, "Downsampling...")
 
     @thread_worker
-    def _downsample_worker():
+    def _downsample_worker() -> Dict[str, Any]:
         try:
             emitter.total_signal.emit(1)
             if (
@@ -345,7 +368,7 @@ def downsample_gui_widget(
             else:
                 img = layer_data_to_float_tensor(raw_data)
                 ds = downsample(tensor=img, scale=downsample_by, is_mask=is_mask)
-            if getattr(downsample_gui_widget, '_abort_flag', False):
+            if getattr(downsample_gui_widget, "_abort_flag", False):
                 raise RuntimeError("Cancelled")
             emitter.update_signal.emit(1)
             ds_np = ds.detach().cpu().numpy()
@@ -365,7 +388,7 @@ def downsample_gui_widget(
                 },
             }
         finally:
-            if getattr(downsample_gui_widget, '_abort_flag', False):
+            if getattr(downsample_gui_widget, "_abort_flag", False):
                 empty_device_cache()
 
     worker = _downsample_worker()
@@ -379,22 +402,25 @@ def false_color_widget(
     min_slice: int = 0,
     max_slice: int = 40,
     axis: int = 0,
-    colormap: str = 'turbo'
-):
+    colormap: str = "turbo",
+) -> Any:
+    """Collapse a frequency or temporal axis into an RGB false-color composite map weighted by slice intensity."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     img_ndim = int(raw_data.ndim)
-    
+
     # Handle negative axis indexing properly for generic slicing
     _axis = axis if axis >= 0 else img_ndim + axis
     if not (0 <= _axis < img_ndim):
         raise ValueError(f"Invalid axis {_axis} for {img_ndim}D image")
 
-    # Generically slice along the chosen axis
+    # Slice the requested frequency/frame sub-band along `_axis` before mapping index position to RGB hue
     slices = [slice(None)] * img_ndim
     slices[_axis] = slice(min_slice, max_slice)
 
@@ -402,9 +428,10 @@ def false_color_widget(
     pbar, emitter, MockTqdm = _setup_progress(false_color_widget, "Generating colors...")
 
     @thread_worker
-    def _false_color_worker():
+    def _false_color_worker() -> np.ndarray:
         import cellstream.viz as viz
-        original_tqdm = getattr(viz, 'tqdm', None)
+
+        original_tqdm = getattr(viz, "tqdm", None)
         viz.tqdm = MockTqdm
         try:
             slc = raw_data[tuple(slices)]
@@ -414,7 +441,7 @@ def false_color_widget(
         finally:
             if original_tqdm is not None:
                 viz.tqdm = original_tqdm
-            if getattr(false_color_widget, '_abort_flag', False) and torch.cuda.is_available():
+            if getattr(false_color_widget, "_abort_flag", False) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     worker = _false_color_worker()
@@ -425,100 +452,112 @@ def false_color_widget(
 # 3. Hilbert Transform Tool
 @magicgui(
     call_button="Compute Hilbert Transform",
-    return_type={"choices": ["amp_phase", "real_imag", "complex"]}
+    return_type={"choices": ["amp_phase", "real_imag", "complex"]},
 )
 def hilbert_transform_widget(
     normalize_histogram: bool = True,
-    batch_size: str = 'auto',
-    return_type: str = 'amp_phase',
-):
+    batch_size: str = "auto",
+    return_type: str = "amp_phase",
+) -> Any:
+    """Compute the per-pixel complex Hilbert analytic signal to extract instantaneous wave phase and envelope."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     hilbert_transform_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(hilbert_transform_widget, "Hilbert Transform...")
 
     @thread_worker
-    def _hilbert_worker():
+    def _hilbert_worker() -> Any:
         import cellstream.hilbert as ht_module
-        original_tqdm = getattr(ht_module, 'tqdm', None)
+
+        original_tqdm = getattr(ht_module, "tqdm", None)
         ht_module.tqdm = MockTqdm
         try:
             img = layer_data_to_float_tensor(raw_data)
-            bz = 'auto' if str(batch_size).lower() == 'auto' else int(batch_size)
+            bz: Union[str, int] = "auto" if str(batch_size).lower() == "auto" else int(batch_size)
             ht = hilbert_transform(
                 image=img,
                 normalize_histogram=normalize_histogram,
                 batch_size=bz,
-                return_type=return_type
+                return_type=return_type,
             )
             return ht
         finally:
             if original_tqdm is not None:
                 ht_module.tqdm = original_tqdm
-            if getattr(hilbert_transform_widget, '_abort_flag', False) and torch.cuda.is_available():
+            if getattr(hilbert_transform_widget, "_abort_flag", False) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     worker = _hilbert_worker()
     _add_cancel_button(hilbert_transform_widget, worker, pbar)
     return worker
 
+
 # 4. FIR Filter Tool
 @magicgui(
     call_button="Apply FIR Filter",
     filter_type={"choices": ["low_pass", "high_pass", "bandpass"]},
     cutoff_freq_low={"label": "Low Cutoff (Frac. Nyquist)", "step": 0.000001},
-    cutoff_freq_high={"label": "High Cutoff (Frac. Nyquist)", "step": 0.000001}
+    cutoff_freq_high={"label": "High Cutoff (Frac. Nyquist)", "step": 0.000001},
 )
 def fir_filter_widget(
     filter_type: str = "low_pass",
     cutoff_freq_low: float = 0.05,
     cutoff_freq_high: float = 0.15,
     window_size: int = 101,
-    batch_size: str = 'auto',
-):
+    batch_size: str = "auto",
+) -> Any:
+    """Apply a zero-phase windowed-sinc FIR temporal filter (bandpass, high-pass, or low-pass) to each pixel trace."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     fir_filter_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(fir_filter_widget, "Applying Filter...")
 
     @thread_worker
-    def _filter_worker():
+    def _filter_worker() -> np.ndarray:
         import cellstream.filters as flt_module
-        original_tqdm = getattr(flt_module, 'tqdm', None)
+
+        original_tqdm = getattr(flt_module, "tqdm", None)
         flt_module.tqdm = MockTqdm
         try:
             img = layer_data_to_float_tensor(raw_data)
-            if filter_type == 'bandpass':
+            # Design symmetric zero-phase FIR impulse response so wave phase timing is not shifted
+            if filter_type == "bandpass":
                 ir = create_bandpass_filter(low_cutoff=cutoff_freq_low, high_cutoff=cutoff_freq_high, window_size=window_size)
-            elif filter_type == 'high_pass':
+            elif filter_type == "high_pass":
                 ir = create_ir_filter(cutoff_freq=cutoff_freq_low, high_pass=True, window_size=window_size)
-            else: # low_pass
+            else:
                 ir = create_ir_filter(cutoff_freq=cutoff_freq_low, high_pass=False, window_size=window_size)
-                
-            bz = 'auto' if str(batch_size).lower() == 'auto' else int(batch_size)
+
+            bz: Union[str, int] = "auto" if str(batch_size).lower() == "auto" else int(batch_size)
             filtered = apply_fir_filter(img, ir, batch_size=bz)
             return filtered.cpu().numpy()
         finally:
             if original_tqdm is not None:
                 flt_module.tqdm = original_tqdm
-            if getattr(fir_filter_widget, '_abort_flag', False) and torch.cuda.is_available():
+            if getattr(fir_filter_widget, "_abort_flag", False) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     worker = _filter_worker()
     _add_cancel_button(fir_filter_widget, worker, pbar)
     return worker
 
+
 @fir_filter_widget.filter_type.changed.connect
-def _on_filter_type_changed(value: str):
-    fir_filter_widget.cutoff_freq_high.enabled = (value == 'bandpass')
+def _on_filter_type_changed(value: str) -> None:
+    """Enable the upper frequency cutoff spinbox only when `bandpass` mode is selected."""
+    fir_filter_widget.cutoff_freq_high.enabled = value == "bandpass"
 
 fir_filter_widget.cutoff_freq_high.enabled = False
 
@@ -553,7 +592,8 @@ def image_registration_widget(
     use_gpu: bool = True,
     reference_mode: str = "previous",
     downsample_factor: float = 1.0,
-):
+) -> Any:
+    """Register stage drift across a 2D timelapse using wave-safe DoG phase correlation or StackReg transforms."""
     viewer = current_viewer()
     if viewer is None:
         raise RuntimeError("No active napari viewer found")
@@ -591,13 +631,13 @@ def image_registration_widget(
     pbar, emitter, _ = _setup_progress(image_registration_widget, "Registering frames")
 
     @thread_worker
-    def _registration_worker():
+    def _registration_worker() -> Dict[str, Any]:
         from cellstream.registration import register_and_transform_image_timeseries
 
         try:
             read_state = {"init": False, "last": 0}
 
-            def _read_prog(done, total):
+            def _read_prog(done: int, total: int) -> None:
                 if getattr(image_registration_widget, "_abort_flag", False):
                     raise RuntimeError("Job cancelled by user.")
                 if not read_state["init"]:
@@ -684,7 +724,8 @@ def image_registration_widget(
 
 
 @image_registration_widget.registration_mode.changed.connect
-def _on_registration_mode_changed(value: str):
+def _on_registration_mode_changed(value: str) -> None:
+    """Toggle wave-safe block/subpixel controls vs StackReg anchor controls."""
     is_ws = str(value).upper() in ("WAVE_SAFE", "PHASE", "PHASE_CORR")
     image_registration_widget.temporal_block_s.enabled = is_ws
     image_registration_widget.upsample_factor.enabled = is_ws
@@ -699,6 +740,7 @@ def _on_registration_mode_changed(value: str):
 
 _on_registration_mode_changed(image_registration_widget.registration_mode.value)
 
+
 # 7. Pixel Spectrum Profiling Tool
 @magicgui(
     call_button="Profile Pixel Spectra",
@@ -712,31 +754,35 @@ _on_registration_mode_changed(image_registration_widget.registration_mode.value)
 def pixel_profile_widget(
     min_bin: int = 2,
     max_bin: int = 128,
-    fft_batch_size: str = 'auto',
+    fft_batch_size: str = "auto",
     c_val: float = 4.5,
-    filter_method: str = 'channel',
+    filter_method: str = "channel",
     filter_channel: int = 0,
-    peak_constraint: str = 'exactly_one'
-):
+    peak_constraint: str = "exactly_one",
+) -> Any:
+    """Profile oscillating pixels without cell masks to build per-pixel expression and frequency tables."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     pixel_profile_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(pixel_profile_widget, "Profiling Pixels...")
 
     @thread_worker
-    def _profile_worker():
-        from cellstream.pixels.process import profile_image_pixels
+    def _profile_worker() -> Any:
         import cellstream.fft.utils as fft_utils
-        original_tqdm = getattr(fft_utils, 'tqdm', None)
+        from cellstream.pixels.process import profile_image_pixels
+
+        original_tqdm = getattr(fft_utils, "tqdm", None)
         fft_utils.tqdm = MockTqdm
         try:
             img = layer_data_to_float_tensor(raw_data)
             device = str(get_compute_device(use_gpu=True))
-            bz = 'auto' if str(fft_batch_size).lower() == 'auto' else int(fft_batch_size)
+            bz: Union[str, int] = "auto" if str(fft_batch_size).lower() == "auto" else int(fft_batch_size)
             df = profile_image_pixels(
                 img=img,
                 c_val=c_val,
@@ -746,60 +792,63 @@ def pixel_profile_widget(
                 filter_channel=filter_channel,
                 peak_constraint=peak_constraint,
                 fft_batch_size=bz,
-                device=device
+                device=device,
             )
             return df
         finally:
             if original_tqdm is not None:
                 fft_utils.tqdm = original_tqdm
-            if getattr(pixel_profile_widget, '_abort_flag', False) and torch.cuda.is_available():
+            if getattr(pixel_profile_widget, "_abort_flag", False) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     worker = _profile_worker()
     _add_cancel_button(pixel_profile_widget, worker, pbar)
     return worker
 
+
 # 8. Landscape Generation Tool
 _default_landscape_choices = [
-    'ch0_mean_adu', 'ch1_mean_adu', 'ch2_mean_adu',
-    'ch0_freq_mhz', 'ch0_z_score', 'ch1_lock_in_z', 'ch1_lock_in_amp',
-    'ch1_pct_dFF', 'seat_1_amp', 'seat_2_amp',
-    'E', 'D', 'E_amp', 'D_amp', 'E_norm_amp', 'D_norm_amp',
-    'E_z', 'D_z', 'E_sd', 'D_sd', 'F_bin',
+    "ch0_mean_adu", "ch1_mean_adu", "ch2_mean_adu",
+    "ch0_freq_mhz", "ch0_z_score", "ch1_lock_in_z", "ch1_lock_in_amp",
+    "ch1_pct_dFF", "seat_1_amp", "seat_2_amp",
+    "E", "D", "E_amp", "D_amp", "E_norm_amp", "D_norm_amp",
+    "E_z", "D_z", "E_sd", "D_sd", "F_bin",
 ]
+
 
 @magicgui(
     call_button="Generate 2D Landscape",
     x_col={"choices": _default_landscape_choices},
     y_col={"choices": _default_landscape_choices},
     z_col={"choices": _default_landscape_choices},
-    landscape_cmap={"choices": ['viridis', 'turbo', 'plasma', 'inferno', 'magma', 'cividis', 'coolwarm']},
+    landscape_cmap={"choices": ["viridis", "turbo", "plasma", "inferno", "magma", "cividis", "coolwarm"]},
     percentile_min={"step": 0.5, "min": 0.0, "max": 49.9},
     percentile_max={"step": 0.5, "min": 50.1, "max": 100.0},
 )
 def landscape_generation_widget(
-    x_col: str = 'ch0_mean_adu',
-    y_col: str = 'ch1_mean_adu',
-    z_col: str = 'ch0_freq_mhz',
-    landscape_cmap: str = 'viridis',
+    x_col: str = "ch0_mean_adu",
+    y_col: str = "ch1_mean_adu",
+    z_col: str = "ch0_freq_mhz",
+    landscape_cmap: str = "viridis",
     landscape_bins: int = 50,
     min_count: int = 10,
     percentile_min: float = 1.0,
-    percentile_max: float = 99.0
-):
+    percentile_max: float = 99.0,
+) -> Any:
+    """Return parameters for binning a single-cell or pixel table into a 2D stoichiometry landscape."""
     return {
-        'action': 'generate_landscape',
-        'x_col': x_col,
-        'y_col': y_col,
-        'z_col': z_col,
-        'cmap': landscape_cmap,
-        'bins': landscape_bins,
-        'min_count': min_count,
-        'percentiles': (percentile_min, percentile_max)
+        "action": "generate_landscape",
+        "x_col": x_col,
+        "y_col": y_col,
+        "z_col": z_col,
+        "cmap": landscape_cmap,
+        "bins": landscape_bins,
+        "min_count": min_count,
+        "percentiles": (percentile_min, percentile_max),
     }
 
 
-def sync_landscape_columns_from_df(df) -> None:
+def sync_landscape_columns_from_df(df: Any) -> None:
     """Populate `landscape_generation_widget` X/Y/Z dropdowns from a selected DataFrame."""
     try:
         num_cols = [
@@ -811,7 +860,7 @@ def sync_landscape_columns_from_df(df) -> None:
         if not num_cols:
             return
 
-        def _pick(preferred, fallback_idx):
+        def _pick(preferred: Sequence[str], fallback_idx: int) -> str:
             for cand in preferred:
                 if cand in num_cols:
                     return cand
@@ -835,26 +884,30 @@ def sync_landscape_columns_from_df(df) -> None:
     except Exception:
         pass
 
+
 # 9. Hann Filter Tool
 @magicgui(call_button="Apply Hann Filter")
 def hann_filter_widget(
     norm_histogram: bool = False,
-):
+) -> Any:
+    """Taper the start and end of a timelapse smoothly with a temporal Hann window to reduce FFT boundary leakage."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     hann_filter_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(hann_filter_widget, "Applying Hann Filter...")
 
     @thread_worker
-    def _hann_worker():
+    def _hann_worker() -> np.ndarray:
         import cellstream.utils as cs_utils
         from cellstream.utils import hann_image_series
-        
-        original_tqdm = getattr(cs_utils, 'tqdm', None)
+
+        original_tqdm = getattr(cs_utils, "tqdm", None)
         cs_utils.tqdm = MockTqdm
         try:
             img = layer_data_to_float_tensor(raw_data)
@@ -863,7 +916,7 @@ def hann_filter_widget(
         finally:
             if original_tqdm is not None:
                 cs_utils.tqdm = original_tqdm
-            if getattr(hann_filter_widget, '_abort_flag', False) and torch.cuda.is_available():
+            if getattr(hann_filter_widget, "_abort_flag", False) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     worker = _hann_worker()
@@ -875,46 +928,46 @@ def hann_filter_widget(
 @magicgui(call_button="Convolve Timeseries")
 def temporal_convolution_widget(
     kernel_weights: str = "1.0, -1.0",
-    batch_size: str = '512',
-):
+    batch_size: str = "512",
+) -> Any:
+    """Convolve a custom 1D numeric kernel along the time axis of every pixel (e.g. smoothing or finite difference)."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     temporal_convolution_widget._abort_flag = False
     pbar, emitter, MockTqdm = _setup_progress(temporal_convolution_widget, "Convolving Timeseries...")
 
     @thread_worker
-    def _conv_worker():
+    def _conv_worker() -> np.ndarray:
         import cellstream.utils as cs_utils
         from cellstream.utils import convolve_along_timeseries
-        
-        original_tqdm = getattr(cs_utils, 'tqdm', None)
+
+        original_tqdm = getattr(cs_utils, "tqdm", None)
         cs_utils.tqdm = MockTqdm
         try:
             img = layer_data_to_float_tensor(raw_data)
-            # Parse kernel
             try:
-                weights = [float(x.strip()) for x in kernel_weights.split(',')]
-            except ValueError:
-                raise ValueError("Kernel weights must be a comma-separated list of numbers.")
+                weights = [float(x.strip()) for x in kernel_weights.split(",")]
+            except ValueError as exc:
+                raise ValueError("Kernel weights must be a comma-separated list of numbers.") from exc
             k_tensor = torch.tensor(weights, dtype=torch.float32)
-            
-            bz = 'auto' if str(batch_size).lower() == 'auto' else int(batch_size)
-            if bz == 'auto': bz = 512
-            
+
+            bz_val = 512 if str(batch_size).lower() == "auto" else int(batch_size)
             res = convolve_along_timeseries(
                 video_tensor=img,
                 kernel_weights=k_tensor,
-                batch_size=bz
+                batch_size=bz_val,
             )
             return res.detach().cpu().numpy()
         finally:
             if original_tqdm is not None:
                 cs_utils.tqdm = original_tqdm
-            if getattr(temporal_convolution_widget, '_abort_flag', False) and torch.cuda.is_available():
+            if getattr(temporal_convolution_widget, "_abort_flag", False) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     worker = _conv_worker()
@@ -949,12 +1002,15 @@ def phase_features_widget(
     stream_decay: float = 0.85,
     stream_inject_rate: float = 0.05,
     use_mask: bool = True,
-    stream_mask: Labels = None
-):
+    stream_mask: Labels = None,
+) -> Any:
+    """Compute traveling-wave phase velocity vectors, spiral topological defects, streamlines, and FTLE separatrices."""
     viewer = current_viewer()
-    if viewer is None: raise RuntimeError("No active napari viewer found")
+    if viewer is None:
+        raise RuntimeError("No active napari viewer found")
     layer = viewer.layers.selection.active
-    if layer is None or not isinstance(layer, Image): raise RuntimeError("No active image layer selected")
+    if layer is None or not isinstance(layer, Image):
+        raise RuntimeError("No active image layer selected")
 
     raw_data = layer.data
     raw_shape = tuple(raw_data.shape)
@@ -982,10 +1038,11 @@ def phase_features_widget(
     pbar, emitter, MockTqdm = _setup_progress(phase_features_widget, "Extracting Phase Features...")
 
     @thread_worker
-    def _flow_worker():
-        from cellstream.phase.utils import generate_phase_features
+    def _flow_worker() -> List[Dict[str, Any]]:
         import cellstream.phase.utils as phase_utils
-        original_tqdm = getattr(phase_utils, 'tqdm', None)
+        from cellstream.phase.utils import generate_phase_features
+
+        original_tqdm = getattr(phase_utils, "tqdm", None)
         phase_utils.tqdm = MockTqdm
 
         img = layer_data_to_float_tensor(raw_data)
@@ -1043,11 +1100,12 @@ def phase_features_widget(
             
             outputs = []
             
-            # Helper to reshape arrays for Napari if input was 4D
-            def _reshape(arr):
+            # Helper to restore singleton Z or C dimension for Napari if the input phase movie was 4D
+            def _reshape(arr: np.ndarray) -> np.ndarray:
                 if is_4d:
-                    if is_z_first: return np.expand_dims(arr, axis=0)
-                    else: return np.expand_dims(arr, axis=1)
+                    if is_z_first:
+                        return np.expand_dims(arr, axis=0)
+                    return np.expand_dims(arr, axis=1)
                 return arr
             
             if 'winding_number' in features:
@@ -1187,14 +1245,16 @@ def phase_features_widget(
     return worker
 
 
-def _parse_auto_float(val: str, default: str = "auto"):
+def _parse_auto_float(val: str, default: str = "auto") -> Union[str, float]:
+    """Return `'auto'` when `val` is `'auto'` or empty, otherwise parse as `float`."""
     s = str(val).strip().lower()
     if not s or s == "auto":
         return default
     return float(s)
 
 
-def _parse_auto_int(val: str, default: str = "auto"):
+def _parse_auto_int(val: str, default: str = "auto") -> Union[str, int]:
+    """Return `'auto'` when `val` is `'auto'` or empty, otherwise parse as rounded `int`."""
     s = str(val).strip().lower()
     if not s or s == "auto":
         return default
@@ -1317,7 +1377,7 @@ def fm_segment_2d_widget(
     coalesce_nodal_splits: bool = True,
     extract_cell_stats: bool = True,
     use_gpu: bool = True,
-):
+) -> Any:
     """Automatically segment oscillating cells in 2D (static or time-resolved with optional LAP tracking) from FM barcodes."""
     viewer = current_viewer()
     if viewer is None:
@@ -1347,7 +1407,15 @@ def fm_segment_2d_widget(
     )
     pbar, emitter, MockTqdm = _setup_progress(fm_segment_2d_widget, mode_lbl)
 
-    def _render_fm_rgb_frame(f_arr, z_arr, z_thr_val, vmin_val, vmax_val, z_hi_val):
+    def _render_fm_rgb_frame(
+        f_arr: np.ndarray,
+        z_arr: np.ndarray,
+        z_thr_val: float,
+        vmin_val: float,
+        vmax_val: float,
+        z_hi_val: float,
+    ) -> np.ndarray:
+        """Paint physical oscillation frequency into `turbo` RGB hue modulated by spectral Z-score brightness."""
         import matplotlib.pyplot as plt
 
         z_lo_val = max(1.0, z_thr_val - 1.5)
@@ -1356,7 +1424,7 @@ def fm_segment_2d_widget(
         return np.clip(plt.cm.turbo(f_norm)[..., :3] * alpha * 255.0, 0, 255).astype(np.uint8)
 
     @thread_worker
-    def _fm_seg_worker():
+    def _fm_seg_worker() -> Dict[str, Any]:
         import pandas as pd
         import cellstream.spectral as cs_spec
         from cellstream.compartments import (
@@ -1486,7 +1554,7 @@ def fm_segment_2d_widget(
                 masks_tyx_compact = masks_tyx.astype(mask_dtype, copy=False)
 
                 # Align axes with active napari layer:
-                # 4D (T, C, Y, X) movie -> (T, 1, Y, X) labels so T aligns with axis 0 & broadcasts across C!
+                # 4D (T, C, Y, X) movie -> (T, 1, Y, X) labels so T aligns with axis 0 and broadcasts across C
                 if src_ndim == 4:
                     masks_display = masks_tyx_compact[:, np.newaxis, :, :]
                     fm_rgb_display = fm_rgb_out[:, np.newaxis, :, :, :] if rgb_is_timeseries else fm_rgb_out
@@ -1710,7 +1778,7 @@ def fm_segment_2d_widget(
     return worker
 
 
-def _sync_fm_segment_2d_ui(*_):
+def _sync_fm_segment_2d_ui(*_: Any) -> None:
     """Show sliding-window controls when Time-Resolved is checked, and LAP controls when Tracking is checked."""
     show_ts = bool(fm_segment_2d_widget.time_resolved.value)
     show_lap = show_ts and bool(fm_segment_2d_widget.track_lap.value)
@@ -1745,7 +1813,7 @@ _sync_fm_segment_2d_ui()
 def lag_align_channels_widget(
     channel_delays_s: str = "auto",
     align_to_channel: int = 0,
-):
+) -> Any:
     """Shift multi-channel frames in Fourier space to remove sub-frame sequential exposure / turret delays."""
     viewer = current_viewer()
     if viewer is None:
@@ -1784,7 +1852,7 @@ def lag_align_channels_widget(
     pbar, emitter, _ = _setup_progress(lag_align_channels_widget, "Lag-aligning channels...")
 
     @thread_worker
-    def _lag_worker():
+    def _lag_worker() -> Dict[str, Any]:
         from cellstream.spectral import shift_channel_lag_fourier
 
         try:
@@ -1793,6 +1861,7 @@ def lag_align_channels_widget(
             C = int(img_t.shape[2] if img_t.dim() == 5 else (img_t.shape[1] if img_t.dim() == 4 else 1))
             ref_ch = min(max(0, int(align_to_channel)), max(0, C - 1))
             eff_delays = list(delays[:C]) if len(delays) >= C else (list(delays) + [0.0] * (C - len(delays)))
+            # Apply fractional-frame linear phase ramp in temporal Fourier space so all channels align onto `ref_ch`
             aligned = shift_channel_lag_fourier(
                 img_t,
                 dt_s=dt_s,

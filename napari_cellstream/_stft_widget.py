@@ -7,10 +7,12 @@ Slides a Hann window of `n_fft` frames every `hop_length` frames across each pix
 frequency modulation across multi-hour recordings.
 """
 
+from typing import Any, Dict, List, Optional
+
 from magicgui import magicgui
 from magicgui.widgets import PushButton
-from napari.layers import Image
 from napari import current_viewer
+from napari.layers import Image
 from napari.qt.threading import thread_worker
 import numpy as np
 import torch
@@ -219,7 +221,7 @@ def stft_gui_widget(
     lock_in_angle_deg: float = -34.0,
     lock_in_smooth_frames: int = 3,
     return_lock_in_phase: bool = False,
-):
+) -> Any:
     """Launch a background `@thread_worker` running `generate_stft_image_cellstreams`."""
     viewer = current_viewer()
     if viewer is None:
@@ -282,6 +284,7 @@ def stft_gui_widget(
         stft_gui_widget.downsample_by.value = float(ds_eff)
         downsample_by = float(ds_eff)
 
+    # Convert physical mHz bounds into discrete bin indices within each sliding `n_fft`-frame Hann window
     lmeta = getattr(layer, "metadata", None) or {}
     acq = dict(lmeta.get("acquisition") or {})
     fs_hz = acq.get("fs_hz")
@@ -309,8 +312,9 @@ def stft_gui_widget(
         min_bin_eff = max(0, min(int(min_bin), max_nyq - 1))
         max_bin_eff = max(min_bin_eff + 1, min(int(max_bin), max_nyq))
 
+    # Retain internal Cartesian `(lock_in_x, lock_in_y)` phasors when lock-in is active for downstream cell pooling
     car_ch = min(max(0, int(carrier_channel)), C - 1)
-    channel_outputs = {}
+    channel_outputs: Dict[int, List[str]] = {}
     for c in range(C):
         ch_returns = []
         if return_amplitude:
@@ -349,19 +353,19 @@ def stft_gui_widget(
     pbar, emitter, MockTqdm = _setup_progress(stft_gui_widget, description=stft_label)
 
     @thread_worker
-    def _stft_worker():
+    def _stft_worker() -> Any:
         import cellstream.stft.utils as stft_utils
 
         original_tqdm = getattr(stft_utils, "tqdm", None)
 
-        def _stft_tqdm(iterable=None, total=None, **kwargs):
+        def _stft_tqdm(iterable: Any = None, total: Optional[int] = None, **kwargs: Any) -> Any:
             return MockTqdm(iterable=iterable, total=total, desc=stft_label)
 
         stft_utils.tqdm = _stft_tqdm
         try:
             read_state = {"init": False, "last": 0}
 
-            def _read_prog(done, total):
+            def _read_prog(done: int, total: int) -> None:
                 if getattr(stft_gui_widget, "_abort_flag", False):
                     raise RuntimeError("Job cancelled by user.")
                 if not read_state["init"]:
@@ -408,6 +412,7 @@ def stft_gui_widget(
                 attrs = dict(res.get("_attrs") or {})
                 if acq:
                     stft_acq = dict(acq)
+                    # Output STFT timepoints advance every `hop_length` raw frames (`effective_dt_s = hop_length * dt_s`)
                     eff_dt = attrs.get("effective_dt_s")
                     if eff_dt:
                         stft_acq["dt_s"] = float(eff_dt)
@@ -447,7 +452,7 @@ def stft_gui_widget(
 
     worker = _stft_worker()
 
-    def do_cancel():
+    def do_cancel() -> None:
         stft_gui_widget._abort_flag = True
         cancel_stft_button.text = "Cancelling..."
         cancel_stft_button.enabled = False
@@ -458,7 +463,7 @@ def stft_gui_widget(
     cancel_stft_button.show()
     cancel_stft_button.changed.connect(do_cancel)
 
-    def cleanup():
+    def cleanup() -> None:
         pbar.close()
         cancel_stft_button.hide()
         try:
@@ -477,6 +482,7 @@ stft_gui_widget._syncing_band = False
 
 
 def _sync_stft_band_ui(source: str = "init") -> None:
+    """Keep sliding-window physical `mHz` bounds and STFT bin indices synchronized with `n_fft` and movie timing."""
     w = stft_gui_widget
     if getattr(w, "_syncing_band", False):
         return
@@ -529,7 +535,8 @@ def _sync_stft_band_ui(source: str = "init") -> None:
         w._syncing_band = False
 
 
-def _sync_stft_lock_in_ui(*_) -> None:
+def _sync_stft_lock_in_ui(*_: Any) -> None:
+    """Toggle visibility of STFT lock-in projection and smoothing controls based on `return_lock_in`."""
     w = stft_gui_widget
     show_li = bool(w.return_lock_in.value)
     for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):

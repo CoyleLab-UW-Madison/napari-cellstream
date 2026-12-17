@@ -30,7 +30,7 @@ STARTER_WORKFLOW_PRESETS: List[Dict[str, str]] = [
         "label": "FM Auto-Segment + Phase Vocoder (Mask-Free)",
         "description": "Auto lag-align -> Phase Vocoder + Lock-In -> Mask-free FM barcode segmentation -> Single-Cell table.",
         "toml": """# Starter Preset: FM Auto-Segment + Phase Vocoder (Mask-Free)
-# Works out of the box with NO external Cellpose masks required!
+# Runs directly on raw movies without requiring external Cellpose masks.
 
 [defaults]
 output_mode = "compact"
@@ -107,7 +107,7 @@ spatial_weight = "carrier"
         "label": "Dual-Phase 2x2 Unmix (Fixed Back Seat -34 deg)",
         "description": "Auto lag-align -> Vocoder + Lock-In -> Closed-form 2x2 unmixing at 0 deg & -34 deg.",
         "toml": """# Starter Preset: Dual-Phase Multiplexing (2-Channel, Fixed Back Seat = -34 deg)
-# Adjust carrier_channel, readout_channel, or seat_2_angle_deg below to match your construct!
+# Adjust carrier_channel, readout_channel, or seat_2_angle_deg below to match your construct.
 
 [defaults]
 output_mode = "compact"
@@ -150,7 +150,7 @@ seat_2_angle_deg = -34.0
         "label": "Dual-Phase 2x2 Unmix (Live 2nd Carrier Ch2)",
         "description": "Auto lag-align -> Vocoder + Lock-In -> Live per-cell 2x2 unmixing using Ch2 (e.g. EBFP-MinE).",
         "toml": """# Starter Preset: Dual-Phase Multiplexing (3-Channel, Live 2nd Carrier Ch2)
-# Uses each cell's live Ch2 phase as the trailing back-seat basis vector!
+# Uses each cell's live Ch2 phase as the trailing back-seat basis vector.
 
 [defaults]
 output_mode = "compact"
@@ -223,6 +223,7 @@ phase_mode = "dual_phase"
 
 
 def get_starter_preset_by_id(preset_id: str) -> Optional[Dict[str, str]]:
+    """Look up a built-in `.toml` starter workflow preset by its string identifier."""
     for p in STARTER_WORKFLOW_PRESETS:
         if p["id"] == preset_id:
             return p
@@ -352,6 +353,7 @@ def build_single_cell_table_from_fft(
     C_f, H_f, W_f = int(sample_t.shape[0]), int(sample_t.shape[1]), int(sample_t.shape[2])
     car_idx = min(max(0, int(carrier_channel)), max(0, C_f - 1))
 
+    # Resize integer cell masks with nearest-neighbor sampling if FFT maps were computed on a downsampled grid
     m2d = np.asarray(mask_2d)
     if m2d.ndim == 3:
         m2d = m2d[m2d.shape[0] // 2]
@@ -368,6 +370,7 @@ def build_single_cell_table_from_fft(
     else:
         m2d = m2d.astype(np.int64, copy=False)
 
+    # Align temporal-mean baseline intensity map `(C, H, W)` so single-cell `% dF/F` can be computed
     mean_lvls = None
     if fft_dict.get("mean_levels") is not None:
         ml = fft_dict["mean_levels"]
@@ -392,6 +395,8 @@ def build_single_cell_table_from_fft(
         if fa_t.dim() == 4 and ph_t.dim() == 4 and tuple(int(s) for s in fa_t.shape[-2:]) == (H_f, W_f):
             full_fft_opt = {"full_amplitude": fa_t, "phase": ph_t}
 
+    # Pool per-pixel maps and Cartesian lock-in phasors `(X, Y)` inside each cell mask before taking magnitude
+    # so out-of-phase shot noise cancels out rather than rectifying positively
     agg = extract_single_cell_data(
         {"all": torch.from_numpy(m2d.astype(np.int64))},
         maps_3d,
@@ -401,6 +406,7 @@ def build_single_cell_table_from_fft(
         full_fft_features=full_fft_opt,
     )["all"]
 
+    # Filter out small debris fragments and compute each cell's 2D area and centroid coordinates
     n_lbls = int(next(iter(agg.values())).shape[1])
     areas = np.bincount(m2d.reshape(-1), minlength=n_lbls)
     valid_cids = [cid for cid in range(1, n_lbls) if areas[cid] >= int(min_area_px)]
@@ -445,6 +451,7 @@ def build_single_cell_table_from_fft(
             if raw_k == "lock_in_phase":
                 df_cols[f"ch{c}_lock_in_phase_deg"] = np.rad2deg(arr_cn[c])
 
+    # Derive carrier-normalized recruitment load (`lock_in / carrier_amp`) and percent modulation (`% dF/F`)
     car_amp_col = f"ch{car_idx}_amp"
     if car_amp_col in df_cols:
         car_denom = np.maximum(df_cols[car_amp_col], 1e-6)
@@ -454,6 +461,7 @@ def build_single_cell_table_from_fft(
             if f"ch{c}_mean_adu" in df_cols and f"ch{c}_lock_in" in df_cols:
                 df_cols[f"ch{c}_pct_dFF"] = 100.0 * df_cols[f"ch{c}_lock_in"] / np.maximum(df_cols[f"ch{c}_mean_adu"], 1e-3)
 
+    # Optionally invert the cell-pooled `(X, Y)` phasor onto two non-orthogonal phase seats (e.g. MinD 0 deg vs MinE -34 deg)
     if isinstance(dual_phase_params, dict):
         rc = min(max(0, int(dual_phase_params.get("readout_channel", 1))), max(0, C_f - 1))
         if f"ch{rc}_lock_in_x" in df_cols and f"ch{rc}_lock_in_y" in df_cols:
@@ -495,6 +503,7 @@ def build_single_cell_table_from_fft(
 
 
 def _parse_auto_num(val: Any, cast: Callable[[Any], Any], default: Any = "auto") -> Any:
+    """Return `'auto'` for auto/blank strings, otherwise cast the parameter to `int` or `float`."""
     if val is None:
         return default
     if isinstance(val, str) and val.strip().lower() in ("", "auto"):
@@ -668,6 +677,7 @@ def execute_workflow_on_workspace_data(
         elif stype == "fft":
             img4 = normalize_dims(work_t, 1, z_policy="max")
             car_ch = min(max(0, int(p.get("carrier_channel", p.get("carrier_index", 0)))), max(0, int(img4.shape[1]) - 1))
+            # Convert physical mHz band cutoffs into discrete FFT bin indices using the camera sampling rate fs_hz
             nyq_bins = max(2, T_len // 2 + 1)
             f_lo = float(p.get("min_freq_mhz") or 0.0)
             f_hi = float(p.get("max_freq_mhz") or 0.0)
@@ -1069,7 +1079,7 @@ def execute_workflow_on_workspace_data(
             progress_cb(idx + 1, max(1, total), f"Finished {idx + 1}/{total}: {sname}")
 
     if progress_cb:
-        progress_cb(max(1, total), max(1, total), "Workflow replay complete!")
+        progress_cb(max(1, total), max(1, total), "Workflow replay complete.")
 
     return {
         "results": step_results,

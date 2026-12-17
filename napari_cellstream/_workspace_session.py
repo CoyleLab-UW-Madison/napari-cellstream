@@ -48,6 +48,7 @@ def is_workspace_dict(obj: Any) -> bool:
 
 
 def new_step_id() -> str:
+    """Generate a compact 10-character identifier for a pipeline provenance step."""
     return uuid.uuid4().hex[:10]
 
 
@@ -69,6 +70,7 @@ def create_workspace_dict(
     if source_path and not acq.get("source_path"):
         acq["source_path"] = str(source_path)
 
+    # Keep all Z-planes intact for 3D volumetric / SPIM datasets; default 2D movies to max-Z projection
     is_3d = int((acq.get("sizes") or {}).get("Z", 1) or 1) > 1 or str(load_mode) == "3D / SPIM"
     eff_z = "keep" if (is_3d and str(z_policy).lower() != "max") else str(z_policy or ("keep" if is_3d else "max"))
 
@@ -278,6 +280,7 @@ def _resolve_export_output_mode(
     output_mode: Optional[str] = None,
     keep_raw_timeseries: Optional[bool] = None,
 ) -> str:
+    """Normalize export verbosity flags into canonical `'compact'`, `'tables'`, or `'full'` modes."""
     if output_mode is not None and str(output_mode).strip():
         m = str(output_mode).strip().lower()
         if m in ("compact", "tables", "full"):
@@ -397,7 +400,7 @@ def build_workspace_chain_toml(
             lines.append(f"# [GUI-only note] {sname} ({note_params})" if note_params else f"# [GUI-only note] {sname}")
             continue
 
-        # Deduplicate job name label only for readability (keeps EVERY step!)
+        # Deduplicate job name labels for readability while preserving every pipeline step
         cnt = used_names.get(sname, 0) + 1
         used_names[sname] = cnt
         emit_name = sname if cnt == 1 else f"{sname}_{cnt}"
@@ -478,20 +481,21 @@ def save_workspace_to_zarr(
         except Exception:
             return None
 
-    def _write_arr(grp, key: str, val: Any) -> None:
+    def _write_arr(grp: Any, key: str, val: Any) -> None:
         arr = _to_np(val)
         if arr is None or arr.ndim == 0:
             return
         if key in grp:
             del grp[key]
-        chunks = True
+        # Chunk 3D/4D arrays one XY plane per chunk so slicing a single frame or frequency bin stays fast
+        chunks: Any = True
         if arr.ndim == 4:
             chunks = (1, 1, arr.shape[-2], arr.shape[-1])
         elif arr.ndim == 3:
             chunks = (1, arr.shape[-2], arr.shape[-1])
         create_zarr_array(grp, name=key, data=arr, chunks=chunks, compressor="default", overwrite=True)
 
-    def _write_nested(grp, d: Dict[str, Any], *, is_spectral: bool = False) -> None:
+    def _write_nested(grp: Any, d: Dict[str, Any], *, is_spectral: bool = False) -> None:
         sub_attrs = d.get("_attrs") if isinstance(d.get("_attrs"), dict) else None
         if sub_attrs:
             for ak, av in _sanitize_metadata(sub_attrs).items():
@@ -502,6 +506,7 @@ def save_workspace_to_zarr(
         for k, v in d.items():
             if k in ("_attrs", "_pipeline_log"):
                 continue
+            # Omit multi-gigabyte 4D frequency cubes in compact exports unless explicitly requested
             if is_spectral and (not include_full_spectra) and k in FULL_SPECTRA_4D_KEYS:
                 if getattr(v, "ndim", 0) == 4:
                     continue
@@ -520,8 +525,8 @@ def save_workspace_to_zarr(
             else:
                 _write_arr(grp, str(k), v)
 
-    # If saving a compact Zarr (omitting raw_timeseries) and masks + movie exist without precomputed cell_traces,
-    # staple the compact 4-mode Pixel Inspector trace bank automatically so offline inspection works instantly!
+    # When saving a compact Zarr (omitting raw_timeseries) and masks + movie exist without precomputed cell_traces,
+    # precompute and attach the 4-mode single-cell trace bank so offline Pixel Inspector browsing still works.
     if (not include_raw_timeseries) and ("cell_traces" not in ws) and ("masks" in ws):
         ts_cand = ws.get("processed") if ws.get("processed") is not None else ws.get("raw_timeseries")
         if ts_cand is not None and not getattr(ts_cand, "is_lazy", False):

@@ -9,10 +9,13 @@ Uses PEP 562 lazy attribute loading (`__getattr__`) so importing
 napari opens the widget.
 """
 
+from typing import Any
+
 __version__ = "0.2.0"
 
 
-def __getattr__(name):
+def __getattr__(name: str) -> Any:
+    """Lazily import Qt and GPU-backed plugin entry points on first attribute access."""
     if name == "SpectralWidget":
         from .spectral_analyzer import SpectralWidget
 
@@ -21,7 +24,7 @@ def __getattr__(name):
         from ._plugin import make_spectral_widget
 
         return make_spectral_widget
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 
 __all__ = ["__version__", "SpectralWidget", "make_spectral_widget"]

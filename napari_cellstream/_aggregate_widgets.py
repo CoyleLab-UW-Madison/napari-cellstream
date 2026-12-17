@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import math
 import os
-import pathlib
 from pathlib import Path
-from typing import Any, Optional
+import pathlib
+from typing import Any, Dict, List, Optional
 
 from magicgui import magicgui
 from napari import current_viewer
@@ -30,7 +30,7 @@ from cellstream.spectral import unmix_dual_phase
 from cellstream.viz import map_data_onto_mask, plot_trace_kymograph
 
 
-def _labels_layer_choices(widget=None):
+def _labels_layer_choices(widget: Any = None) -> List[str]:
     """Dynamic magicgui choices listing available napari `Labels` layers."""
     opts = ["Auto (Active / Latest Labels)"]
     v = current_viewer()
@@ -41,7 +41,8 @@ def _labels_layer_choices(widget=None):
     return opts
 
 
-def _resolve_labels_layer(viewer, labels_layer_name: str) -> Labels:
+def _resolve_labels_layer(viewer: Any, labels_layer_name: str) -> Labels:
+    """Resolve the requested napari `Labels` mask layer (or default to the active/latest `Labels` layer)."""
     if viewer is None:
         raise RuntimeError("No active napari viewer found.")
     if labels_layer_name and labels_layer_name != "Auto (Active / Latest Labels)":
@@ -96,6 +97,7 @@ def _normalize_mask_array(raw_mask: np.ndarray, erode_rim_px: int = 0) -> np.nda
 
 
 def _is_nested_timefreq_dict(obj: Any) -> bool:
+    """Return True if `obj` is a per-channel nested time-frequency dictionary (`CWT_Result` or `STFT_Result`)."""
     if not isinstance(obj, dict):
         return False
     for k, v in obj.items():
@@ -106,7 +108,7 @@ def _is_nested_timefreq_dict(obj: Any) -> bool:
     return False
 
 
-def _find_mean_movie_levels(viewer, target_hw: tuple[int, int]) -> Optional[torch.Tensor]:
+def _find_mean_movie_levels(viewer: Any, target_hw: tuple[int, int]) -> Optional[torch.Tensor]:
     """Return `(C, H, W)` temporal mean fluorescence from an active/matching raw Image layer (in-memory or LazyMovieStream)."""
     if viewer is None:
         return None
@@ -171,7 +173,8 @@ def _build_static_summary_figure(
     seat_1_deg: float,
     seat_2_deg: float,
     title: str = "Single-Cell Spectral Summary",
-):
+) -> Any:
+    """Build a two-panel Matplotlib figure showing single-cell frequency vs amplitude and the complex `(X, Y)` phasor plane."""
     from matplotlib.figure import Figure
 
     fig = Figure(figsize=(8.2, 3.6), dpi=110)
@@ -216,7 +219,7 @@ def _build_static_summary_figure(
         ax1.text(0.5, 0.5, f"Extracted {len(df)} cells", ha="center", va="center", color="#d0d4dc")
         ax1.set_title("Single-Cell Summary", color="#ffffff", fontsize=9.5)
 
-    # Panel B: Complex (X, Y) phasor plane (with Seat 1 & Seat 2 basis vectors when unmixed!)
+    # Panel B: Complex (X, Y) phasor plane (with Seat 1 and Seat 2 basis vectors when unmixed)
     x_col = f"ch{readout_ch}_lock_in_x"
     y_li_col = f"ch{readout_ch}_lock_in_y"
     if x_col in df.columns and y_li_col in df.columns:
@@ -259,7 +262,8 @@ def _build_timeseries_summary_figure(
     readout_ch: int,
     has_unmix: bool,
     title: str = "Single-Cell Trajectory Summary",
-):
+) -> Any:
+    """Build a summary trajectory ribbon or cell-by-time kymograph figure for time-resolved single-cell tables."""
     from matplotlib.figure import Figure
 
     time_col = "time_s" if "time_s" in df.columns else "frame"
@@ -328,7 +332,7 @@ def _build_timeseries_summary_figure(
     return fig
 
 
-def _show_matplotlib_dialog(fig, title: str = "CellStream Summary Plot") -> None:
+def _show_matplotlib_dialog(fig: Any, title: str = "CellStream Summary Plot") -> None:
     """Display a Matplotlib figure in a non-blocking Qt dialog (skipped in offscreen/CI mode)."""
     if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
         return
@@ -436,8 +440,8 @@ def _show_matplotlib_dialog(fig, title: str = "CellStream Summary Plot") -> None
         "choices": ["Fixed Angle", "Live 2nd Carrier Channel"],
         "tooltip": (
             "How Seat 2 (Back Seat / trailing MinE ring) basis angle θ₂ is determined:\n"
-            "• Fixed Angle (default): Uses one canonical angle (e.g. −34°) for all cells — works on 2-channel `[MinD, GFP]` movies!\n"
-            "• Live 2nd Carrier Channel: Measures each cell's own live phase from a 2nd carrier channel (e.g. Ch 2 = EBFP-MinE) to remove stoichiometry drift!"
+            "• Fixed Angle (default): Uses one canonical angle (e.g. −34°) for all cells — works on 2-channel `[MinD, GFP]` movies.\n"
+            "• Live 2nd Carrier Channel: Measures each cell's own live phase from a 2nd carrier channel (e.g. Ch 2 = EBFP-MinE) to remove stoichiometry drift."
         ),
         "visible": False,
     },
@@ -514,7 +518,7 @@ def extract_single_cell_widget(
     paint_property: str = "None",
     show_summary_plot: bool = True,
     open_in_cell_explorer: bool = True,
-):
+) -> Any:
     """Aggregate selected spectral features or raw movie over a napari Labels layer."""
     viewer = current_viewer()
     if viewer is None:
@@ -603,11 +607,13 @@ def extract_single_cell_widget(
             if car_ch in sel_obj and isinstance(sel_obj[car_ch], dict) and "amp" in sel_obj[car_ch]:
                 car_amp = sel_obj[car_ch]["amp"]
 
-            per_ch_extracted = {}
+            per_ch_extracted: Dict[Any, Dict[str, Any]] = {}
             for ck in ch_keys:
                 fdict = sel_obj[ck]
-                ch_out = {}
+                ch_out: Dict[str, Any] = {}
                 if "lock_in_x" in fdict and "lock_in_y" in fdict:
+                    # Pool Cartesian `(lock_in_x, lock_in_y)` phasors across all pixels inside each cell mask first
+                    # so out-of-phase cytosolic shot noise cancels before computing single-cell lock-in amplitude
                     li_res = extract_lock_in_cellstreams(
                         fdict["lock_in_x"],
                         fdict["lock_in_y"],
@@ -728,14 +734,14 @@ def extract_single_cell_widget(
             if not f_tensors:
                 raise RuntimeError("Selected Results History dictionary contains no image tensors.")
 
-            # Separate 3D queried maps vs 4D raw FFT spectral stacks (keep `mean_levels` separate for `levels`!)
+            # Separate 3D queried maps from 4D raw FFT spectral stacks while keeping `mean_levels` separate for baseline intensity
             maps_3d = {
                 k: (v if isinstance(v, torch.Tensor) else torch.as_tensor(v))
                 for k, v in f_tensors.items()
                 if k != "mean_levels" and getattr(v, "ndim", 0) == 3
             }
             if not maps_3d:
-                # Raw 4D FFT stack -> auto-query peaks so single-cell extraction works in one click!
+                # Automatically query carrier peaks when given a raw 4D FFT stack without pre-queried 2D maps
                 q_auto = query_fft_features(
                     sel_obj,
                     cutoff_frequency_bin=int(attrs.get("min_bin", 2)),
@@ -802,6 +808,7 @@ def extract_single_cell_widget(
                 )
                 if tuple(int(s) for s in fa_t.shape[-2:]) == (H_f, W_f) and tuple(int(s) for s in ph_t.shape[-2:]) == (H_f, W_f):
                     full_fft_opt = {"full_amplitude": fa_t, "phase": ph_t}
+            # Pool per-pixel maps and Cartesian `(X, Y)` phasors across each cell mask weighted by carrier wave amplitude
             agg = extract_single_cell_data(
                 {"all": torch.from_numpy(m2d_use.astype(np.int64))},
                 maps_3d,
@@ -974,6 +981,7 @@ def extract_single_cell_widget(
 
 
 def _pick_paint_column(df: pd.DataFrame, paint_property: str, readout_ch: int) -> Optional[str]:
+    """Select the single-cell DataFrame column matching the requested `paint_property` and readout channel."""
     if paint_property in ("seat_1_amp", "seat_2_amp"):
         return paint_property if paint_property in df.columns else None
     cands = [f"ch{readout_ch}_{paint_property}", f"ch0_{paint_property}", paint_property]
@@ -983,7 +991,8 @@ def _pick_paint_column(df: pd.DataFrame, paint_property: str, readout_ch: int) -
     return None
 
 
-def _sync_extract_unmix_ui(*_) -> None:
+def _sync_extract_unmix_ui(*_: Any) -> None:
+    """Toggle progressive disclosure of 2x2 Dual-Phase Unmixing controls inside `extract_single_cell_widget`."""
     w = extract_single_cell_widget
     show_u = bool(w.include_dual_phase_unmix.value)
     is_live = str(w.seat_2_source.value) == "Live 2nd Carrier Channel"
@@ -1085,8 +1094,8 @@ def dual_phase_unmix_pixels_widget(
     seat_2_channel: int = 2,
     seat_2_offset_deg: float = 0.0,
     min_sep_deg: float = 10.0,
-):
-    """Instantly unmix pixelwise `Unmixed_Seat1` and `Unmixed_Seat2` maps/movies from a Results History lock-in dict."""
+) -> Any:
+    """Unmix pixelwise `Unmixed_Seat1` and `Unmixed_Seat2` maps/movies from a Results History lock-in dict."""
     getter = getattr(dual_phase_unmix_pixels_widget, "_get_selected_result_cb", None)
     sel_name, sel_obj = getter() if callable(getter) else (None, None)
     if sel_obj is None or not isinstance(sel_obj, dict):
@@ -1198,7 +1207,8 @@ def dual_phase_unmix_pixels_widget(
     }
 
 
-def _sync_pixel_unmix_ui(*_) -> None:
+def _sync_pixel_unmix_ui(*_: Any) -> None:
+    """Toggle fixed-angle vs live 2nd-carrier controls inside `dual_phase_unmix_pixels_widget`."""
     w = dual_phase_unmix_pixels_widget
     is_live = str(w.seat_2_source.value) == "Live 2nd Carrier Channel"
     w.seat_2_angle_deg.visible = not is_live
@@ -1276,7 +1286,7 @@ def load_mask_array_from_file(path: str | Path) -> np.ndarray:
         "choices": ["From File (TIFF / PNG / NPY)", "From Napari Labels Layer"],
         "tooltip": (
             "Choose where to load external segmentation masks from:\n"
-            "• From File: Browse for a Cellpose `_masks.tif`, `_seg.npy`, `.png`, or `.npy` mask file on disk (auto-wires `masks = ...` into the Workspace's `ingest` `.toml` stage!).\n"
+            "• From File: Browse for a Cellpose `_masks.tif`, `_seg.npy`, `.png`, or `.npy` mask file on disk (automatically records `masks = ...` in the Workspace's `ingest` `.toml` stage).\n"
             "• From Napari Labels Layer: Bind an already-loaded napari Labels layer to the active Workspace."
         ),
     },
@@ -1311,7 +1321,7 @@ def attach_masks_widget(
     mask_file: pathlib.Path = pathlib.Path(""),
     labels_layer_name: str = "Auto (Active / Latest Labels)",
     add_to_viewer: bool = True,
-):
+) -> Any:
     """Attach external Cellpose / TIFF / NPY masks (or an existing Labels layer) to the active Workspace."""
     viewer = current_viewer()
     if viewer is None:
@@ -1354,7 +1364,8 @@ def attach_masks_widget(
     }
 
 
-def _sync_attach_masks_ui(*_) -> None:
+def _sync_attach_masks_ui(*_: Any) -> None:
+    """Show file picker vs Labels dropdown depending on `mask_source`."""
     w = attach_masks_widget
     from_file = str(w.mask_source.value).startswith("From File")
     w.mask_file.visible = from_file
