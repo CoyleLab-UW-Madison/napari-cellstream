@@ -77,6 +77,13 @@ from ._workspace_session import (
     remove_workspace_step,
     save_workspace_to_zarr,
 )
+from ._workflow_replay import (
+    STARTER_WORKFLOW_PRESETS,
+    execute_workflow_on_workspace_data,
+    get_starter_preset_by_id,
+    parse_workflow_toml,
+    validate_workflow_against_workspace,
+)
 
 from qtpy.QtWidgets import QStackedWidget
 
@@ -626,48 +633,66 @@ class SpectralWidget(QWidget):
         self.results_tree.currentItemChanged.connect(self._on_results_tree_current_changed)
         results_layout.addWidget(self.results_tree)
 
-        # Buttons under the tree
-        buttons_layout = QHBoxLayout()
-        
+        # Tidy 2-row semantic action bar under Results History
+        from qtpy.QtWidgets import QMenu
+
+        buttons_row1 = QHBoxLayout()
+        buttons_row1.setSpacing(4)
+
+        self.explore_cells_button = QPushButton("Explore Cells")
+        self.explore_cells_button.setToolTip(
+            "Open interactive Single-Cell Scatter, 1D Histogram, Bidirectional FOV Cell Inspector, and Chained Gating "
+            "(or double-click any cell DataFrame in Results History)"
+        )
+        self.explore_cells_button.clicked.connect(self.open_selected_in_cell_explorer)
+        buttons_row1.addWidget(self.explore_cells_button)
+
         self.write_zarr_button = QPushButton("Write to Zarr")
-        self.write_zarr_button.setToolTip("Save the selected feature dictionary, array, or embedded cell tables to a chunked Zarr store.")
+        self.write_zarr_button.setToolTip("Save the selected Workspace, feature dictionary, or embedded cell tables to a chunked Zarr store.")
         self.write_zarr_button.clicked.connect(self.save_result_to_zarr)
-        buttons_layout.addWidget(self.write_zarr_button)
+        buttons_row1.addWidget(self.write_zarr_button)
+
+        self.load_zarr_button = QPushButton("Load Zarr")
+        self.load_zarr_button.setToolTip("Load a previously saved CellStream Zarr store (including embedded /tables) into Results History.")
+        self.load_zarr_button.clicked.connect(self.load_result_from_zarr)
+        buttons_row1.addWidget(self.load_zarr_button)
 
         self.export_table_button = QPushButton("Export Table")
         self.export_table_button.setToolTip(
             "Export the selected DataFrame (Single-Cell Data, FM Tracks, Pixel Profile, or Reg3D Shifts) to Parquet or CSV."
         )
         self.export_table_button.clicked.connect(self.export_selected_dataframe)
-        buttons_layout.addWidget(self.export_table_button)
+        buttons_row1.addWidget(self.export_table_button)
+
+        results_layout.addLayout(buttons_row1)
+
+        buttons_row2 = QHBoxLayout()
+        buttons_row2.setSpacing(4)
+
+        self.apply_workflow_button = QPushButton("Load / Apply .toml")
+        self.apply_workflow_button.setToolTip(
+            "Load a .toml workflow file, clone an open Workspace's pipeline, or pick a built-in starter preset "
+            "and replay all downstream stages directly onto the active Workspace."
+        )
+        self.apply_workflow_menu = QMenu(self)
+        self.apply_workflow_menu.aboutToShow.connect(self._populate_apply_workflow_menu)
+        self.apply_workflow_button.setMenu(self.apply_workflow_menu)
+        buttons_row2.addWidget(self.apply_workflow_button, 2)
 
         self.export_toml_button = QPushButton("Export .toml")
         self.export_toml_button.setToolTip(
-            "Export the selected result's exact parameters as a reproducible `cellstream run` CLI .toml pipeline."
+            "Preview and export the selected Workspace's exact pipeline as a reproducible `cellstream run` CLI .toml."
         )
         self.export_toml_button.clicked.connect(self.export_result_to_toml)
-        buttons_layout.addWidget(self.export_toml_button)
+        buttons_row2.addWidget(self.export_toml_button, 1)
 
-        self.load_zarr_button = QPushButton("Load Zarr")
-        self.load_zarr_button.setToolTip("Load a previously saved CellStream Zarr store (including embedded /tables) into Results History.")
-        self.load_zarr_button.clicked.connect(self.load_result_from_zarr)
-        buttons_layout.addWidget(self.load_zarr_button)
-
-        self.explore_cells_button = QPushButton("Explore Cells")
-        self.explore_cells_button.setToolTip(
-            "Open interactive Single-Cell Scatter, Bidirectional FOV Cell Inspector, and Chained Gating "
-            "(or double-click any cell DataFrame in Results History)"
-        )
-        self.explore_cells_button.clicked.connect(self.open_selected_in_cell_explorer)
-        buttons_layout.addWidget(self.explore_cells_button)
-        
         self.delete_result_button = QPushButton("Trash")
-        self.delete_result_button.setToolTip("Remove the selected entry from Results History and free its memory.")
+        self.delete_result_button.setToolTip("Remove the selected entry (or Workspace step, updating its .toml) and free its memory.")
         self.delete_result_button.setStyleSheet("color: #ff6b6b;")
         self.delete_result_button.clicked.connect(self.delete_selected_result)
-        buttons_layout.addWidget(self.delete_result_button)
-        
-        results_layout.addLayout(buttons_layout)
+        buttons_row2.addWidget(self.delete_result_button, 1)
+
+        results_layout.addLayout(buttons_row2)
 
         ### Top splitter: Pure Pixel Inspector (left) | Live Pixel Plots (right) ###
         splitter = QSplitter(Qt.Horizontal)
@@ -4596,6 +4621,324 @@ class SpectralWidget(QWidget):
                     QMessageBox.critical(self, "Export Failed", f"Failed to write TOML file:\n{exc}")
                 return None
         return toml_text
+
+    def _populate_apply_workflow_menu(self) -> None:
+        """Dynamically rebuild the `Load / Apply .toml` menu (Load File, Open Workspaces, Starter Presets)."""
+        from qtpy.QtWidgets import QMenu
+
+        menu = self.apply_workflow_menu
+        menu.clear()
+
+        act_load = menu.addAction("Load .toml File...")
+        act_load.triggered.connect(lambda *_: self._load_workflow_toml_dialog())
+
+        # Submenu: Copy from another open Workspace
+        ws_cur_item, _ = self._resolve_active_workspace()
+        copy_menu = QMenu("Copy from Open Workspace", menu)
+        n_copy = 0
+        for i in range(self.results_tree.topLevelItemCount()):
+            cand_item = self.results_tree.topLevelItem(i)
+            cand_dict = self.results_dict.get(id(cand_item))
+            if not is_workspace_dict(cand_dict):
+                continue
+            stages = [
+                s for s in (cand_dict.get("_pipeline_log") or [])
+                if isinstance(s, dict) and s.get("kind", "stage") == "stage" and s.get("type") not in ("ingest", "manifest")
+            ]
+            if not stages:
+                continue
+            tag = " (current)" if cand_item is ws_cur_item else ""
+            chain_txt = " -> ".join(str(s.get("type", "?")) for s in stages)
+            act_ws = copy_menu.addAction(f"{cand_item.text(0)}{tag}  [{len(stages)} step{'s' if len(stages) != 1 else ''}: {chain_txt}]")
+            act_ws.triggered.connect(lambda _chk=False, src_it=cand_item: self._copy_workflow_from_workspace(src_it))
+            n_copy += 1
+        if n_copy == 0:
+            empty_act = copy_menu.addAction("(No Workspace with downstream steps yet)")
+            empty_act.setEnabled(False)
+        menu.addMenu(copy_menu)
+
+        menu.addSeparator()
+
+        # Submenu: Built-in Starter Presets
+        preset_menu = QMenu("Starter Presets (.toml)", menu)
+        for preset in STARTER_WORKFLOW_PRESETS:
+            act_p = preset_menu.addAction(preset["label"])
+            act_p.setToolTip(preset["description"])
+            act_p.triggered.connect(
+                lambda _chk=False, pid=preset["id"], plbl=preset["label"]: self.apply_workflow_toml(
+                    preset_id=pid, source_label=plbl, show_dialog=True
+                )
+            )
+        menu.addMenu(preset_menu)
+
+    def _load_workflow_toml_dialog(self) -> Optional[Any]:
+        """Browse for a `.toml` pipeline file on disk, preview/edit it, and apply to the active Workspace."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load CellStream Workflow (.toml)",
+            "",
+            "TOML Workflows (*.toml);;All Files (*)",
+        )
+        if not file_path:
+            return None
+        return self.apply_workflow_toml(file_path=file_path, show_dialog=True)
+
+    def _copy_workflow_from_workspace(self, src_ws_item: QTreeWidgetItem) -> Optional[Any]:
+        """Clone `src_ws_item`'s recorded `.toml` pipeline and apply it onto the currently active Workspace."""
+        src_dict = self.results_dict.get(id(src_ws_item))
+        if not is_workspace_dict(src_dict):
+            return None
+        toml_txt = build_workspace_chain_toml(src_dict, root_name=src_ws_item.text(0))
+        return self.apply_workflow_toml(
+            toml_text=toml_txt,
+            source_label=f"Copied from {src_ws_item.text(0)}",
+            show_dialog=True,
+        )
+
+    def apply_workflow_toml(
+        self,
+        toml_text: Optional[str] = None,
+        *,
+        file_path: Optional[str | os.PathLike] = None,
+        preset_id: Optional[str] = None,
+        source_label: Optional[str] = None,
+        show_dialog: bool = True,
+        open_explorer: bool = True,
+    ) -> Optional[Any]:
+        """
+        Parse, optionally preview/edit, and replay a `.toml` workflow onto the active Workspace.
+
+        Ignores `ingest` / `manifest` file paths so the recipe runs directly on the active Workspace's
+        movie and attached masks in a background `@thread_worker`.
+        """
+        from napari.qt.threading import thread_worker
+        from qtpy.QtWidgets import QDialog, QDialogButtonBox, QMessageBox, QPlainTextEdit
+
+        ws_item, ws_dict = self._resolve_active_workspace()
+        if ws_item is None or ws_dict is None:
+            for i in range(self.results_tree.topLevelItemCount() - 1, -1, -1):
+                cand_item = self.results_tree.topLevelItem(i)
+                cand_dict = self.results_dict.get(id(cand_item))
+                if is_workspace_dict(cand_dict):
+                    ws_item, ws_dict = cand_item, cand_dict
+                    break
+        if ws_item is None or ws_dict is None:
+            if show_dialog:
+                QMessageBox.warning(
+                    self,
+                    "No Active Workspace",
+                    "Open a movie with `Open Movie` first to create a Workspace, then apply a .toml workflow to it.",
+                )
+            return None
+
+        if toml_text is None and file_path is not None:
+            with open(str(file_path), "r", encoding="utf-8") as fh:
+                toml_text = fh.read()
+            source_label = source_label or os.path.basename(str(file_path))
+        elif toml_text is None and preset_id is not None:
+            preset = get_starter_preset_by_id(str(preset_id))
+            if preset is None:
+                raise ValueError(f"Unknown starter workflow preset: '{preset_id}'")
+            toml_text = preset["toml"]
+            source_label = source_label or preset["label"]
+
+        if not toml_text or not str(toml_text).strip():
+            raise ValueError("No TOML workflow content provided.")
+
+        ws_acq = (ws_dict.get("_attrs") or {}).get("acquisition") or {}
+        raw_movie = ws_dict.get("processed") if ws_dict.get("processed") is not None else ws_dict.get("raw_timeseries")
+        if raw_movie is None:
+            if show_dialog:
+                QMessageBox.warning(self, "No Movie Data", f"Workspace '{ws_item.text(0)}' has no movie timeseries to process.")
+            return None
+        existing_masks = ws_dict.get("masks")
+
+        if show_dialog:
+            dlg = QDialog(self)
+            dlg.setWindowTitle(f"Apply Workflow (.toml) -> {ws_item.text(0)}")
+            dlg.resize(700, 560)
+            dlay = QVBoxLayout(dlg)
+
+            shp_txt = "x".join(map(str, raw_movie.shape)) if hasattr(raw_movie, "shape") else "?"
+            dt_txt = f"{float(ws_acq.get('dt_s')):.3g} s" if ws_acq.get("dt_s") else "unset"
+            msk_txt = "attached" if existing_masks is not None else "none (use Attach Masks or segment_domains)"
+            hdr = QLabel(
+                f"<b>Target Workspace:</b> {ws_item.text(0)}  |  <b>Shape:</b> [{shp_txt}]  |  "
+                f"<b>dt:</b> {dt_txt}  |  <b>Masks:</b> {msk_txt}<br>"
+                f"<span style='color:#8b949e;'>Source: {source_label or 'TOML Workflow'} "
+                f"(any <code>ingest</code> paths below are ignored so stages run on this Workspace)</span>"
+            )
+            hdr.setWordWrap(True)
+            dlay.addWidget(hdr)
+
+            warn_label = QLabel("")
+            warn_label.setWordWrap(True)
+            warn_label.setStyleSheet("color: #f0b429; padding: 3px 4px;")
+            dlay.addWidget(warn_label)
+
+            editor = QPlainTextEdit()
+            editor.setPlainText(str(toml_text))
+            editor.setStyleSheet("font-family: monospace; font-size: 11px;")
+            dlay.addWidget(editor, 1)
+
+            cb_open_exp = QCheckBox("Open Single-Cell Explorer automatically if a cell table is produced")
+            cb_open_exp.setChecked(bool(open_explorer))
+            dlay.addWidget(cb_open_exp)
+
+            bb = QDialogButtonBox()
+            browse_btn = bb.addButton("Browse .toml...", QDialogButtonBox.ActionRole)
+            run_btn = bb.addButton("Apply to Workspace", QDialogButtonBox.AcceptRole)
+            bb.addButton(QDialogButtonBox.Cancel)
+
+            def _validate_editor() -> None:
+                try:
+                    p_chk = parse_workflow_toml(editor.toPlainText())
+                    warns = validate_workflow_against_workspace(p_chk, ws_dict)
+                    stage_str = " -> ".join(s["type"] for s in p_chk["stages"])
+                    if warns:
+                        warn_label.setStyleSheet("color: #f0b429; padding: 3px 4px;")
+                        warn_label.setText(f"Stages: {stage_str}\n⚠ " + "\n⚠ ".join(warns))
+                    else:
+                        warn_label.setStyleSheet("color: #3fb950; padding: 3px 4px;")
+                        warn_label.setText(f"Ready to run {len(p_chk['stages'])} stage(s): {stage_str}")
+                    run_btn.setEnabled(True)
+                except Exception as exc:
+                    warn_label.setStyleSheet("color: #ff6b6b; padding: 3px 4px;")
+                    warn_label.setText(f"TOML error: {exc}")
+                    run_btn.setEnabled(False)
+
+            def _browse_inside() -> None:
+                fp, _ = QFileDialog.getOpenFileName(dlg, "Load TOML Workflow", "", "TOML Workflows (*.toml);;All Files (*)")
+                if fp:
+                    with open(fp, "r", encoding="utf-8") as fh:
+                        editor.setPlainText(fh.read())
+
+            editor.textChanged.connect(_validate_editor)
+            browse_btn.clicked.connect(_browse_inside)
+            run_btn.clicked.connect(dlg.accept)
+            bb.rejected.connect(dlg.reject)
+            dlay.addWidget(bb)
+            _validate_editor()
+
+            if dlg.exec_() != QDialog.Accepted:
+                return None
+            toml_text = editor.toPlainText()
+            open_explorer = bool(cb_open_exp.isChecked())
+
+        parsed = parse_workflow_toml(str(toml_text))
+        restore_dock = self._show_activity_dock()
+        self.status_label.setText(f"Applying workflow ({len(parsed['stages'])} stages) -> {ws_item.text(0)}...")
+
+        @thread_worker
+        def _replay_worker():
+            def _prog(done: int, tot: int, msg: str):
+                logger.info(msg)
+
+            return execute_workflow_on_workspace_data(
+                raw_movie=raw_movie,
+                acq_meta=ws_acq,
+                existing_masks=existing_masks,
+                parsed=parsed,
+                progress_cb=_prog,
+            )
+
+        worker = _replay_worker()
+
+        def _on_done(replay_out: dict) -> None:
+            self._apply_workflow_replay_results(
+                ws_item,
+                ws_dict,
+                replay_out,
+                open_explorer=bool(open_explorer),
+            )
+
+        def _on_err(exc: Exception) -> None:
+            logger.error(f"Workflow replay failed: {exc}")
+            self.status_label.setText(f"Workflow replay failed: {exc}")
+            if show_dialog:
+                QMessageBox.critical(self, "Workflow Replay Failed", f"Could not complete workflow replay:\n{exc}")
+
+        worker.returned.connect(_on_done)
+        worker.errored.connect(_on_err)
+        worker.finished.connect(restore_dock)
+        worker.start()
+        return worker
+
+    def _apply_workflow_replay_results(
+        self,
+        ws_item: QTreeWidgetItem,
+        ws_dict: dict,
+        replay_out: dict,
+        *,
+        open_explorer: bool = True,
+    ) -> None:
+        """Attach every replayed workflow stage's outputs onto `ws_item`, Napari layers, and Cell Explorer."""
+        ws_id = (ws_dict.get("_attrs") or {}).get("workspace_id", "")
+        ws_acq = (ws_dict.get("_attrs") or {}).get("acquisition") or {}
+        last_df = None
+        last_tbl_key = "fft_cells"
+        want_open_exp = False
+        n_attached = 0
+
+        for step in replay_out.get("results") or []:
+            added_layers = []
+            for lspec in step.get("viewer_layers") or []:
+                l_data = lspec["data"]
+                l_meta = dict(lspec.get("metadata") or {})
+                l_kw: dict = {"name": lspec["name"], "metadata": l_meta}
+                scale = self._resolve_napari_scale(l_data, l_meta.get("acquisition") or ws_acq)
+                if scale is not None:
+                    l_kw["scale"] = scale
+                if lspec.get("kind") == "labels":
+                    lyr = self.viewer.add_labels(np.asarray(l_data, dtype=np.int32), **l_kw)
+                else:
+                    if lspec.get("colormap"):
+                        l_kw["colormap"] = lspec["colormap"]
+                    lyr = self.viewer.add_image(l_data, **l_kw)
+                added_layers.append(lyr)
+
+            step_data_key = str(step.get("data_key") or "")
+            if step.get("dataframe") is not None:
+                tkey = str(step.get("table_key") or "fft_cells")
+                ws_dict.setdefault("tables", {})[tkey] = step["dataframe"]
+                last_df = step["dataframe"]
+                last_tbl_key = tkey
+                step_data_key = ""
+                if step.get("open_explorer"):
+                    want_open_exp = True
+
+            self._attach_step_to_workspace(
+                ws_item,
+                ws_dict,
+                label=str(step["label"]),
+                summary=str(step["summary"]),
+                step_type=str(step["step_type"]),
+                step_name=str(step["step_name"]),
+                params=dict(step.get("params") or {}),
+                data_key=step_data_key,
+                data_value=step["data_value"],
+                kind=str(step.get("kind") or "stage"),
+                overwrite_key=bool(step.get("overwrite_key", False)),
+                populate_children=isinstance(step["data_value"], dict),
+                new_layers=added_layers,
+            )
+            if step.get("masks_array") is not None:
+                ws_dict["masks"] = step["masks_array"]
+            n_attached += 1
+
+        self._refresh_labels_layer_choices()
+        self._refresh_workspace_summary(ws_item)
+        skipped = replay_out.get("skipped") or []
+        skip_msg = f" ({len(skipped)} skipped)" if skipped else ""
+        self.status_label.setText(f"Applied workflow: {n_attached} step(s) added to {ws_item.text(0)}{skip_msg}")
+
+        if open_explorer and want_open_exp and last_df is not None and len(last_df) > 0:
+            self.open_cell_explorer(
+                df=last_df,
+                root_data=ws_dict,
+                root_name=ws_item.text(0),
+                table_key=last_tbl_key,
+            )
 
     def load_result_from_zarr(self, dir_path: Optional[str] = None, show_dialog: bool = True):
         """Load a saved Zarr store directory (and any companion single-cell tables) into Results History."""

@@ -672,3 +672,148 @@ def test_fft_full_spectra_and_query_section_toggles(tmp_path):
         sw.fft_gui.return_lock_in.value = False
         sw.close()
         app.processEvents()
+
+
+def test_load_and_apply_workflow_toml_and_starter_presets(tmp_path):
+    """Verify 2-row Results bar menu, .toml file replay onto a new Workspace, channel validation, and starter preset replay."""
+    from napari._qt.qt_event_loop import get_qapp
+    from napari_cellstream._workflow_replay import (
+        STARTER_WORKFLOW_PRESETS,
+        parse_workflow_toml,
+        validate_workflow_against_workspace,
+    )
+
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        # 1. All built-in starter presets parse cleanly as valid TOML workflows
+        assert len(STARTER_WORKFLOW_PRESETS) >= 5
+        for preset in STARTER_WORKFLOW_PRESETS:
+            parsed = parse_workflow_toml(preset["toml"])
+            assert len(parsed["stages"]) >= 2
+
+        # 2. Create Movie B (synthetic 3-ch Dual-Phase movie) + attach masks via Masks & Aggregate -> Attach Masks
+        img_p, msk_p, _ = _write_synthetic_3ch_tif_and_mask(tmp_path, T=96, H=24, W=24)
+        sw.open_smart_movie(str(img_p), mode="Load to RAM")
+        app.processEvents()
+        ws_b_item = sw.results_tree.topLevelItem(0)
+        ws_b_dict = sw.results_dict[id(ws_b_item)]
+
+        sw.select_tool("Masks & Aggregate", "Attach Masks")
+        sw.attach_masks_gui.mask_source.value = "From File (TIFF / PNG / NPY)"
+        sw.attach_masks_gui.mask_file.value = msk_p
+        sw.attach_masks_gui.add_to_viewer.value = True
+        sw.attach_masks_gui()
+        app.processEvents()
+
+        # Verify channel-mismatch advisory catches out-of-range channel on a 2-ch mock dict
+        p_live3 = parse_workflow_toml(
+            next(p["toml"] for p in STARTER_WORKFLOW_PRESETS if p["id"] == "dual_phase_unmix_live_3ch")
+        )
+        warns_2ch = validate_workflow_against_workspace(
+            p_live3, {"raw_timeseries": np.zeros((16, 2, 8, 8), dtype=np.float32)}
+        )
+        assert any("seat_2_channel = 2" in w for w in warns_2ch)
+
+        # 3. Write an exported Movie A `.toml` (with a completely fake/non-existent Movie A ingest path!)
+        #    and apply it directly onto Movie B's active Workspace!
+        movie_a_toml = tmp_path / "movie_a_exported.toml"
+        movie_a_toml.write_text(
+            """
+[defaults]
+carrier_channel = 0
+use_gpu = false
+
+[[jobs]]
+name = "ingest_movie"
+type = "ingest"
+images = "/nonexistent/path/from/movie_A.nd2"
+masks = "/nonexistent/path/from/movie_A_masks.tif"
+z_policy = "max"
+
+[[jobs]]
+name = "lag_align_channels"
+type = "lag_align"
+channel_delays_s = [0.025, 0.091, 0.182]
+align_to_channel = 0
+
+[[jobs]]
+name = "fft_vocoder"
+type = "fft"
+min_freq_mhz = 20.0
+max_freq_mhz = 120.0
+normalize_histogram = false
+detrend_degree = 1
+window = "hann"
+vocoder = true
+lock_in = true
+phase_mode = "dual_phase"
+spatial_weight = "carrier"
+save_cell_table = true
+
+[[jobs]]
+name = "unmix_dual_phase"
+type = "dual_phase_unmix"
+source = "fft"
+readout_channel = 1
+seat_1_angle_deg = 0.0
+seat_2_source = "carrier_channel"
+seat_2_channel = 2
+seat_2_offset_deg = 0.0
+""",
+            encoding="utf-8",
+        )
+
+        worker = sw.apply_workflow_toml(file_path=str(movie_a_toml), show_dialog=False, open_explorer=True)
+        assert worker is not None
+        _await(app, lambda: "tables" in ws_b_dict and "fft_cells" in ws_b_dict["tables"], timeout_s=45.0)
+
+        # Verify Workspace B recorded the exact replayed chain (with Movie B's ingest path intact!)
+        assert [s["type"] for s in ws_b_dict["_pipeline_log"]] == [
+            "ingest",
+            "lag_align",
+            "fft",
+            "dual_phase_unmix",
+        ]
+        reexported = sw.export_result_to_toml(show_dialog=False)
+        assert str(img_p.name) in reexported
+        assert "movie_A.nd2" not in reexported
+
+        # Verify physics of replayed 2x2 unmixing on Movie B!
+        df_b = ws_b_dict["tables"]["fft_cells"]
+        assert len(df_b) == 2
+        r1 = df_b.loc[df_b["cell_id"] == 1].iloc[0]
+        r2 = df_b.loc[df_b["cell_id"] == 2].iloc[0]
+        assert float(r1["seat_1_amp"]) > 3.0 and float(r1["seat_2_amp"]) > 2.0
+        assert abs(float(r2["seat_1_amp"])) < 1.0 and float(r2["seat_2_amp"]) > 3.5
+        assert sw.cell_explorer is not None and len(sw.cell_explorer.df) == 2
+
+        # 4. Dynamic `Load / Apply .toml` menu lists Load file, Copy from Open Workspace (with Movie B!), and Starter Presets
+        sw._populate_apply_workflow_menu()
+        top_texts = [a.text() for a in sw.apply_workflow_menu.actions() if a.text()]
+        assert "Load .toml File..." in top_texts
+        assert "Copy from Open Workspace" in top_texts
+        assert "Starter Presets (.toml)" in top_texts
+
+        # 5. Open a 2nd Workspace (no masks!) and apply the built-in `fm_vocoder_autoseg` starter preset!
+        sw.open_smart_movie(str(img_p), mode="Load to RAM")
+        app.processEvents()
+        ws_c_item = sw.results_tree.topLevelItem(1)
+        ws_c_dict = sw.results_dict[id(ws_c_item)]
+        sw.results_tree.setCurrentItem(ws_c_item)
+        app.processEvents()
+
+        preset_toml = next(p["toml"] for p in STARTER_WORKFLOW_PRESETS if p["id"] == "fm_vocoder_autoseg")
+        preset_toml = preset_toml.replace("use_gpu = true", "use_gpu = false").replace("max_freq_mhz = 65.0", "max_freq_mhz = 120.0")
+        w2 = sw.apply_workflow_toml(toml_text=preset_toml, show_dialog=False, open_explorer=False)
+        assert w2 is not None
+        _await(app, lambda: "masks" in ws_c_dict and "tables" in ws_c_dict and "fft_cells" in ws_c_dict["tables"], timeout_s=45.0)
+        assert int(np.sum(np.unique(ws_c_dict["masks"]) > 0)) >= 1
+        assert len(ws_c_dict["tables"]["fft_cells"]) >= 1
+    finally:
+        if sw.cell_explorer is not None:
+            sw.cell_explorer.close()
+        sw.close()
+        app.processEvents()
