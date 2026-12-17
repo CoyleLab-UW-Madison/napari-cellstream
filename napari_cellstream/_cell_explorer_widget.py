@@ -35,7 +35,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
 from matplotlib.path import Path as MplPath
-from matplotlib.widgets import PolygonSelector, RectangleSelector
+from matplotlib.widgets import PolygonSelector, RectangleSelector, SpanSelector
 import numpy as np
 import pandas as pd
 from qtpy.QtCore import Qt, Signal
@@ -804,7 +804,7 @@ class CellExplorerWidget(QWidget):
 
         self.setWindowTitle("CellStream • Single-Cell Explorer & Gating")
         self.setMinimumSize(320, 300)
-        self.resize(720, 540)
+        self.resize(960, 560)
         self.setStyleSheet(
             """
             QWidget { background-color: #1c2026; color: #e6edf3; font-size: 12px; }
@@ -855,13 +855,19 @@ class CellExplorerWidget(QWidget):
         self._gated_layer_name: str = "Gated_Masks"
         self._pre_gate_mask_opacity: Optional[float] = None
 
-        # Active ROI selector state
+        # Active ROI selector & 1D histogram range-gate state
         self._roi_selector: Optional[Any] = None
         self._pending_vertices: Optional[np.ndarray] = None
         self._updating_controls: bool = False
         self._colorbar: Optional[Any] = None
         self._plotted_indices: np.ndarray = np.empty(0, dtype=int)
         self._plotted_xy: np.ndarray = np.empty((0, 2), dtype=np.float64)
+        self._hist_span: Optional[Any] = None
+        self._hist_preview_range: Optional[Tuple[str, float, float]] = None
+        self._hist_bar_patches: List[Any] = []
+        self._hist_bin_centers: np.ndarray = np.empty(0, dtype=np.float64)
+        self._hist_data_bounds: Tuple[float, float] = (0.0, 1.0)
+        self._hist_dragging: bool = False
         self._fov_click_callback: Optional[Any] = None
         self._dock_widget_ref: Optional[Any] = None
 
@@ -890,7 +896,7 @@ class CellExplorerWidget(QWidget):
         main_splitter = QSplitter(Qt.Horizontal)
         main_splitter.setChildrenCollapsible(True)
 
-        # ---------------- LEFT PANE: Toolbar + Square Scatter Plot + Selected Cell Readout ----------------
+        # ---------------- LEFT PANE: Top bar + [1D Histogram | 1:1 Scatter] + Selected Cell Readout ----------------
         plot_frame = QFrame()
         plot_frame.setMinimumSize(180, 180)
         plot_layout = QVBoxLayout(plot_frame)
@@ -912,13 +918,112 @@ class CellExplorerWidget(QWidget):
         top_bar.addWidget(self.dock_btn, 0)
         plot_layout.addLayout(top_bar, 0)
 
+        self.plot_splitter = QSplitter(Qt.Horizontal)
+        self.plot_splitter.setChildrenCollapsible(True)
+
+        # ---- 1D Feature Histogram + Interactive Range Gate ----
+        self.hist_panel = QFrame()
+        self.hist_panel.setMinimumSize(60, 100)
+        self.hist_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        hist_layout = QVBoxLayout(self.hist_panel)
+        hist_layout.setContentsMargins(0, 0, 2, 0)
+        hist_layout.setSpacing(3)
+
+        hist_hdr = QHBoxLayout()
+        hist_hdr.setSpacing(4)
+        hist_hdr.addWidget(QLabel("1D:"))
+        self.hist_col_combo = self._make_shrinkable_combo(min_chars=4)
+        self.hist_col_combo.setToolTip(
+            "Feature shown in the 1D histogram & range gate ('= Scatter X' follows the scatter X axis, "
+            "or choose a 3rd variable such as area_px or ch0_z_score to threshold while watching X vs Y respond live!)"
+        )
+        self.hist_col_combo.currentIndexChanged.connect(self._on_hist_column_changed)
+        hist_hdr.addWidget(self.hist_col_combo, 1)
+
+        self.hist_log_check = QCheckBox("Log")
+        self.hist_log_check.setToolTip("Use logarithmic binning and log X scale for the 1D histogram")
+        self.hist_log_check.toggled.connect(self._on_hist_log_toggled)
+        hist_hdr.addWidget(self.hist_log_check, 0)
+        hist_layout.addLayout(hist_hdr, 0)
+
+        self.hist_fig = Figure(figsize=(3.0, 3.8), facecolor="#12161c")
+        self.hist_ax = self.hist_fig.add_subplot(111)
+        self.hist_canvas = FigureCanvas(self.hist_fig)
+        self.hist_canvas.setMinimumSize(60, 90)
+        self.hist_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.hist_canvas.setToolTip(
+            "Click and drag horizontally across the histogram to sweep a live 1D range gate.\n"
+            "Drag either green edge handle to tune bounds while watching scatter points grey out live, then click 'Apply 1D Gate'."
+        )
+        hist_layout.addWidget(self.hist_canvas, 1)
+
+        hist_gate_grid = QGridLayout()
+        hist_gate_grid.setContentsMargins(0, 0, 0, 0)
+        hist_gate_grid.setHorizontalSpacing(4)
+        hist_gate_grid.setVerticalSpacing(3)
+
+        hist_gate_grid.addWidget(QLabel("Lo:"), 0, 0)
+        self.hist_min_spin = QDoubleSpinBox()
+        self.hist_min_spin.setRange(-1e12, 1e12)
+        self.hist_min_spin.setDecimals(2)
+        self.hist_min_spin.setMinimumWidth(34)
+        self.hist_min_spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.hist_min_spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        self.hist_min_spin.setToolTip("Lower threshold bound for the live 1D range gate")
+        self.hist_min_spin.valueChanged.connect(self._on_hist_spin_edited)
+        hist_gate_grid.addWidget(self.hist_min_spin, 0, 1)
+
+        hist_gate_grid.addWidget(QLabel("Hi:"), 0, 2)
+        self.hist_max_spin = QDoubleSpinBox()
+        self.hist_max_spin.setRange(-1e12, 1e12)
+        self.hist_max_spin.setDecimals(2)
+        self.hist_max_spin.setMinimumWidth(34)
+        self.hist_max_spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.hist_max_spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        self.hist_max_spin.setToolTip("Upper threshold bound for the live 1D range gate")
+        self.hist_max_spin.valueChanged.connect(self._on_hist_spin_edited)
+        hist_gate_grid.addWidget(self.hist_max_spin, 0, 3)
+
+        self.apply_1d_gate_btn = QPushButton("Apply 1D Gate")
+        self.apply_1d_gate_btn.setEnabled(False)
+        self.apply_1d_gate_btn.setMinimumWidth(40)
+        self.apply_1d_gate_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.apply_1d_gate_btn.setToolTip(
+            "Commit the current [Lo, Hi] 1D range preview into Chained Gating and filter Napari Gated_Masks"
+        )
+        self.apply_1d_gate_btn.setStyleSheet(
+            "QPushButton:enabled { background-color: #238636; border-color: #2ea043; color: #ffffff; font-weight: 600; }"
+        )
+        self.apply_1d_gate_btn.clicked.connect(self.apply_1d_preview_gate)
+        hist_gate_grid.addWidget(self.apply_1d_gate_btn, 1, 0, 1, 3)
+
+        self.reset_1d_btn = QPushButton("Reset")
+        self.reset_1d_btn.setEnabled(False)
+        self.reset_1d_btn.setMinimumWidth(36)
+        self.reset_1d_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.reset_1d_btn.setToolTip("Clear the unapplied 1D preview span (keeps committed chained gates)")
+        self.reset_1d_btn.clicked.connect(self.clear_1d_preview)
+        hist_gate_grid.addWidget(self.reset_1d_btn, 1, 3)
+        hist_gate_grid.setColumnStretch(1, 1)
+        hist_gate_grid.setColumnStretch(3, 1)
+        hist_layout.addLayout(hist_gate_grid, 0)
+
+        self.plot_splitter.addWidget(self.hist_panel)
+
+        # ---- 2D Scatter Canvas + Toolbar ----
+        scatter_panel = QFrame()
+        scatter_panel.setMinimumSize(110, 110)
+        scatter_layout = QVBoxLayout(scatter_panel)
+        scatter_layout.setContentsMargins(2, 0, 0, 0)
+        scatter_layout.setSpacing(2)
+
         self.fig = Figure(figsize=(4.2, 4.2), facecolor="#12161c")
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvas(self.fig)
-        self.canvas.setMinimumSize(140, 140)
+        self.canvas.setMinimumSize(100, 100)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        self.toolbar = NavigationToolbar(self.canvas, plot_frame)
+        self.toolbar = NavigationToolbar(self.canvas, scatter_panel)
         self.toolbar.setMinimumWidth(40)
         self.toolbar.setStyleSheet(
             "QToolBar { background-color: #2d333b; border: 1px solid #3b434f; border-radius: 4px; spacing: 2px; padding: 1px; }"
@@ -927,8 +1032,14 @@ class CellExplorerWidget(QWidget):
         )
         self.canvas.mpl_connect("button_press_event", self._on_canvas_mouse_press)
 
-        plot_layout.addWidget(self.toolbar, 0)
-        plot_layout.addWidget(self.canvas, 1)
+        scatter_layout.addWidget(self.toolbar, 0)
+        scatter_layout.addWidget(self.canvas, 1)
+        self.plot_splitter.addWidget(scatter_panel)
+        self.plot_splitter.setStretchFactor(0, 2)
+        self.plot_splitter.setStretchFactor(1, 3)
+        self.plot_splitter.setSizes([260, 440])
+
+        plot_layout.addWidget(self.plot_splitter, 1)
 
         self.cell_readout_label = QLabel("Click any point (or click a cell on the Napari Masks layer) to inspect.")
         self.cell_readout_label.setWordWrap(False)
@@ -1060,8 +1171,8 @@ class CellExplorerWidget(QWidget):
 
         self.hide_rejected_check = QCheckBox("Hide gated")
         self.hide_rejected_check.setChecked(False)
-        self.hide_rejected_check.setToolTip("Hide gated-out background points from the scatter plot")
-        self.hide_rejected_check.toggled.connect(self.update_plot)
+        self.hide_rejected_check.setToolTip("Hide gated-out background points (instead of dimming to dark grey)")
+        self.hide_rejected_check.toggled.connect(self._on_hide_rejected_toggled)
         chk_grid.addWidget(self.hide_rejected_check, 1, 0)
 
         self.zoom_to_cell_check = QCheckBox("Zoom FOV")
@@ -1069,13 +1180,19 @@ class CellExplorerWidget(QWidget):
         self.zoom_to_cell_check.setToolTip("Center the Napari camera on the clicked cell")
         chk_grid.addWidget(self.zoom_to_cell_check, 1, 1)
 
+        self.show_hist_check = QCheckBox("1D Hist")
+        self.show_hist_check.setChecked(True)
+        self.show_hist_check.setToolTip("Show or collapse the side-by-side 1D feature histogram & live range gate panel")
+        self.show_hist_check.toggled.connect(self._on_show_hist_toggled)
+        chk_grid.addWidget(self.show_hist_check, 2, 0)
+
         self.sync_inspector_check = QCheckBox("Inspector:")
         self.sync_inspector_check.setChecked(True)
         self.sync_inspector_check.setToolTip(
             "Sync the clicked cell into Spectral Analyzer's 3-row Time / mHz FFT / Spectrogram Inspector"
         )
         self.sync_inspector_check.toggled.connect(self._on_inspector_mode_changed)
-        chk_grid.addWidget(self.sync_inspector_check, 2, 0)
+        chk_grid.addWidget(self.sync_inspector_check, 3, 0)
 
         self.inspector_mode_combo = self._make_shrinkable_combo(min_chars=6)
         self.inspector_mode_combo.addItems(list(INSPECTOR_SYNC_MODES))
@@ -1086,7 +1203,7 @@ class CellExplorerWidget(QWidget):
             "Cell Mean: unweighted spatial average across the cell mask"
         )
         self.inspector_mode_combo.currentIndexChanged.connect(self._on_inspector_mode_changed)
-        chk_grid.addWidget(self.inspector_mode_combo, 2, 1)
+        chk_grid.addWidget(self.inspector_mode_combo, 3, 1)
 
         ctrl_grid.addLayout(chk_grid, 5, 0, 1, 3)
         side_layout.addWidget(ctrl_group)
@@ -1184,8 +1301,8 @@ class CellExplorerWidget(QWidget):
         sidebar_scroll.setWidget(side_panel)
         main_splitter.addWidget(sidebar_scroll)
         main_splitter.setStretchFactor(0, 3)
-        main_splitter.setStretchFactor(1, 2)
-        main_splitter.setSizes([455, 235])
+        main_splitter.setStretchFactor(1, 1)
+        main_splitter.setSizes([700, 245])
 
         root_layout.addWidget(main_splitter, 1)
 
@@ -1273,6 +1390,7 @@ class CellExplorerWidget(QWidget):
 
         self.inside_gate = np.ones(len(self.df), dtype=bool)
         self.gating_history = []
+        self._hist_preview_range = None
         self.selected_cell_id = None
         self.gate_list_widget.clear()
         self._update_gate_buttons()
@@ -1299,6 +1417,7 @@ class CellExplorerWidget(QWidget):
         self._rebuild_column_combos(pick_smart_defaults=True)
         self._update_gate_status_label()
         self.update_plot()
+        self.update_histogram()
 
     def _ensure_companion_fov_layers(self) -> None:
         """Ensure the companion `masks` Labels layer (and an Image layer if canvas is empty) exist in Napari."""
@@ -1473,6 +1592,7 @@ class CellExplorerWidget(QWidget):
         prev_x = self.x_combo.currentText()
         prev_y = self.y_combo.currentText()
         prev_c = self.color_combo.currentText()
+        prev_h = self.hist_col_combo.currentText()
 
         if self.hide_sd_check.isChecked():
             vis = [c for c in self.numeric_cols_all if not c.lower().endswith("_sd")]
@@ -1491,6 +1611,9 @@ class CellExplorerWidget(QWidget):
             self.color_combo.clear()
             self.color_combo.addItem("None")
             self.color_combo.addItems(vis)
+            self.hist_col_combo.clear()
+            self.hist_col_combo.addItem("= Scatter X")
+            self.hist_col_combo.addItems(vis)
 
             if pick_smart_defaults or prev_x not in vis or prev_y not in vis:
                 dx, dy, dc = _choose_smart_default_columns(vis)
@@ -1507,11 +1630,19 @@ class CellExplorerWidget(QWidget):
                 self.x_combo.setCurrentText(prev_x)
                 self.y_combo.setCurrentText(prev_y)
                 self.color_combo.setCurrentText(prev_c if (prev_c == "None" or prev_c in vis) else "None")
+
+            if pick_smart_defaults or (prev_h != "= Scatter X" and prev_h not in vis):
+                default_h = "area_px" if "area_px" in vis else "= Scatter X"
+                self.hist_col_combo.setCurrentText(default_h)
+            else:
+                self.hist_col_combo.setCurrentText(prev_h)
         finally:
             self._updating_controls = False
 
+        self._sync_hist_spin_bounds()
         self._recompute_auto_clims()
         self.update_plot()
+        self.update_histogram()
 
     def _on_axis_or_color_changed(self, *_: Any) -> None:
         if self._updating_controls:
@@ -1519,7 +1650,347 @@ class CellExplorerWidget(QWidget):
         if self.draw_gate_btn.isChecked():
             # Reset active gate drawing if user switched axes mid-draw
             self.draw_gate_btn.setChecked(False)
+        if self.hist_col_combo.currentText() == "= Scatter X":
+            self._hist_preview_range = None
+            self._sync_hist_spin_bounds()
+            self.update_histogram()
         self.update_plot()
+
+    def _on_hide_rejected_toggled(self, *_: Any) -> None:
+        if self._updating_controls:
+            return
+        self.update_plot()
+        self.update_histogram()
+
+    def _on_show_hist_toggled(self, checked: bool) -> None:
+        self.hist_panel.setVisible(bool(checked))
+        if not checked and self._hist_preview_range is not None:
+            self.clear_1d_preview()
+        elif checked:
+            self.update_histogram()
+
+    # ------------------------------------------------------------------
+    # 1D Feature Histogram & Live Range-Gate Preview
+    # ------------------------------------------------------------------
+    def _resolve_hist_column(self) -> str:
+        sel = self.hist_col_combo.currentText()
+        if not sel or sel == "= Scatter X":
+            return self.x_combo.currentText()
+        return sel
+
+    def _effective_display_mask(self) -> np.ndarray:
+        """Return `inside_gate` intersected with any live unapplied 1D histogram preview range."""
+        n_tot = len(self.df)
+        if n_tot == 0:
+            return np.ones(0, dtype=bool)
+        base = self.inside_gate.copy() if len(self.inside_gate) == n_tot else np.ones(n_tot, dtype=bool)
+        if self._hist_preview_range is None:
+            return base
+        col, lo, hi = self._hist_preview_range
+        if col not in self.df.columns:
+            return base
+        vals = pd.to_numeric(self.df[col], errors="coerce").to_numpy(dtype=np.float64)
+        lo_v, hi_v = (lo, hi) if lo <= hi else (hi, lo)
+        return base & np.isfinite(vals) & (vals >= lo_v) & (vals <= hi_v)
+
+    def _sync_hist_spin_bounds(self) -> Tuple[float, float]:
+        col = self._resolve_hist_column()
+        if self.df.empty or not col or col not in self.df.columns:
+            self._hist_data_bounds = (0.0, 1.0)
+            self._updating_controls = True
+            self.hist_min_spin.setValue(0.0)
+            self.hist_max_spin.setValue(1.0)
+            self._updating_controls = False
+            self.apply_1d_gate_btn.setEnabled(False)
+            self.reset_1d_btn.setEnabled(False)
+            return self._hist_data_bounds
+
+        vals = pd.to_numeric(self.df[col], errors="coerce").to_numpy(dtype=np.float64)
+        fin = np.isfinite(vals)
+        if self.hist_log_check.isChecked():
+            fin &= vals > 0
+        if not np.any(fin):
+            lo, hi = 0.0, 1.0
+        else:
+            lo = float(np.min(vals[fin]))
+            hi = float(np.max(vals[fin]))
+            if abs(hi - lo) < 1e-12:
+                hi = lo + 1.0
+        self._hist_data_bounds = (lo, hi)
+
+        if self._hist_preview_range is not None and self._hist_preview_range[0] == col:
+            cur_lo, cur_hi = self._hist_preview_range[1], self._hist_preview_range[2]
+            has_prev = True
+        else:
+            cur_lo, cur_hi = lo, hi
+            has_prev = False
+
+        self._updating_controls = True
+        self.hist_min_spin.setValue(float(cur_lo))
+        self.hist_max_spin.setValue(float(cur_hi))
+        self._updating_controls = False
+        self.apply_1d_gate_btn.setEnabled(has_prev)
+        self.reset_1d_btn.setEnabled(has_prev)
+        return self._hist_data_bounds
+
+    def _on_hist_column_changed(self, *_: Any) -> None:
+        if self._updating_controls:
+            return
+        had_prev = self._hist_preview_range is not None
+        self._hist_preview_range = None
+        self._sync_hist_spin_bounds()
+        self.update_histogram()
+        if had_prev:
+            self.update_plot()
+
+    def _on_hist_log_toggled(self, *_: Any) -> None:
+        if self._updating_controls:
+            return
+        self._sync_hist_spin_bounds()
+        self.update_histogram()
+
+    def _on_hist_spin_edited(self, *_: Any) -> None:
+        if self._updating_controls or self.df.empty:
+            return
+        col = self._resolve_hist_column()
+        if not col or col not in self.df.columns:
+            return
+        lo = float(self.hist_min_spin.value())
+        hi = float(self.hist_max_spin.value())
+        if lo > hi:
+            lo, hi = hi, lo
+        self.set_1d_preview_range(lo, hi, col=col, sync_span=True)
+
+    def _recolor_hist_bars_for_preview(self, lo: Optional[float], hi: Optional[float]) -> None:
+        """Dim excluded histogram bars in-place without clearing axes or disrupting active `SpanSelector` dragging."""
+        if not self._hist_bar_patches or len(self._hist_bin_centers) != len(self._hist_bar_patches):
+            return
+        hide_rej = self.hide_rejected_check.isChecked()
+        for patch, cx in zip(self._hist_bar_patches, self._hist_bin_centers):
+            in_rng = True if (lo is None or hi is None) else (lo <= float(cx) <= hi)
+            if in_rng:
+                patch.set_facecolor("#58a6ff")
+                patch.set_alpha(0.88)
+            else:
+                patch.set_facecolor("#484f58")
+                patch.set_alpha(0.0 if hide_rej else 0.30)
+        self.hist_canvas.draw_idle()
+
+    def set_1d_preview_range(
+        self,
+        low: float,
+        high: float,
+        col: Optional[str] = None,
+        *,
+        sync_span: bool = True,
+    ) -> None:
+        """Set a live unapplied 1D range preview (dims excluded scatter points & histogram bars in real time)."""
+        target_col = col or self._resolve_hist_column()
+        if not target_col or target_col not in self.df.columns:
+            return
+        lo, hi = sorted([float(low), float(high)])
+        self._hist_preview_range = (str(target_col), lo, hi)
+        self._updating_controls = True
+        self.hist_min_spin.setValue(lo)
+        self.hist_max_spin.setValue(hi)
+        self._updating_controls = False
+        self.apply_1d_gate_btn.setEnabled(True)
+        self.reset_1d_btn.setEnabled(True)
+
+        if sync_span and self._hist_span is not None and not self._hist_dragging:
+            try:
+                self._hist_span.extents = (lo, hi)
+                self._hist_span.set_visible(True)
+            except Exception:
+                pass
+
+        self._recolor_hist_bars_for_preview(lo, hi)
+        self.update_plot()
+
+    def clear_1d_preview(self) -> None:
+        """Clear any unapplied 1D histogram range preview (committed chained gates remain intact)."""
+        self._hist_preview_range = None
+        self._sync_hist_spin_bounds()
+        if self._hist_span is not None:
+            try:
+                self._hist_span.set_visible(False)
+            except Exception:
+                pass
+        self.update_plot()
+        self.update_histogram()
+
+    def _on_hist_span_move(self, vmin: float, vmax: float) -> None:
+        if self._updating_controls or self.df.empty:
+            return
+        if abs(float(vmax) - float(vmin)) <= 1e-12:
+            return
+        self._hist_dragging = True
+        try:
+            self.set_1d_preview_range(vmin, vmax, sync_span=False)
+        finally:
+            self._hist_dragging = False
+
+    def _on_hist_span_select(self, vmin: float, vmax: float) -> None:
+        if self._updating_controls or self.df.empty:
+            return
+        if abs(float(vmax) - float(vmin)) <= 1e-12:
+            self.clear_1d_preview()
+            return
+        self.set_1d_preview_range(vmin, vmax, sync_span=False)
+
+    def apply_1d_preview_gate(self) -> bool:
+        """Commit the current live 1D range preview `[Lo, Hi]` onto `Chained Gating`."""
+        if self._hist_preview_range is None:
+            return False
+        col, lo, hi = self._hist_preview_range
+        return self.apply_range_gate(col, lo, hi)
+
+    def _deactivate_hist_span(self) -> None:
+        if self._hist_span is not None:
+            try:
+                self._hist_span.set_active(False)
+                self._hist_span.disconnect_events()
+            except Exception:
+                pass
+            self._hist_span = None
+
+    def update_histogram(self, *_: Any) -> None:
+        """Render the 1D marginal histogram for the chosen feature with live interactive `SpanSelector` handles."""
+        if self._updating_controls or self._hist_dragging:
+            return
+        if not hasattr(self, "hist_ax"):
+            return
+
+        self._deactivate_hist_span()
+        self._hist_bar_patches = []
+        self._hist_bin_centers = np.empty(0, dtype=np.float64)
+
+        self.hist_ax.clear()
+        self.hist_ax.set_facecolor("#161b22")
+        for spine in self.hist_ax.spines.values():
+            spine.set_color("#3b434f")
+        self.hist_ax.tick_params(colors="#c9d1d9", labelsize=8)
+        self.hist_ax.grid(True, axis="y", color="#262c36", linestyle="--", linewidth=0.5, alpha=0.8)
+
+        col = self._resolve_hist_column()
+        if self.df.empty or not col or col not in self.df.columns:
+            self.hist_ax.set_title("1D Distribution", color="#8b949e", fontsize=9)
+            self.hist_canvas.draw_idle()
+            return
+
+        vals = pd.to_numeric(self.df[col], errors="coerce").to_numpy(dtype=np.float64)
+        use_log = self.hist_log_check.isChecked()
+        valid = np.isfinite(vals) & (vals > 0 if use_log else True)
+        if not np.any(valid):
+            self.hist_ax.set_title(f"{col} (no valid data)", color="#8b949e", fontsize=9)
+            self.hist_canvas.draw_idle()
+            return
+
+        v_all = vals[valid]
+        vmin, vmax = float(np.min(v_all)), float(np.max(v_all))
+        if abs(vmax - vmin) < 1e-12:
+            vmax = vmin + (max(abs(vmin) * 0.1, 1.0))
+
+        n_bins = int(np.clip(round(np.sqrt(len(v_all)) * 1.35), 14, 52))
+        if use_log and vmin > 0 and vmax > vmin:
+            edges = np.geomspace(vmin, vmax, n_bins + 1)
+        else:
+            edges = np.linspace(vmin, vmax, n_bins + 1)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        widths = np.diff(edges)
+
+        # Background bars: all finite cells (dim dark grey) unless 'Hide gated' is checked
+        if not self.hide_rejected_check.isChecked():
+            cnt_bg, _ = np.histogram(v_all, bins=edges)
+            self.hist_ax.bar(
+                edges[:-1],
+                cnt_bg,
+                width=widths,
+                align="edge",
+                color="#484f58",
+                alpha=0.35,
+                edgecolor="#21262d",
+                linewidth=0.35,
+                zorder=2,
+            )
+
+        # Foreground bars: cells passing committed gates (recolored live per bin during 1D preview drag!)
+        base_mask = valid & (self.inside_gate if len(self.inside_gate) == len(self.df) else True)
+        cnt_fg, _ = np.histogram(vals[base_mask], bins=edges) if np.any(base_mask) else (np.zeros(n_bins), edges)
+        bars = self.hist_ax.bar(
+            edges[:-1],
+            cnt_fg,
+            width=widths,
+            align="edge",
+            color="#58a6ff",
+            alpha=0.88,
+            edgecolor="#0d1117",
+            linewidth=0.35,
+            zorder=3,
+        )
+        self._hist_bar_patches = list(bars)
+        self._hist_bin_centers = centers
+
+        # Apply live preview dimming to bars if a preview is already active
+        if self._hist_preview_range is not None and self._hist_preview_range[0] == col:
+            lo_p, hi_p = self._hist_preview_range[1], self._hist_preview_range[2]
+            hide_rej = self.hide_rejected_check.isChecked()
+            for patch, cx in zip(self._hist_bar_patches, self._hist_bin_centers):
+                if not (lo_p <= float(cx) <= hi_p):
+                    patch.set_facecolor("#484f58")
+                    patch.set_alpha(0.0 if hide_rej else 0.30)
+
+        # Overlay committed 1D range gates on this column as green dashed bounds
+        for g in self.gating_history:
+            if g.get("type") == "range_1d" and g.get("axis") == col:
+                self.hist_ax.axvline(float(g["low"]), color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
+                self.hist_ax.axvline(float(g["high"]), color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
+
+        # Overlay selected cell marker (syncs when clicking any scatter dot or FOV cell!)
+        if self.selected_cell_id is not None:
+            cids = self.df[self.id_col].astype(int).to_numpy()
+            sel_idx = np.where((cids == int(self.selected_cell_id)) & valid)[0]
+            if len(sel_idx) > 0:
+                sx_val = float(vals[int(sel_idx[0])])
+                self.hist_ax.axvline(sx_val, color="#00f5d4", linestyle="-", linewidth=1.8, zorder=5)
+                ymax = float(self.hist_ax.get_ylim()[1])
+                self.hist_ax.annotate(
+                    f" id {int(self.selected_cell_id)}",
+                    (sx_val, ymax * 0.94),
+                    color="#00f5d4",
+                    fontsize=8,
+                    fontweight="bold",
+                    va="top",
+                    zorder=6,
+                )
+
+        if use_log and vmin > 0:
+            self.hist_ax.set_xscale("log")
+        self.hist_ax.set_xlabel(col, color="#e6edf3", fontsize=8.5)
+        self.hist_ax.set_ylabel("Cells", color="#c9d1d9", fontsize=8)
+        self.hist_ax.set_title("Drag to 1D Gate", color="#8b949e", fontsize=8.5)
+
+        # Always-ready interactive horizontal SpanSelector for live boundary sliding
+        self._hist_span = SpanSelector(
+            self.hist_ax,
+            self._on_hist_span_select,
+            "horizontal",
+            useblit=False,
+            interactive=True,
+            drag_from_anywhere=True,
+            onmove_callback=self._on_hist_span_move,
+            props=dict(facecolor="#3fb950", edgecolor="#3fb950", alpha=0.22),
+            handle_props=dict(color="#3fb950", linewidth=2.0),
+        )
+        if self._hist_preview_range is not None and self._hist_preview_range[0] == col:
+            try:
+                self._hist_span.extents = (self._hist_preview_range[1], self._hist_preview_range[2])
+                self._hist_span.set_visible(True)
+            except Exception:
+                pass
+
+        self.hist_fig.tight_layout(pad=0.5)
+        self.hist_canvas.draw_idle()
 
     def _on_color_column_changed(self, *_: Any) -> None:
         if self._updating_controls:
@@ -1609,8 +2080,9 @@ class CellExplorerWidget(QWidget):
         if self.log_y_check.isChecked():
             valid &= y_all > 0
 
-        in_mask = valid & self.inside_gate
-        out_mask = valid & (~self.inside_gate)
+        disp_mask = self._effective_display_mask()
+        in_mask = valid & disp_mask
+        out_mask = valid & (~disp_mask)
 
         pt_size = int(self.pt_size_spin.value())
 
@@ -1665,13 +2137,32 @@ class CellExplorerWidget(QWidget):
                     zorder=3,
                 )
 
-        # 3. Overlay any active gates drawn on the CURRENT (x_col, y_col) pair
+        # 3. Overlay any active gates drawn on the CURRENT (x_col, y_col) pair (2D polygons + 1D range bounds)
         for g in self.gating_history:
-            if g.get("x_axis") == x_col and g.get("y_axis") == y_col:
+            if g.get("type") == "range_1d" or ("axis" in g and "low" in g):
+                g_ax = g.get("axis")
+                lo_g, hi_g = float(g["low"]), float(g["high"])
+                if g_ax == x_col:
+                    self.ax.axvline(lo_g, color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
+                    self.ax.axvline(hi_g, color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
+                if g_ax == y_col:
+                    self.ax.axhline(lo_g, color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
+                    self.ax.axhline(hi_g, color="#3fb950", linestyle="--", linewidth=1.4, zorder=4)
+            elif g.get("x_axis") == x_col and g.get("y_axis") == y_col:
                 poly = np.asarray(g["polygon"], dtype=np.float64)
                 if poly.ndim == 2 and len(poly) >= 3:
                     closed = np.vstack([poly, poly[0]])
                     self.ax.plot(closed[:, 0], closed[:, 1], color="#3fb950", linestyle="--", linewidth=1.6, zorder=4)
+
+        # Also overlay live unapplied 1D preview lines if matching scatter X or Y
+        if self._hist_preview_range is not None:
+            p_col, p_lo, p_hi = self._hist_preview_range
+            if p_col == x_col:
+                self.ax.axvline(p_lo, color="#3fb950", linestyle=":", linewidth=1.5, alpha=0.85, zorder=4)
+                self.ax.axvline(p_hi, color="#3fb950", linestyle=":", linewidth=1.5, alpha=0.85, zorder=4)
+            if p_col == y_col:
+                self.ax.axhline(p_lo, color="#3fb950", linestyle=":", linewidth=1.5, alpha=0.85, zorder=4)
+                self.ax.axhline(p_hi, color="#3fb950", linestyle=":", linewidth=1.5, alpha=0.85, zorder=4)
 
         # 4. Highlight selected cell
         if self.selected_cell_id is not None:
@@ -1707,11 +2198,12 @@ class CellExplorerWidget(QWidget):
 
         self.ax.set_xlabel(x_col, color="#e6edf3", fontsize=9.5)
         self.ax.set_ylabel(y_col, color="#e6edf3", fontsize=9.5)
-        n_in = int(self.inside_gate.sum())
+        n_in = int(disp_mask.sum())
         n_tot = len(self.df)
         pct = (100.0 * n_in / n_tot) if n_tot > 0 else 0.0
+        prev_tag = "  [1D preview]" if self._hist_preview_range is not None else ""
         self.ax.set_title(
-            f"{n_in}/{n_tot} cells ({pct:.1f}%)",
+            f"{n_in}/{n_tot} cells ({pct:.1f}%){prev_tag}",
             color="#e6edf3",
             fontsize=10,
             fontweight="bold",
@@ -1843,6 +2335,7 @@ class CellExplorerWidget(QWidget):
             )
 
         self.update_plot()
+        self.update_histogram()
         self.cell_selected.emit(int(cell_id))
         return True
 
@@ -2222,31 +2715,80 @@ class CellExplorerWidget(QWidget):
         verts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
         return self.apply_polygon_gate(verts, x_col=x_col, y_col=y_col, name=name)
 
+    def apply_range_gate(
+        self,
+        col: Optional[str],
+        low: float,
+        high: float,
+        name: Optional[str] = None,
+    ) -> bool:
+        """Chain a 1D range threshold gate (`low <= col <= high`, AND logic) onto `self.gating_history`."""
+        if self.df.empty:
+            return False
+        axis = str(col or self._resolve_hist_column())
+        if not axis or axis not in self.df.columns:
+            logger.warning(f"1D gate column '{axis}' not found in DataFrame.")
+            return False
+        lo, hi = sorted([float(low), float(high)])
+        gate_name = name or f"Gate {len(self.gating_history) + 1}"
+        self.gating_history.append(
+            {
+                "name": str(gate_name),
+                "type": "range_1d",
+                "axis": axis,
+                "low": float(lo),
+                "high": float(hi),
+            }
+        )
+        self._hist_preview_range = None
+        self._sync_hist_spin_bounds()
+        self._recompute_gates()
+        return True
+
     def undo_last_gate(self) -> None:
         if not self.gating_history:
             return
         self.gating_history.pop()
+        self._hist_preview_range = None
+        self._sync_hist_spin_bounds()
         self._recompute_gates()
 
     def clear_gates(self) -> None:
         self._deactivate_roi_selector()
         if self.draw_gate_btn.isChecked():
             self.draw_gate_btn.setChecked(False)
+        self._hist_preview_range = None
         self.gating_history = []
+        self._sync_hist_spin_bounds()
         self._recompute_gates()
 
     def _recompute_gates(self) -> None:
-        """Re-evaluate the full chained `gating_history` (`AND` mask) from scratch."""
+        """Re-evaluate the full chained `gating_history` (`AND` mask for 1D range + 2D polygon/box gates)."""
         n_tot = len(self.df)
         mask = np.ones(n_tot, dtype=bool)
         self.gate_list_widget.clear()
 
         for gi, gate in enumerate(self.gating_history, start=1):
+            g_name = gate.get("name", f"Gate {gi}")
+            if gate.get("type") == "range_1d" or ("axis" in gate and "low" in gate and "high" in gate):
+                ax_col = str(gate["axis"])
+                lo, hi = sorted([float(gate["low"]), float(gate["high"])])
+                if ax_col not in self.df.columns:
+                    self.gate_list_widget.addItem(f"{g_name}: [SKIPPED - missing {ax_col}]")
+                    continue
+                vals = pd.to_numeric(self.df[ax_col], errors="coerce").to_numpy(dtype=np.float64)
+                step_in = np.isfinite(vals) & (vals >= lo) & (vals <= hi)
+                mask &= step_in
+                self.gate_list_widget.addItem(
+                    f"{g_name}: {lo:.3g} ≤ {ax_col} ≤ {hi:.3g}  ->  {int(mask.sum())}/{n_tot} cells"
+                )
+                continue
+
             xc = gate["x_axis"]
             yc = gate["y_axis"]
             poly = np.asarray(gate["polygon"], dtype=np.float64)
             if xc not in self.df.columns or yc not in self.df.columns:
-                self.gate_list_widget.addItem(f"{gate.get('name', f'Gate {gi}')}: [SKIPPED - missing {xc} or {yc}]")
+                self.gate_list_widget.addItem(f"{g_name}: [SKIPPED - missing {xc} or {yc}]")
                 continue
             xv = pd.to_numeric(self.df[xc], errors="coerce").to_numpy(dtype=np.float64)
             yv = pd.to_numeric(self.df[yc], errors="coerce").to_numpy(dtype=np.float64)
@@ -2260,7 +2802,7 @@ class CellExplorerWidget(QWidget):
                 )
             mask &= step_in
             self.gate_list_widget.addItem(
-                f"{gate.get('name', f'Gate {gi}')}: {xc} vs {yc}  ->  {int(mask.sum())}/{n_tot} cells"
+                f"{g_name}: {xc} vs {yc}  ->  {int(mask.sum())}/{n_tot} cells"
             )
 
         self.inside_gate = mask
@@ -2268,6 +2810,7 @@ class CellExplorerWidget(QWidget):
         self._update_gate_status_label()
         self._sync_gated_masks_layer()
         self.update_plot()
+        self.update_histogram()
         self.gate_updated.emit(self.get_gated_dataframe())
 
     def _update_gate_buttons(self) -> None:
@@ -2410,6 +2953,23 @@ class CellExplorerWidget(QWidget):
         missing_cols: List[str] = []
         valid_gates: List[Dict[str, Any]] = []
         for g in gates:
+            if g.get("type") == "range_1d" or ("axis" in g and "low" in g and "high" in g):
+                ax_col = str(g.get("axis", ""))
+                if ax_col not in self.df.columns:
+                    missing_cols.append(ax_col)
+                    continue
+                lo, hi = sorted([float(g["low"]), float(g["high"])])
+                valid_gates.append(
+                    {
+                        "name": str(g.get("name", f"Gate {len(valid_gates) + 1}")),
+                        "type": "range_1d",
+                        "axis": ax_col,
+                        "low": lo,
+                        "high": hi,
+                    }
+                )
+                continue
+
             xc, yc = str(g.get("x_axis", "")), str(g.get("y_axis", ""))
             poly = g.get("polygon")
             if xc not in self.df.columns:
@@ -2429,16 +2989,25 @@ class CellExplorerWidget(QWidget):
                 }
             )
 
+        self._hist_preview_range = None
         self.gating_history = valid_gates
+        self._sync_hist_spin_bounds()
         self._recompute_gates()
         if valid_gates:
-            last_g = valid_gates[-1]
-            if last_g["x_axis"] in self.numeric_cols_visible and last_g["y_axis"] in self.numeric_cols_visible:
+            last_2d = next((g for g in reversed(valid_gates) if "x_axis" in g and "y_axis" in g), None)
+            if last_2d is not None and last_2d["x_axis"] in self.numeric_cols_visible and last_2d["y_axis"] in self.numeric_cols_visible:
                 self._updating_controls = True
-                self.x_combo.setCurrentText(last_g["x_axis"])
-                self.y_combo.setCurrentText(last_g["y_axis"])
+                self.x_combo.setCurrentText(last_2d["x_axis"])
+                self.y_combo.setCurrentText(last_2d["y_axis"])
                 self._updating_controls = False
                 self.update_plot()
+            last_1d = next((g for g in reversed(valid_gates) if g.get("type") == "range_1d"), None)
+            if last_1d is not None and last_1d["axis"] in self.numeric_cols_visible:
+                self._updating_controls = True
+                self.hist_col_combo.setCurrentText(last_1d["axis"])
+                self._updating_controls = False
+                self._sync_hist_spin_bounds()
+                self.update_histogram()
 
         if missing_cols:
             logger.warning(f"Skipped gates referencing missing columns: {sorted(set(missing_cols))}")
@@ -2508,5 +3077,6 @@ class CellExplorerWidget(QWidget):
 
     def closeEvent(self, event: Any) -> None:
         self._deactivate_roi_selector()
+        self._deactivate_hist_span()
         self._detach_viewer_callbacks()
         super().closeEvent(event)

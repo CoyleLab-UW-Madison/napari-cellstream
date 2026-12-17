@@ -465,3 +465,105 @@ def test_cell_inspector_sync_modes_physics_and_ui(tmp_path):
         assert "Phase-Aligned" in sw._axes[0, 0].get_title()
     finally:
         sw.close()
+
+
+def test_1d_histogram_live_range_preview_and_chained_gating(tmp_path):
+    """Verify side-by-side 1D histogram, '= Scatter X' vs 3rd-variable selection, live preview, Apply 1D Gate, and JSON roundtrip."""
+    from napari._qt.qt_event_loop import get_qapp
+
+    app = get_qapp()
+    # Note: in _build_synthetic_unified_zarr, cells 1,2,3 are 8x8 (area_px=64) and cells 4,5,6 are 10x10 (area_px=100)
+    zpath, _ = _build_synthetic_unified_zarr(tmp_path, stem="hist_demo")
+
+    vm = ViewerModel()
+    napari.current_viewer = lambda: vm
+    napari.viewer.current_viewer = lambda: vm
+
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        root_item, _ = sw.load_result_from_zarr(str(zpath), show_dialog=False)
+        cell_item = _find_child_item(root_item, "cell_data")
+        sw.on_tree_item_double_clicked(cell_item, 0)
+        app.processEvents()
+        ce = sw.cell_explorer
+        assert ce is not None
+
+        # 1. Default 1D histogram shows `area_px` alongside the scatter plot (X=Green_488_levels, Y=Green_488_lock_in_z_mean)
+        assert ce.show_hist_check.isChecked() is True
+        assert ce.hist_col_combo.currentText() == "area_px"
+        assert ce._resolve_hist_column() == "area_px"
+        assert ce._hist_span is not None
+        assert len(ce._hist_bar_patches) > 0
+
+        # 2. Selecting '= Scatter X' dynamically links to the scatter X axis
+        ce.hist_col_combo.setCurrentText("= Scatter X")
+        app.processEvents()
+        assert ce._resolve_hist_column() == ce.x_combo.currentText()
+        ce.x_combo.setCurrentText("MinD_561_frequencies_mhz_mean")
+        app.processEvents()
+        assert ce._resolve_hist_column() == "MinD_561_frequencies_mhz_mean"
+
+        # 3. Switch 1D histogram back to 3rd variable `area_px` while keeping scatter on Green levels vs lock-in Z
+        ce.x_combo.setCurrentText("Green_488_levels")
+        ce.y_combo.setCurrentText("Green_488_lock_in_z_mean")
+        ce.hist_col_combo.setCurrentText("area_px")
+        app.processEvents()
+
+        # Live preview drag (`80 <= area_px <= 120` keeps cells {4, 5, 6} and dims {1, 2, 3} to dark grey!)
+        ce._on_hist_span_move(80.0, 120.0)
+        app.processEvents()
+        assert ce.apply_1d_gate_btn.isEnabled() is True
+        assert ce.reset_1d_btn.isEnabled() is True
+        assert "[1D preview]" in ce.ax.get_title()
+        assert "3/6 cells" in ce.ax.get_title()
+        # Committed inside_gate is still all 6 until user clicks Apply 1D Gate!
+        assert int(ce.inside_gate.sum()) == 6
+        assert int(ce._effective_display_mask().sum()) == 3
+
+        # Clicking Reset clears the preview cleanly
+        ce.clear_1d_preview()
+        app.processEvents()
+        assert ce._hist_preview_range is None
+        assert "6/6 cells" in ce.ax.get_title()
+
+        # 4. Drag/set live preview again and commit via Apply 1D Gate -> chains into gating_history + updates FOV Gated_Masks
+        ce.set_1d_preview_range(80.0, 120.0)
+        app.processEvents()
+        assert ce.apply_1d_preview_gate() is True
+        app.processEvents()
+        assert len(ce.gating_history) == 1
+        assert ce.gating_history[0]["type"] == "range_1d"
+        assert ce.gating_history[0]["axis"] == "area_px"
+        assert set(ce.get_gated_dataframe()["cell_id"].tolist()) == {4, 5, 6}
+        gated_fov_ids = set(int(x) for x in np.unique(vm.layers[ce._gated_layer_name].data)) - {0}
+        assert gated_fov_ids == {4, 5, 6}
+
+        # 5. Chain a 2D Box gate on top of the 1D range gate (`Green_488_lock_in_z_mean >= 4.0` -> drops cell 4, keeps {5, 6})
+        ce.apply_box_gate(xmin=1500.0, xmax=3000.0, ymin=4.0, ymax=20.0, name="High_LockIn")
+        app.processEvents()
+        assert set(ce.get_gated_dataframe()["cell_id"].tolist()) == {5, 6}
+
+        # 6. Mixed 1D + 2D JSON scheme Save & Reload roundtrip!
+        scheme_fp = tmp_path / "mixed_1d_2d_scheme.json"
+        saved = ce.save_gating_scheme(file_path=scheme_fp, scheme_name="Area_Plus_LockIn")
+        assert saved is not None
+        ce.clear_gates()
+        app.processEvents()
+        assert len(ce.get_gated_dataframe()) == 6
+        assert ce.load_gating_scheme(saved) is True
+        app.processEvents()
+        assert len(ce.gating_history) == 2
+        assert ce.gating_history[0]["type"] == "range_1d"
+        assert set(ce.get_gated_dataframe()["cell_id"].tolist()) == {5, 6}
+
+        # 7. Log scale toggle + Hide gated + collapse 1D Hist panel work cleanly without errors
+        ce.hist_log_check.setChecked(True)
+        ce.hide_rejected_check.setChecked(True)
+        ce.select_cell(6)
+        app.processEvents()
+        assert ce.hist_ax.get_xscale() == "log"
+        ce.show_hist_check.setChecked(False)
+        app.processEvents()
+        assert ce.hist_panel.isVisible() is False
+    finally:
+        sw.close()
