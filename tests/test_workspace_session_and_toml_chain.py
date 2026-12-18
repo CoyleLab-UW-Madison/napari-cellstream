@@ -1003,3 +1003,70 @@ seat_2_angle_deg = -34.0
             sw.cell_explorer.close()
         sw.close()
         app.processEvents()
+
+
+def test_lock_in_smooth_px_gui_toml_and_replay(tmp_path):
+    """Verify `lock_in_smooth_px` across FFT/CWT/STFT GUI widgets, minimal TOML export, and replay."""
+    from napari._qt.qt_event_loop import get_qapp
+    from napari_cellstream._workflow_replay import execute_workflow_on_workspace_data, parse_workflow_toml
+
+    app = get_qapp()
+    vm = ViewerModel()
+    _patch_viewer(vm)
+    sw = SpectralWidget(vm, use_gpu=False)
+    try:
+        # 1. All 3 Spectral widgets expose `lock_in_smooth_px` (default 0.0, revealed with `return_lock_in`)
+        for w in (sw.fft_gui, sw.cwt_gui, sw.stft_gui):
+            assert hasattr(w, "lock_in_smooth_px")
+            assert float(w.lock_in_smooth_px.value) == 0.0
+            w.return_lock_in.value = False
+            app.processEvents()
+            assert w.lock_in_smooth_px.enabled is False
+            assert w.lock_in_smooth_px.native.isHidden() is True
+            w.return_lock_in.value = True
+            app.processEvents()
+            assert w.lock_in_smooth_px.enabled is True
+            assert w.lock_in_smooth_px.native.isHidden() is False
+
+        # 2. Run FFT with `lock_in_smooth_px = 2.0`, verify minimal TOML emits it and hides `lock_in_x_smooth` from layers
+        img_p, msk_p, _ = _write_synthetic_3ch_tif_and_mask(tmp_path, T=48, H=20, W=20)
+        sw.open_smart_movie(str(img_p), mode="In-Memory")
+        app.processEvents()
+
+        sw.fft_gui.use_gpu.value = False
+        sw.fft_gui.return_full_spectra.value = False
+        sw.fft_gui.query_carrier_peaks.value = True
+        sw.fft_gui.use_vocoder.value = True
+        sw.fft_gui.carrier_channel.value = 0
+        sw.fft_gui.return_lock_in.value = True
+        sw.fft_gui.lock_in_smooth_px.value = 2.0
+        sw.fft_gui.min_bin.value = 2
+        sw.fft_gui.max_bin.value = 16
+        sw.fft_gui()
+        _await(app, lambda: any(l.name == "FFT_lock_in" for l in vm.layers))
+
+        assert not any("lock_in_x_smooth" in l.name for l in vm.layers)
+        toml_sm = sw.export_result_to_toml(show_dialog=False)
+        assert toml_sm is not None
+        assert "lock_in_smooth_px = 2.0" in toml_sm
+
+        # 3. Replay that exported TOML on the Workspace and verify `lock_in_x_smooth` is produced cleanly
+        ws_item = sw.results_tree.topLevelItem(0)
+        ws_dict = sw.results_dict[id(ws_item)]
+        parsed = parse_workflow_toml(toml_sm)
+        rep = execute_workflow_on_workspace_data(
+            raw_movie=ws_dict["raw_timeseries"],
+            acq_meta=dict((ws_dict.get("_attrs") or {}).get("acquisition") or {}),
+            existing_masks=ws_dict.get("masks"),
+            parsed=parsed,
+        )
+        fft_step = next(r for r in rep["results"] if r["step_type"] == "fft")
+        assert fft_step["data_value"]["_attrs"]["lock_in_smooth_px"] == 2.0
+        assert "lock_in_x_smooth" in fft_step["data_value"]
+        assert "lock_in_x" in fft_step["data_value"]
+    finally:
+        for w in (sw.fft_gui, sw.cwt_gui, sw.stft_gui):
+            w.return_lock_in.value = False
+            w.lock_in_smooth_px.value = 0.0
+        sw.close()
+        app.processEvents()

@@ -321,6 +321,7 @@ _CANONICAL_STAGE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "phase_mode": "dual_phase",
         "spatial_weight": "carrier",
         "phase_offset_deg": 0.0,
+        "lock_in_smooth_px": 0.0,
     },
     "cwt": {
         "process_full_field": True,
@@ -333,6 +334,7 @@ _CANONICAL_STAGE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "spatial_weight": "carrier",
         "compensate_channel_delays": True,
         "lock_in_smooth_frames": 5,
+        "lock_in_smooth_px": 0.0,
     },
     "stft": {
         "num_filter_banks": 1,
@@ -342,6 +344,8 @@ _CANONICAL_STAGE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "phase_mode": "dual_phase",
         "phase_offset_deg": 0.0,
         "compensate_channel_delays": True,
+        "lock_in_smooth_frames": 3,
+        "lock_in_smooth_px": 0.0,
     },
     "segment_domains": {
         "segment_method": "isofreq",

@@ -228,6 +228,18 @@ _CWT_LOCK_IN_MODE_TIP = (
         ),
         "visible": False,
     },
+    lock_in_smooth_px={
+        "label": "lock-in smooth (px)",
+        "min": 0.0,
+        "max": 12.0,
+        "step": 0.5,
+        "tooltip": (
+            "Optional spatial Gaussian sigma (pixels) applied to signed Cartesian (X, Y) maps with carrier amplitude weighting "
+            "before projecting pixel-level lock-in amplitude and phase.\n"
+            "Default: 0.0 (unsmoothed). Try 2.0–3.0 px to cancel local shot noise in pixel movies while keeping single-cell mask pooling unsmoothed."
+        ),
+        "visible": False,
+    },
     return_lock_in_phase={
         "label": "return lock-in phase",
         "tooltip": (
@@ -265,6 +277,7 @@ def generate_cwt_features_widget(
     lock_in_phase_mode: str = "dual_phase",
     lock_in_angle_deg: float = -34.0,
     lock_in_smooth_frames: int = 5,
+    lock_in_smooth_px: float = 0.0,
     return_lock_in_phase: bool = False,
     wavelet_choice: str = "gmw",
     wavelet_parameters: Any = None,
@@ -464,6 +477,7 @@ def generate_cwt_features_widget(
                 phase_mode=str(lock_in_phase_mode),
                 phase_offset_deg=float(lock_in_angle_deg),
                 lock_in_smooth_frames=int(lock_in_smooth_frames),
+                lock_in_smooth_px=float(lock_in_smooth_px),
                 channel_delays_s=delays_arg,
             )
             if isinstance(results, dict):
@@ -494,6 +508,7 @@ def generate_cwt_features_widget(
                         "phase_mode": str(lock_in_phase_mode),
                         "phase_offset_deg": float(lock_in_angle_deg),
                         "lock_in_smooth_frames": int(lock_in_smooth_frames),
+                        "lock_in_smooth_px": float(lock_in_smooth_px),
                         "channel_delays_compensated": bool(delays_arg is not None),
                         "freq_unit": "mhz" if convert_mhz_eff else "hz",
                         "wavelet_choice": str(wavelet_choice),
@@ -622,7 +637,7 @@ def _sync_cwt_lock_in_ui(*_: Any) -> None:
     """Toggle visibility of lock-in projection and smoothing controls based on `return_lock_in`."""
     w = generate_cwt_features_widget
     show_li = bool(w.return_lock_in.value)
-    for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):
+    for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.lock_in_smooth_px, w.return_lock_in_phase):
         sub.visible = show_li
         sub.enabled = show_li
     show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")

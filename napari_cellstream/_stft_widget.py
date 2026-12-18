@@ -187,6 +187,18 @@ _STFT_LOCK_IN_MODE_TIP = (
         ),
         "visible": False,
     },
+    lock_in_smooth_px={
+        "label": "lock-in smooth (px)",
+        "min": 0.0,
+        "max": 12.0,
+        "step": 0.5,
+        "tooltip": (
+            "Optional spatial Gaussian sigma (pixels) applied to signed Cartesian (X, Y) maps with carrier amplitude weighting "
+            "before projecting pixel-level lock-in amplitude and phase.\n"
+            "Default: 0.0 (unsmoothed). Try 2.0–3.0 px to suppress local pixel shot noise while keeping single-cell mask pooling unsmoothed."
+        ),
+        "visible": False,
+    },
     return_lock_in_phase={
         "label": "return lock-in phase",
         "tooltip": (
@@ -220,6 +232,7 @@ def stft_gui_widget(
     lock_in_phase_mode: str = "dual_phase",
     lock_in_angle_deg: float = -34.0,
     lock_in_smooth_frames: int = 3,
+    lock_in_smooth_px: float = 0.0,
     return_lock_in_phase: bool = False,
 ) -> Any:
     """Launch a background `@thread_worker` running `generate_stft_image_cellstreams`."""
@@ -406,6 +419,7 @@ def stft_gui_widget(
                 phase_mode=str(lock_in_phase_mode),
                 phase_offset_deg=float(lock_in_angle_deg),
                 lock_in_smooth_frames=int(lock_in_smooth_frames),
+                lock_in_smooth_px=float(lock_in_smooth_px),
                 channel_delays_s=delays_arg,
             )
             if isinstance(res, dict):
@@ -436,6 +450,7 @@ def stft_gui_widget(
                         "phase_mode": str(lock_in_phase_mode),
                         "phase_offset_deg": float(lock_in_angle_deg),
                         "lock_in_smooth_frames": int(lock_in_smooth_frames),
+                        "lock_in_smooth_px": float(lock_in_smooth_px),
                         "channel_delays_compensated": bool(delays_arg is not None),
                         "downsample_by": float(downsample_by),
                         "use_gpu": bool(use_gpu),
@@ -539,7 +554,7 @@ def _sync_stft_lock_in_ui(*_: Any) -> None:
     """Toggle visibility of STFT lock-in projection and smoothing controls based on `return_lock_in`."""
     w = stft_gui_widget
     show_li = bool(w.return_lock_in.value)
-    for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.return_lock_in_phase):
+    for sub in (w.lock_in_phase_mode, w.lock_in_smooth_frames, w.lock_in_smooth_px, w.return_lock_in_phase):
         sub.visible = show_li
         sub.enabled = show_li
     show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")

@@ -221,6 +221,18 @@ _LOCK_IN_MODE_TIP = (
         ),
         "visible": False,
     },
+    lock_in_smooth_px={
+        "label": "    lock-in smooth (px)",
+        "min": 0.0,
+        "max": 12.0,
+        "step": 0.5,
+        "tooltip": (
+            "Optional spatial Gaussian sigma (pixels) applied to signed Cartesian (X, Y) maps with carrier amplitude weighting "
+            "before computing pixel-level lock-in amplitude, phase, Z-score, and pixel dual-phase unmixing.\n"
+            "Default: 0.0 (no spatial smoothing). Try 2.0–3.0 px to cancel local pixel shot noise while keeping single-cell mask pooling unsmoothed."
+        ),
+        "visible": False,
+    },
     return_lock_in_phase={
         "label": "    return lock-in phase",
         "tooltip": (
@@ -254,6 +266,7 @@ def fft_gui_widget(
     return_lock_in: bool = False,
     lock_in_phase_mode: str = "dual_phase",
     lock_in_angle_deg: float = -34.0,
+    lock_in_smooth_px: float = 0.0,
     return_lock_in_phase: bool = False,
 ) -> Any:
     """Launch a background `@thread_worker` running FFT feature generation and optional carrier query / vocoder / lock-in."""
@@ -467,6 +480,7 @@ def fft_gui_widget(
                     return_lock_in=bool(return_lock_in),
                     phase_mode=str(lock_in_phase_mode),
                     phase_offset_deg=float(lock_in_angle_deg),
+                    lock_in_smooth_px=float(lock_in_smooth_px),
                     return_lock_in_phase=bool(return_lock_in and return_lock_in_phase),
                     image=image_data if bool(use_vocoder) else None,
                     min_freq_mhz=float(min_freq_mhz) if (bool(use_mhz_band) and fs_hz) else None,
@@ -530,6 +544,7 @@ def fft_gui_widget(
                     "return_lock_in": bool(return_lock_in),
                     "phase_mode": str(lock_in_phase_mode),
                     "phase_offset_deg": float(lock_in_angle_deg),
+                    "lock_in_smooth_px": float(lock_in_smooth_px),
                     "compensate_channel_delays": bool(compensate_channel_delays),
                     "use_gpu": bool(use_gpu),
                     "acquisition": dict(acq) if acq else {},
@@ -659,7 +674,7 @@ def _sync_fft_query_lock_in_ui(source: str = "init") -> None:
         for sub in (w.carrier_channel, w.use_vocoder, w.compensate_channel_delays, w.return_lock_in):
             sub.visible = show_q
             sub.enabled = show_q
-        for sub in (w.lock_in_phase_mode, w.return_lock_in_phase):
+        for sub in (w.lock_in_phase_mode, w.lock_in_smooth_px, w.return_lock_in_phase):
             sub.visible = show_li
             sub.enabled = show_li
         show_ang = show_li and (str(w.lock_in_phase_mode.value) == "custom_angle")

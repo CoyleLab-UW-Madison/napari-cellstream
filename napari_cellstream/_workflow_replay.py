@@ -553,6 +553,7 @@ def execute_workflow_on_workspace_data(
             pm = str(p.get("phase_mode", "dual_phase"))
             p_off_deg = float(p.get("phase_offset_deg", 0.0))
             sw_val = str(p.get("spatial_weight", "carrier"))
+            li_smooth_px = float(p.get("lock_in_smooth_px", 0.0) or 0.0)
 
             meta_obj = None
             try:
@@ -597,6 +598,7 @@ def execute_workflow_on_workspace_data(
                 return_lock_in=do_lock_in,
                 phase_mode=pm,
                 phase_offset_deg=p_off_deg,
+                lock_in_smooth_px=li_smooth_px,
                 return_lock_in_phase=do_lock_in,
                 image=img4 if use_voc else None,
                 min_freq_mhz=f_lo if f_lo > 0.0 else None,
@@ -635,6 +637,7 @@ def execute_workflow_on_workspace_data(
                     "return_lock_in": do_lock_in,
                     "phase_mode": pm,
                     "phase_offset_deg": p_off_deg,
+                    "lock_in_smooth_px": li_smooth_px,
                     "use_gpu": use_gpu,
                     "acquisition": dict(cur_acq),
                 }
@@ -644,7 +647,17 @@ def execute_workflow_on_workspace_data(
             last_fft_car = car_ch
             last_fft_sw = sw_val
 
-            skip_v = {"_attrs", "lock_in_x", "lock_in_y", "lock_in_null_sigma", "argmaxes", "frequencies", "mean_levels"}
+            skip_v = {
+                "_attrs",
+                "lock_in_x",
+                "lock_in_y",
+                "lock_in_x_smooth",
+                "lock_in_y_smooth",
+                "lock_in_null_sigma",
+                "argmaxes",
+                "frequencies",
+                "mean_levels",
+            }
             v_layers = []
             for k, v in out_fft.items():
                 if k in skip_v or not isinstance(v, (torch.Tensor, np.ndarray)):
@@ -817,8 +830,8 @@ def execute_workflow_on_workspace_data(
                     }
                 )
             else:
-                lx = last_fft["lock_in_x"]
-                ly = last_fft["lock_in_y"]
+                lx = last_fft.get("lock_in_x_smooth", last_fft["lock_in_x"])
+                ly = last_fft.get("lock_in_y_smooth", last_fft["lock_in_y"])
                 lx_np = lx.detach().cpu().numpy() if isinstance(lx, torch.Tensor) else np.asarray(lx)
                 ly_np = ly.detach().cpu().numpy() if isinstance(ly, torch.Tensor) else np.asarray(ly)
                 rc = min(max(0, int(p.get("readout_channel", 1))), lx_np.shape[0] - 1)
@@ -889,6 +902,7 @@ def execute_workflow_on_workspace_data(
                 phase_mode=str(p.get("phase_mode", "dual_phase")),
                 phase_offset_deg=float(p.get("phase_offset_deg", 0.0)),
                 lock_in_smooth_frames=int(p.get("lock_in_smooth_frames", 3)),
+                lock_in_smooth_px=float(p.get("lock_in_smooth_px", 0.0) or 0.0),
                 channel_delays_s=list(cur_acq.get("channel_delays_s") or []) or None,
             )
             n_ch = sum(1 for k in stft_res if k != "_attrs")
@@ -1000,6 +1014,7 @@ def execute_workflow_on_workspace_data(
                 phase_mode=str(p.get("phase_mode", "dual_phase")),
                 phase_offset_deg=float(p.get("phase_offset_deg", 0.0)),
                 lock_in_smooth_frames=int(p.get("lock_in_smooth_frames", 5)),
+                lock_in_smooth_px=float(p.get("lock_in_smooth_px", 0.0) or 0.0),
                 channel_delays_s=list(cur_acq.get("channel_delays_s") or []) or None,
             )
             n_ch_out = sum(1 for k in cwt_res if k != "_attrs")

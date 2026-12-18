@@ -1138,8 +1138,9 @@ def dual_phase_unmix_pixels_widget(
             raise RuntimeError(
                 "Selected FFT result lacks `lock_in_x` / `lock_in_y`. Re-run FFT with `return lock-in` enabled."
             )
-        lx_all = torch.as_tensor(sel_obj["lock_in_x"]).float()
-        ly_all = torch.as_tensor(sel_obj["lock_in_y"]).float()
+        # Prefer spatially smoothed Cartesian maps for pixel-level unmixing when enabled
+        lx_all = torch.as_tensor(sel_obj.get("lock_in_x_smooth", sel_obj["lock_in_x"])).float()
+        ly_all = torch.as_tensor(sel_obj.get("lock_in_y_smooth", sel_obj["lock_in_y"])).float()
         if rc >= int(lx_all.shape[0]):
             raise RuntimeError(f"Readout channel {rc} out of range for {lx_all.shape[0]}-channel result.")
         lx = lx_all[rc]

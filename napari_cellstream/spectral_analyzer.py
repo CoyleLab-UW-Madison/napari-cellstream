@@ -360,6 +360,9 @@ def build_pipeline_toml_for_result(
             lines.append(f"phase_mode = {_toml_quote(pm)}")
             if pm in ("custom_angle", "seat_angle"):
                 lines.append(f"phase_offset_deg = {float(attrs.get('phase_offset_deg', 0.0))}")
+            sm_px = float(attrs.get("lock_in_smooth_px", 0.0) or 0.0)
+            if sm_px > 0.0:
+                lines.append(f"lock_in_smooth_px = {sm_px}")
         lines.append("")
     elif job_type == "cwt":
         min_s = int(attrs.get("min_scale", 80))
@@ -402,6 +405,18 @@ def build_pipeline_toml_for_result(
             lines.append(f"detrend_window = {det_w}")
         if split_f > 0:
             lines.append(f"split_at = {split_f}")
+        if attrs.get("return_lock_in") or attrs.get("lock_in"):
+            lines.append("lock_in = true")
+            pm = str(attrs.get("phase_mode", "dual_phase"))
+            lines.append(f"phase_mode = {_toml_quote(pm)}")
+            if pm in ("custom_angle", "seat_angle"):
+                lines.append(f"phase_offset_deg = {float(attrs.get('phase_offset_deg', 0.0))}")
+            sm_f = int(attrs.get("lock_in_smooth_frames", 5) or 5)
+            if sm_f != 5:
+                lines.append(f"lock_in_smooth_frames = {sm_f}")
+            sm_px = float(attrs.get("lock_in_smooth_px", 0.0) or 0.0)
+            if sm_px > 0.0:
+                lines.append(f"lock_in_smooth_px = {sm_px}")
         lines.append("")
     elif job_type == "stft":
         n_fft = int(attrs.get("n_fft", 256))
@@ -423,9 +438,21 @@ def build_pipeline_toml_for_result(
                 f"max_freq_mhz = {f_max}",
                 f"normalize_histogram = {'true' if norm_h else 'false'}",
                 f"mean_center = {'true' if mean_c else 'false'}",
-                "",
             ]
         )
+        if attrs.get("return_lock_in") or attrs.get("lock_in"):
+            lines.append("lock_in = true")
+            pm = str(attrs.get("phase_mode", "dual_phase"))
+            lines.append(f"phase_mode = {_toml_quote(pm)}")
+            if pm in ("custom_angle", "seat_angle"):
+                lines.append(f"phase_offset_deg = {float(attrs.get('phase_offset_deg', 0.0))}")
+            sm_f = int(attrs.get("lock_in_smooth_frames", 3) or 3)
+            if sm_f != 3:
+                lines.append(f"lock_in_smooth_frames = {sm_f}")
+            sm_px = float(attrs.get("lock_in_smooth_px", 0.0) or 0.0)
+            if sm_px > 0.0:
+                lines.append(f"lock_in_smooth_px = {sm_px}")
+        lines.append("")
     elif job_type == "windowed_vocoder":
         win_s = float(attrs.get("window_s", 360.0))
         step_s = float(attrs.get("step_s", 180.0))
@@ -2037,7 +2064,17 @@ class SpectralWidget(QWidget):
 
         # Keep quadrature components (`lock_in_x`, `lock_in_y`, `lock_in_null_sigma`) in the Workspace dict
         # for downstream single-cell aggregation and 2x2 Dual-Phase unmixing without cluttering the layer list
-        skip_viewer_keys = {"_attrs", "lock_in_x", "lock_in_y", "lock_in_null_sigma", "argmaxes", "frequencies", "mean_levels"}
+        skip_viewer_keys = {
+            "_attrs",
+            "lock_in_x",
+            "lock_in_y",
+            "lock_in_x_smooth",
+            "lock_in_y_smooth",
+            "lock_in_null_sigma",
+            "argmaxes",
+            "frequencies",
+            "mean_levels",
+        }
         fft_acq = attrs.get("acquisition") or {}
         added_layers = []
         for key, data in result.items():
@@ -2087,6 +2124,8 @@ class SpectralWidget(QWidget):
                 fft_params["phase_mode"] = pm
                 if pm in ("custom_angle", "seat_angle"):
                     fft_params["phase_offset_deg"] = float(attrs.get("phase_offset_deg", 0.0))
+                if float(attrs.get("lock_in_smooth_px", 0.0) or 0.0) > 0.0:
+                    fft_params["lock_in_smooth_px"] = float(attrs["lock_in_smooth_px"])
                 fft_params["spatial_weight"] = "carrier"
             if attrs.get("use_gpu") is not None:
                 fft_params["use_gpu"] = bool(attrs["use_gpu"])
@@ -2222,6 +2261,10 @@ class SpectralWidget(QWidget):
                 cwt_params["phase_mode"] = pm
                 if pm in ("custom_angle", "seat_angle"):
                     cwt_params["phase_offset_deg"] = float(attrs.get("phase_offset_deg", 0.0))
+                if attrs.get("lock_in_smooth_frames") is not None:
+                    cwt_params["lock_in_smooth_frames"] = int(attrs["lock_in_smooth_frames"])
+                if float(attrs.get("lock_in_smooth_px", 0.0) or 0.0) > 0.0:
+                    cwt_params["lock_in_smooth_px"] = float(attrs["lock_in_smooth_px"])
             self._attach_step_to_workspace(
                 ws_item,
                 ws_dict,
@@ -2324,6 +2367,10 @@ class SpectralWidget(QWidget):
                 stft_params["phase_mode"] = pm
                 if pm in ("custom_angle", "seat_angle"):
                     stft_params["phase_offset_deg"] = float(attrs.get("phase_offset_deg", 0.0))
+                if attrs.get("lock_in_smooth_frames") is not None:
+                    stft_params["lock_in_smooth_frames"] = int(attrs["lock_in_smooth_frames"])
+                if float(attrs.get("lock_in_smooth_px", 0.0) or 0.0) > 0.0:
+                    stft_params["lock_in_smooth_px"] = float(attrs["lock_in_smooth_px"])
             self._attach_step_to_workspace(
                 ws_item,
                 ws_dict,
