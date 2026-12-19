@@ -227,9 +227,9 @@ _LOCK_IN_MODE_TIP = (
         "max": 12.0,
         "step": 0.5,
         "tooltip": (
-            "Optional spatial Gaussian sigma (pixels) applied to signed Cartesian (X, Y) maps with carrier amplitude weighting "
+            "Optional 2D Gaussian sigma (pixels) applied to signed Cartesian (X, Y) maps "
             "before computing pixel-level lock-in amplitude, phase, Z-score, and pixel dual-phase unmixing.\n"
-            "Default: 0.0 (no spatial smoothing). Try 2.0–3.0 px to cancel local pixel shot noise while keeping single-cell mask pooling unsmoothed."
+            "Default: 0.0 (no spatial smoothing). Try 1.5–3.0 px to cancel local pixel shot noise while keeping single-cell mask pooling unsmoothed."
         ),
         "visible": False,
     },

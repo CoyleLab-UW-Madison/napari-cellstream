@@ -234,9 +234,9 @@ _CWT_LOCK_IN_MODE_TIP = (
         "max": 12.0,
         "step": 0.5,
         "tooltip": (
-            "Optional spatial Gaussian sigma (pixels) applied to signed Cartesian (X, Y) maps with carrier amplitude weighting "
+            "Optional 2D Gaussian sigma (pixels) applied to signed Cartesian (X, Y) maps "
             "before projecting pixel-level lock-in amplitude and phase.\n"
-            "Default: 0.0 (unsmoothed). Try 2.0–3.0 px to cancel local shot noise in pixel movies while keeping single-cell mask pooling unsmoothed."
+            "Default: 0.0 (unsmoothed). Try 1.5–3.0 px to cancel local shot noise in pixel movies while keeping single-cell mask pooling unsmoothed."
         ),
         "visible": False,
     },
